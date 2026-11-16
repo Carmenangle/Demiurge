@@ -184,6 +184,20 @@ def predict(image_path: Path, *, model_dir: Path | str | None = None,
     return out
 
 
+def tag_categories(model_dir: Path | str | None = None) -> dict[str, int]:
+    """标签名 → 词表类别（0 general / 4 character / 9 rating …）。
+
+    给「只要 general 桶」的调用方用（GBC 种子描述/实体只认画面物体，角色名与分级
+    不是物体）。占位行（name="general"、category=9）不登记。
+    """
+    out: dict[str, int] = {}
+    for name, category in _load_tags(model_dir):
+        if name == "general" and category == _RATING_CATEGORY:
+            continue
+        out[name] = category if category is not None else 0
+    return out
+
+
 def reverse_tags(image_path: Path, limit: int = 32, *,
                  model_dir: Path | str | None = None) -> list[str]:
     """资产打标便捷包装：只返回标签名（按分降序，截 limit）。"""

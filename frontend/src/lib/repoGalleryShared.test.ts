@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
-  AI_TAG_PROMPT, fmtCreatedAt, seqOf, TAG_MODES, TAG_MODE_HINT,
+  AI_TAG_PROMPT, fmtCreatedAt, LOCAL_TAG_MODES, seqOf, TAG_MODES, TAG_MODE_HINT,
   VISION_DESC_PROMPT, VLM_TWO_PARA_PROMPT,
 } from "./repoGalleryShared";
 
@@ -53,9 +53,17 @@ describe("VLM prompt 常量", () => {
     expect(AI_TAG_PROMPT).toContain("8-16");
   });
 
-  it("五种反推模式齐备（GBC 场景图 2026-11-06 加入）", () => {
-    expect(TAG_MODES.map((m) => m.value)).toEqual(["vlm", "wd14", "gbc", "ai", "desc"]);
+  it("反推模式齐备（GBC 2026-11-06；PixAI 2026-11-14；TIPO 2026-11-16）", () => {
+    expect(TAG_MODES.map((m) => m.value)).toEqual([
+      "vlm", "wd14", "pixai", "gbc", "ai", "desc", "tipo",
+    ]);
     expect(TAG_MODE_HINT.gbc).toContain("MOSS");
+    expect(TAG_MODE_HINT.gbc).toContain("WD14 / PixAI");
+    expect(TAG_MODE_HINT.pixai).toContain("词表");
+    // TIPO 吃「已有标签」，不重新打标
+    expect(TAG_MODE_HINT.tipo).toContain("已有的标签");
+    // 本地档不依赖视觉模型（前端前置校验据此放行）
+    expect(LOCAL_TAG_MODES).toEqual(["wd14", "pixai", "tipo"]);
   });
 
   it("GBC 种子描述不再由前端提供（后端按 WD14 标签生成）", () => {

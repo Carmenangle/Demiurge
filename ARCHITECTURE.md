@@ -3143,6 +3143,33 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
 ⚠ 仍未解决：`shot_04` 手里的纸/文件会被模型画上**可辨认文字**（原稿提到信/抄本），
 正向 `no text` 对 SD 系几乎无效，而本模板**没有 negative_prompt 槽**，只能靠改叙述或换模板。
 
+105. **本地打标第二家族：PixAI Tagger v1.0 与 WD14 并肩（2026-11-14，后端 + 前端）**：
+   用户要求把 `pixai-labs/pixai-tagger-v1.0` 按 WD14 的接法放进项目，形成
+   「pixai 标签 + GBC 识别构图 + 本地/云端模型出提示词」，与既有 WD14 链路平级。
+   **落刀口径**：
+   ① **不引 torch**：官方只发 `model.safetensors` + 自定义 `tagger_pipeline.py`（486 M 参数、
+   SAM3-ViTDet、1008² 输入），接进后端起服务要拖 ~2.5 GB 依赖 ⇒ 走社区 ONNX + `selected_tags.csv`，
+   与 WD14 同一条「丢模型目录即可用」的装配路径（`onnxruntime` 已是既有依赖）。
+   ② 新增 `services/pixai_tagger.py`（与 `wd14_tagger` **同签名**：`model_available` / `predict` /
+   `reverse_tags` / `release` / `tag_categories`）。三处实质差异必须各自处理，照抄 WD14 会全盘失准：
+   **1008² NCHW、/255 后 mean/std 0.5、等比缩放后黑边 pad**（WD14 是 448 NHWC、0–255 BGR、白边）；
+   词表 30,877 行且 category 走 Danbooru 语义（0 general / 1 style / 3 copyright / 4 character /
+   5 meta / 9 rating）；**sigmoid 在图内与否因导出而异** ⇒ 按值域自动判定 + `tagger.json` 覆盖。
+   ③ `tagger_registry` 加 `family="pixai"` 内置 spec（`pixai-tagger-v1`，默认档仍是 `wd-swinv2-v3`），
+   `_ENGINES` 按 family 分派；`resolve()` **也认家族名**（`wd14` / `pixai`）⇒ 前端不写死 spec id。
+   ④ `gbc_tag_asset(..., tagger=)` + `/rag/gbc-tag` 的 `tagger` 字段：两条打标家族都能驱动 GBC。
+   **门槛必须跟着家族走**（`tagger_registry.seed_threshold`：WD14 0.35 / PixAI 0.17），且
+   `predict(categories=(0,))` **只喂 general 桶**——PixAI 的 character 8308 + copyright 2460 +
+   style 4917 全是专有名词，混进种子描述会凭空长出实体与框；`controls.tag_threshold` 与种子描述同源。
+   ⑤ 前端 `TAG_MODES` 增 `pixai`（与 `wd14` 平级，同用 Tag 图标、同走快照），打标模型下拉按模式
+   过滤家族；`gbc` 档复用它选标签引擎；素材侧同口径。
+   ⑥ `gbc_tagger._is_object_phrase` 加**背景/构图头词**与单字母过滤（`sky/ocean/beach/waves/
+   sunlight/angle`、`len<3`）：PixAI 场景词命中率远高于 WD14，不挡会驱出「整张图就是 beach」。
+   **真机**（int8，16 线程）：单图 **11.4 s / 7.5 s**（32 线程给满要 26–33 s ⇒ 线程默认核数一半）；
+   立绘 49 标签、BA 同人 66 标签并直接命中 `blue_archive 1.00 / asuna_(blue_archive) 1.00`
+   （WD14 给不出）。**边界**：CPU 专用、非批量主力；fp16 在 CPU 比 fp32 更慢；外挂 `.onnx.data`
+   的导出不认；`shot_prompt_composer` 的外貌锚点仍直连 WD14（两条链未合并）。展开见 `05` §3.11b。
+
 106. **资产库文件夹式导航 + 自建组：仓库→小仓库像文件夹、组可无限套娃（2026-11-16，后端 + 前端）**：
    用户实锤「资产库是一坨平铺，千图库里找一张图只能靠搜」；对齐「上网素材」的多页文件夹卡
    （左上角张数、点进去看图、封面取里面最新一张），但**不裁方**——封面按图片自身宽高比进均列瀑布流。

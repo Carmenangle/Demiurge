@@ -102,19 +102,25 @@ describe("P0-2 缩略图派生层（RepoGallery 契约）", () => {
   });
 });
 
-describe("P0-3 WD14 反推打标（RepoGallery 契约）", () => {
-  it("WD14 反推作为统一入口的一个模式存在（2026-10-18 起不再单独占一键）", () => {
+describe("P0-3 本地反推打标（RepoGallery 契约）", () => {
+  it("本地打标作为统一入口的两个模式存在（WD14 / PixAI 并肩，2026-11-14）", () => {
     expect(galleryShared).toContain("WD14 本地（纯标签）");
+    expect(galleryShared).toContain("PixAI 本地（纯标签·慢）");
     // 2026-10-19：wd14 从独立函数并入 reverseOne 的 mode 分支（单图/批量共用一份核心）
-    expect(gallery).toContain('if (mode === "wd14") {');
-    expect(gallery).toContain("await tagGeneration(taggerModel, g.id, repoId, embed)");
+    expect(gallery).toContain('if (mode === "wd14" || mode === "pixai") {');
+    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed)");
   });
 
   it("反推打标走「快照」而非合并（2026-10-17 定案）：tags＝本次快照结果，另拉快照列表", () => {
-    expect(gallery).toContain("await tagGeneration(taggerModel, g.id, repoId, embed)");
+    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed)");
     expect(gallery).toContain("tags: result.tags");                       // 不合并旧标签
     expect(gallery).toContain("listTagSnapshots(id, repoId, embed)");    // 打标后刷新版本列表
     expect(gallery).toContain("activateSnapshot");                        // 版本可切换
+  });
+
+  it("GBC 档的打标器随模式条里的「打标模型」走（WD14 / PixAI 都能驱动场景图）", () => {
+    expect(gallery).toContain(
+      "await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode))");
   });
 });
 
@@ -286,9 +292,9 @@ describe("图像描述/反推改用视觉大模型 VLM（2026-10-18 用户实测
 });
 
 describe("反推按钮图标随模式变 + toast 引导（#3/#4，2026-10-18 用户定案补好4缺口）", () => {
-  it("desc/wd14/ai/vlm 四模式各有图标，不再共用同一个", () => {
-    expect(gallery).toContain('mode === "desc" ? <FileText size={11} />');
-    expect(gallery).toContain('mode === "wd14" ? <Tag size={11} />');
+  it("desc/本地(WD14·PixAI)/ai/vlm/tipo 各有图标，不再共用同一个", () => {
+    expect(gallery).toContain('mode === "desc" || mode === "tipo" ? <FileText size={11} />');
+    expect(gallery).toContain('mode === "wd14" || mode === "pixai" ? <Tag size={11} />');
     expect(gallery).toContain('mode === "ai" ? <Eye size={11} />');
     expect(gallery).toContain("<Sparkles size={11} />");
   });

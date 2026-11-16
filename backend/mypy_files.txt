@@ -193,6 +193,7 @@ app/services/palette.py
 app/services/palette_inject.py
 app/services/palette_pref.py
 app/services/pathnames.py
+app/services/pixai_tagger.py
 app/services/plan_compiler.py
 app/services/plan_tasks.py
 app/services/plan_validator.py
@@ -246,6 +247,7 @@ app/services/table_update.py
 app/services/tagger_registry.py
 app/services/task_progress_store.py
 app/services/task_session_store.py
+app/services/tipo_captioner.py
 app/services/template_store.py
 app/services/temporal_fact_store.py
 app/services/thread_admission.py

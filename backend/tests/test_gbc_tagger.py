@@ -202,6 +202,15 @@ def test_caption_from_tags_normalizes_counts_phrases_and_plurals() -> None:
     assert "twin braids" not in caption
 
 
+def test_caption_from_tags_drops_background_and_single_letter_tags() -> None:
+    """背景/构图头词与单字母噪声不得变成实体（PixAI 场景词命中率明显高于 WD14）。"""
+    caption = gbc_tagger.caption_from_tags([
+        "1girl", "swimsuit", "blue_sky", "ocean", "beach", "waves", "sunlight",
+        "dutch_angle", "w", "v",
+    ])
+    assert caption == "Objects in the image: girl, swimsuit."
+
+
 def test_caption_from_tags_empty_without_objects() -> None:
     assert gbc_tagger.caption_from_tags(["solo", "outdoors", "sky", "smile"]) == ""
     assert gbc_tagger.caption_from_tags([]) == ""
@@ -210,8 +219,11 @@ def test_caption_from_tags_empty_without_objects() -> None:
 
 def test_gbc_tag_asset_builds_caption_from_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     """前端不再传整图描述：caption 在服务端按 WD14 标签生成，且按同一门槛过滤。"""
-    from app.services import asset_library, tagger_registry, thumbnail_store
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
     from app.services.rag_backend import EmbedConfig
+
+    # 本机装了 TIPO 模型时这条会真推理（20 s+）且结果依赖采样 ⇒ 显式钉成「无 TIPO」
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
 
     spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
     monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
@@ -268,6 +280,174 @@ def test_gbc_tag_asset_stops_when_no_object_tags(monkeypatch: pytest.MonkeyPatch
             "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
             vlm_base_url="http://v", vlm_model="m", vlm_api_key="",
             cfg=EmbedConfig())
+
+
+def test_gbc_tag_asset_uses_tagger_family_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GBC 可换打标器：PixAI 家族的 seed 门槛是 0.17（不是 WD14 的 0.35），门槛同源下传 GBC。"""
+    from app.services import asset_library, pixai_tagger, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+
+    spec = tagger_registry.TaggerSpec(
+        "pixai-tagger-v1", "PixAI", Path("models"), family="pixai", input_size=1008, layout="NCHW",
+        thresholds={0: 0.17, 1: 0.15, 3: 0.24, 4: 0.27, 5: 0.17, 9: 0.41})
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr(pixai_tagger, "model_available", lambda _dir: True)
+    # 0.2 分：WD14 门槛（0.35）会挡掉，PixAI 门槛（0.17）必须留下
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
+        ("1girl", 0.98), ("sword", 0.2),
+    ])
+    monkeypatch.setattr(asset_library.rag_store, "list_generations",
+                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    seen: dict = {}
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return {"img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+                "vertices": [{"vertex_id": "girl", "label": "entity",
+                              "bbox": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9},
+                              "descs": [{"text": "a girl"}]}]}
+
+    monkeypatch.setattr(gbc_tagger, "run_one", fake_run)
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: {"id": "s1", "tags": ["1girl", "sword"]})
+
+    asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig(),
+        tagger="pixai")
+
+    assert seen["tag_threshold"] == pytest.approx(0.17)
+    assert seen["caption"] == "Objects in the image: girl, sword."
+    assert saved["engine"]["tagger"] == "pixai-tagger-v1"
+
+
+def test_gbc_route_forwards_tagger(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.routers import rag as rag_router
+    from app.services import asset_library
+
+    seen: dict = {}
+
+    def fake(asset_id: str, repo_id: str, **kwargs):
+        seen.update({"id": asset_id, "repo": repo_id, **kwargs})
+        return {"ok": True}
+
+    monkeypatch.setattr(asset_library, "gbc_tag_asset", fake)
+    rag_router.gbc_tag(rag_router.GbcTagRequest(id="a1", gbc_exe="C:/gbc.exe", tagger="pixai"))
+    assert seen["tagger"] == "pixai"
+
+
+def test_gbc_seed_caption_stays_mechanical_even_with_tipo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """第 129 刀口径：主路径种子描述**恒为机械拼装**，TIPO 不参与（它改词形，GBC 落不上词）。"""
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
+        ("1girl", 0.98), ("white_one-piece_swimsuit", 0.81),
+    ])
+    monkeypatch.setattr(asset_library.rag_store, "list_generations",
+                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    called: list[str] = []
+    monkeypatch.setattr(tipo_captioner, "generate_caption",
+                        lambda *_a, **_k: called.append("tipo") or "A girl by the water.")
+    seen: dict = {}
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return {"img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+                "vertices": [{"vertex_id": "girl", "label": "entity",
+                              "bbox": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9},
+                              "descs": [{"text": "a girl"}]}]}
+
+    monkeypatch.setattr(gbc_tagger, "run_one", fake_run)
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: {"id": "s1", "tags": ["1girl"]})
+
+    asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+
+    assert seen["caption"] == "Objects in the image: girl, white one-piece swimsuit."
+    assert saved["engine"]["caption_source"] == "mechanical"
+    assert called == []   # 主路径一次都不调 TIPO
+
+
+def test_gbc_failure_writes_tipo_fallback_description(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GBC 被驳回 / 没生成 ⇒ 换 TIPO 纯凭标签写文段，落 description（不写空图、不写快照）。"""
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
+        ("1girl", 0.98), ("white_one-piece_swimsuit", 0.81),
+    ])
+    monkeypatch.setattr(asset_library.rag_store, "list_generations",
+                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png",
+                                            "description": ""}])
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    tipo_text = "A young woman in a white one-piece swimsuit stands by the water."
+    monkeypatch.setattr(tipo_captioner, "fallback_caption",
+                        lambda *_a, **_k: (tipo_text, "tipo"))
+    written: dict = {}
+    monkeypatch.setattr(asset_library.rag_store, "set_generation_description",
+                        lambda aid, repo, cfg, text: written.update(
+                            {"id": aid, "text": text}) or True)
+    monkeypatch.setattr(gbc_tagger, "run_one",
+                        lambda **_kw: (_ for _ in ()).throw(gbc_tagger.GbcFailed(
+                            "0 个实体且视觉模型有故障")))
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda *_a, **_k: pytest.fail("失败不得存空图"))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: pytest.fail("失败不得写标签快照"))
+
+    with pytest.raises(gbc_tagger.GbcFailed) as err:
+        asset_library.gbc_tag_asset(
+            "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+            vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+
+    assert written == {"id": "a1", "text": tipo_text}
+    assert tipo_text in str(err.value)
+    assert "无构图" in str(err.value)
+
+
+def test_gbc_failure_keeps_existing_description(monkeypatch: pytest.MonkeyPatch) -> None:
+    """资产已有描述（VLM 写的更贴图）⇒ 兜底文段不覆盖。"""
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [("1girl", 0.98)])
+    monkeypatch.setattr(asset_library.rag_store, "list_generations",
+                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png",
+                                            "description": "已有描述"}])
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    monkeypatch.setattr(tipo_captioner, "fallback_caption",
+                        lambda *_a, **_k: ("新文段", "tipo"))
+    monkeypatch.setattr(asset_library.rag_store, "set_generation_description",
+                        lambda *_a, **_k: pytest.fail("已有描述不得覆盖"))
+    monkeypatch.setattr(gbc_tagger, "run_one",
+                        lambda **_kw: (_ for _ in ()).throw(gbc_tagger.GbcUnavailable("缺件")))
+
+    with pytest.raises(gbc_tagger.GbcUnavailable):
+        asset_library.gbc_tag_asset(
+            "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+            vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
 
 
 def test_gbc_route_no_longer_accepts_caption(monkeypatch: pytest.MonkeyPatch) -> None:

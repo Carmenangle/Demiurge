@@ -327,10 +327,12 @@ export interface GbcTagResult {
 export function gbcTagAsset(
   id: string, repoId: string, gbc: GbcWire,
   vlm: { baseUrl: string; apiKey: string; modelName: string; proxyUrl?: string }, embed: Embed,
+  /** 出标签的本地打标器（spec id 或家族名 `wd14` / `pixai`；空＝后端默认 WD14） */
+  tagger = "",
 ) {
-  // 种子描述由后端用 WD14 标签生成（物体/服装/配饰只认标签），前端不再传
+  // 种子描述由后端用本地打标器标签生成（物体/服装/配饰只认标签），前端不再传
   return apiPost<GbcTagResult>("/rag/gbc-tag", {
-    id, repo_id: repoId, ...ragGbc(gbc, vlm), ...ragEmbed(embed),
+    id, repo_id: repoId, tagger, ...ragGbc(gbc, vlm), ...ragEmbed(embed),
   });
 }
 export interface SavedGbc {
@@ -420,6 +422,13 @@ export function recordVisualPreference(
     "/rag/visual-preference",
     { output_dir: outputDir, repo_id: repoId, winner_id: winnerId, loser_id: loserId, reason },
   );
+}
+
+export function describeFromTags(id: string, repoId: string, embed: Embed) {
+  // 已有标签 → TIPO 本地生成自然语描述（第 130 刀）；不重新打标、不花云端钱
+  return apiPost<{
+    ok: boolean; description: string; source: string; tags: number; model: string;
+  }>("/rag/describe-from-tags", { id, repo_id: repoId, ...ragEmbed(embed) });
 }
 
 export function setGenerationDescription(

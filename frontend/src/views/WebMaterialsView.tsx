@@ -14,7 +14,7 @@ import { useSettings } from "../stores/settings";
 import { activeVlmChat } from "../stores/settings";
 import { vlmGapMessage } from "../stores/settings";
 import { effectiveGlobalProxyUrl } from "../lib/modelProxy";
-import { TAG_MODES } from "../lib/repoGalleryShared";
+import { LOCAL_TAG_MODES, TAG_MODES } from "../lib/repoGalleryShared";
 import {
   generateMaterialMossLayout, loadMaterialTagView, runMaterialTag,
 } from "../lib/webMaterialTagging";
@@ -152,7 +152,7 @@ export function WebMaterialsView({
     const id = m.assetId;
     // 与资产库同口径：只在「VLM 真的没配好」时给精准指引（本地 GGUF 未导入 ≠ 没填模型），
     // 不要丢给编排层笼统的「未配置视觉模型」。
-    if (mode !== "wd14" && !activeVlmChat(settings)) {
+    if (!LOCAL_TAG_MODES.includes(mode) && !activeVlmChat(settings)) {
       flashNote(vlmGapMessage(settings), "error");
       return;
     }

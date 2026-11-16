@@ -347,12 +347,17 @@ def wd14_tag_asset(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict[str, o
 
 def tag_asset_with(asset_id: str, repo_id: str, model: str,
                    cfg: EmbedConfig) -> dict[str, object]:
-    """按指定打标器对单条资产反推打标（合并进 tags，不动原有）。可插拔，见 tagger_registry。"""
-    from app.services import tagger_registry, thumbnail_store, wd14_tagger
+    """按指定打标器对单条资产反推打标（合并进 tags，不动原有）。可插拔，见 tagger_registry。
+
+    `model` 可以是 spec id，也可以是家族名（`wd14` / `pixai`）。
+    """
+    from app.services import tagger_registry, thumbnail_store
 
     spec = tagger_registry.resolve(model)
-    if not wd14_tagger.model_available(spec.dir):
-        raise TaggerUnavailable(f"打标模型未安装：{spec.name}（请放到 {spec.dir}）")
+    if not tagger_registry.model_available(spec):
+        hint = tagger_registry.install_hint(spec)
+        raise TaggerUnavailable(
+            f"打标模型未安装：{spec.name}（请放到 {spec.dir}{'；' + hint if hint else ''}）")
     items = rag_store.list_generations(repo_id, cfg)
     item = next((i for i in items if i.get("id") == asset_id), None)
     if item is None:
@@ -360,7 +365,7 @@ def tag_asset_with(asset_id: str, repo_id: str, model: str,
     path = thumbnail_store.local_path_of_url(str(item.get("image_url") or ""))
     if path is None:
         raise ValueError("仅支持本机留存图片（远程图取不到字节）")
-    tags = [name for name, _score in tagger_registry.predict(model, path)]
+    tags = [name for name, _score in tagger_registry.predict(spec.id, path)]
     snap = rag_store.add_tag_snapshot(asset_id, repo_id, cfg, tags,
                                       model=spec.id, label=spec.name)
     if snap is None:
@@ -369,20 +374,83 @@ def tag_asset_with(asset_id: str, repo_id: str, model: str,
             "tags": snap["tags"], "total": len(snap["tags"])}
 
 
+def describe_from_tags(asset_id: str, repo_id: str, cfg: EmbedConfig,
+                       *, model_dir: str | None = None) -> dict[str, object]:
+    """已有标签 → TIPO → 自然语描述（第 130 刀）。
+
+    输入源＝**资产当前标签**（不重新打标、不碰场景图、不花云端钱）。给「已经打好标签的
+    资产补一段能直接读的描述」用。与 GBC 失败兜底的区别：这是**用户主动要文段**，
+    所以 TIPO 不可用 / 没产出时**明确报错**，不拿机械清单冒充自然语；
+    写入会**覆盖**现有 `description`（用户的意图就是重写它）。
+    """
+    from app.services import tipo_captioner
+
+    items = rag_store.list_generations(repo_id, cfg)
+    item = next((i for i in items if i.get("id") == asset_id), None)
+    if item is None:
+        raise AssetMissing("资产不存在")
+    tags = [str(tag).strip() for tag in (item.get("tags") or []) if str(tag).strip()]
+    if not tags:
+        raise ValueError("该资产还没有标签：先用 WD14 / PixAI 打标，再回来生成描述")
+    if not tipo_captioner.tipo_model_available(model_dir):
+        raise TaggerUnavailable(
+            "TIPO 模型未安装：把 KBlueLeaf/TIPO-200M 的七件放到 "
+            f"{tipo_captioner.tipo_model_dir()}（依赖见 backend/requirements-tipo.txt）")
+    text, source = tipo_captioner.fallback_caption(
+        tags, mechanical=gbc_tagger.caption_from_tags(tags), model_dir=model_dir)
+    if source != "tipo" or not text.strip():
+        raise ValueError("TIPO 未产出可用文段（判违规或推理失败）；原描述未改动")
+    if not rag_store.set_generation_description(asset_id, repo_id, cfg, text):
+        raise ValueError("描述写入失败（资产不在向量库？重启后端后再试）")
+    return {"ok": True, "description": text, "source": source,
+            "tags": len(tags), "model": "tipo"}
+
+
+def _save_fallback_description(asset_id: str, repo_id: str, cfg: EmbedConfig,
+                               text: str) -> bool:
+    """GBC 没产出时的兜底文段 → 资产 `description`（**仅在为空时写**）。
+
+    第 129 刀：用户定案「GBC 被驳回才换 TIPO，纯凭标签写文段」 ⇒ 文段要落得下来，
+    否则用户手里依旧什么都没有。**不覆盖已有描述**（VLM 写过的更贴图）。
+    写入失败只留痕、不抛——不能把 502 变成另一种错。
+    """
+    value = (text or "").strip()
+    if not value:
+        return False
+    try:
+        items = rag_store.list_generations(repo_id, cfg)
+        item = next((i for i in items if i.get("id") == asset_id), None)
+        if item is None or str(item.get("description") or "").strip():
+            return False
+        return bool(rag_store.set_generation_description(asset_id, repo_id, cfg, value))
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 兜底文段写失败不阻断原 502
+        _log.warning("GBC 兜底文段写入失败 id=%s: %s", asset_id, exc)
+        return False
+
+
 def gbc_tag_asset(asset_id: str, repo_id: str, *,
                   runtime: gbc_tagger.GbcRuntime, vlm_base_url: str, vlm_model: str,
-                  vlm_api_key: str, vlm_proxy: str = "", cfg: EmbedConfig) -> dict[str, object]:
-    """GBC 场景图打标：WD14 标签 → 种子描述 → 实体/关系图 + MOSS 布局 JSON。
+                  vlm_api_key: str, vlm_proxy: str = "", cfg: EmbedConfig,
+                  tagger: str | None = None) -> dict[str, object]:
+    """GBC 场景图打标：本地打标器标签 → 种子描述 → 实体/关系图 + MOSS 布局 JSON。
 
-    与 WD14 打标同样走「本机留存图片 + 新建标签快照」；图本身落 `asset_gbc` 侧表
+    `tagger` 指定出标签的引擎（spec id 或家族名 `wd14` / `pixai`；空＝默认 WD14）。
+    两条线并肩：WD14 快（448² 单图 1 s 级），PixAI 慢（1008² 单图十几秒）但词表大、
+    画师/角色/版权/风格分桶更全。
+    与本地打标同样走「本机留存图片 + 新建标签快照」；图本身落 `asset_gbc` 侧表
     （一次跑几分钟，重开详情不该再跑一遍）。GBC 环境/权重缺失抛 GbcUnavailable。
-    种子描述只由标签拼成：标签是物体的唯一真源，视觉模型不再参与「图里有什么」。
+    种子描述的**物体清单只由标签决定**（视觉模型不参与「图里有什么」）：主路径恒为
+    `gbc_tagger.caption_from_tags`（机械拼装），TIPO 只在 GBC 没产出时兜一段文段
+    （无构图，写 description + 进错误详情），见下面的 fallback 分支。
     """
-    from app.services import gbc_store, tagger_registry, thumbnail_store, wd14_tagger
+    from app.services import gbc_store, tagger_registry, thumbnail_store, tipo_captioner
 
-    spec = tagger_registry.resolve(None)
-    if not wd14_tagger.model_available(spec.dir):
-        raise TaggerUnavailable(f"WD14 模型未安装：GBC 路线仍需 WD14 出标签（{spec.dir}）")
+    spec = tagger_registry.resolve(tagger)
+    if not tagger_registry.model_available(spec):
+        hint = tagger_registry.install_hint(spec)
+        raise TaggerUnavailable(
+            f"打标模型未安装：GBC 路线仍需本地打标器出标签"
+            f"（{spec.name} → {spec.dir}{'；' + hint if hint else ''}）")
     items = rag_store.list_generations(repo_id, cfg)
     item = next((i for i in items if i.get("id") == asset_id), None)
     if item is None:
@@ -391,28 +459,50 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
     if path is None:
         raise ValueError("仅支持本机留存图片（远程图取不到字节）")
 
-    scored = tagger_registry.predict(None, path)[:gbc_tagger.MAX_TAGS]
+    # 只要 general 桶：角色名/作品名/画风不是画面物体。PixAI 的 character(8308)/copyright(2460)/
+    # style(4917) 词表又大又准，混进种描述会凭空长出实体与框（WD14 同口径，只是它这几类很少命中）。
+    scored = tagger_registry.predict(spec.id, path, categories=(0,))[:gbc_tagger.MAX_TAGS]
     # 种子描述只写标签里真有的物体（VLM 写描述会添剑/标题、把泳衣写成比基尼，
-    # 2026-11-07 实锤）。门槛与 GBC 的 tag_threshold 同一处。
-    caption = gbc_tagger.caption_from_tags(
-        [name for name, score in scored if score >= gbc_tagger.TAG_THRESHOLD])
-    if not caption:
+    # 2026-11-07 实锤）。门槛与 GBC 的 tag_threshold 同源：按打标器家族的 general 阈值
+    # （WD14 0.35 / PixAI 0.17），否则一家的标签会被另一家的门槛全挡掉。
+    threshold = tagger_registry.seed_threshold(spec)
+    object_tags = [name for name, score in scored if score >= threshold]
+    mechanical = gbc_tagger.caption_from_tags(object_tags)
+    if not mechanical:
         raise ValueError(
-            "WD14 没有识别出可用于 GBC 的物体标签（只有场景/身体/姿态标签），无法驱动场景图："
-            + "、".join(name for name, _score in scored[:12]))
-    graph = gbc_tagger.run_one(
-        image_path=path, caption=caption,
-        tags={name: score for name, score in scored},
-        rt=runtime, vlm_base_url=vlm_base_url, vlm_model=vlm_model,
-        vlm_api_key=vlm_api_key, vlm_proxy=vlm_proxy, key=asset_id,
-    )
+            f"{spec.name} 没有识别出可用于 GBC 的物体标签（只有场景/身体/姿态标签），"
+            "无法驱动场景图：" + "、".join(name for name, _score in scored[:12]))
+    # 主路径的种子描述**只用标签机械拼装**：GBC 靠名词逐字落成实体，TIPO 会改写词形
+    # （实测覆盖率 0.00–0.09）⇒ 不参与这条链（2026-11-16 用户定案）。
+    try:
+        graph = gbc_tagger.run_one(
+            image_path=path, caption=mechanical,
+            tags={name: score for name, score in scored},
+            rt=runtime, vlm_base_url=vlm_base_url, vlm_model=vlm_model,
+            vlm_api_key=vlm_api_key, vlm_proxy=vlm_proxy, key=asset_id,
+            tag_threshold=threshold,
+        )
+    except (gbc_tagger.GbcFailed, gbc_tagger.GbcUnavailable) as exc:
+        # 第 129 刀：GBC 被驳回 / 没生成 ⇒ 换 TIPO 兜底——**纯凭标签写一段文段，
+        # 不做构图分析**（没有实体框，也就不存在落词要求）。文段写进 description
+        # （仅当为空，不覆盖用户已有描述）并带进错误详情，前端可直接看到/复制。
+        text, source = tipo_captioner.fallback_caption(
+            object_tags, mechanical=mechanical)
+        _save_fallback_description(asset_id, repo_id, cfg, text)
+        # 前端 toast 直接显示 detail ⇒ 只带前 80 字，完整文段在资产描述里
+        preview = text if len(text) <= 80 else text[:80].rstrip() + "…"
+        raise type(exc)(
+            f"{exc}｜已按标签生成兜底文段（无构图，来源 {source}），见资产描述：{preview}"
+        ) from exc
     moss = gbc_tagger.to_moss(graph)
     moss_draft = gbc_tagger.to_moss(graph, draft=True)
     tags = [name for name, _score in scored]
     gbc_store.save(asset_id, repo_id, graph=graph, moss=moss, moss_draft=moss_draft, engine={
         "exe": runtime.exe, "sam3_dir": runtime.sam3_dir, "embed_dir": runtime.embed_dir,
         "device": runtime.device, "max_top_level": runtime.max_top_level,
-        "vlm_model": vlm_model, "caption": caption.strip(),
+        "vlm_model": vlm_model, "caption": mechanical.strip(),
+        # 主路径种子描述恒为机械拼装（TIPO 只在失败分支兜底，不进这张图）
+        "caption_source": "mechanical",
         "tagger": spec.id, "elapsed_s": graph.get("_elapsed_s") or 0,
         "tags": tags,
     })
@@ -446,7 +536,7 @@ def moss_layout_asset(asset_id: str, *, vlm_base_url: str, vlm_model: str,
         raise ValueError("这张图还没有 GBC 场景图：先跑一次 GBC 打标再生成官方布局")
     if not moss_layout.skeleton(saved["graph"]):
         raise ValueError(
-            "这张图的 GBC 场景图没有实体（items 为空）：WD14 没有识别出可用物体标签，"
+            "这张图的 GBC 场景图没有实体（items 为空）：打标器没有识别出可用物体标签，"
             "换一张主体更清晰的图重跑 GBC，再生成官方布局")
     row = asset_store.get_row(asset_id)
     if row is None:

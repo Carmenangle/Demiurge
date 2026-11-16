@@ -197,19 +197,28 @@ describe("runMaterialTag · 五档路由", () => {
 });
 
 describe("runMaterialTag · GBC 链", () => {
-  it("不再自己写整图描述：种子描述由后端用 WD14 标签生成", async () => {
+  it("不再自己写整图描述：种子描述由后端用本地打标器标签生成", async () => {
     vi.mocked(gbcTagAsset).mockResolvedValue(gbcResult);
     vi.mocked(generateMossLayout).mockResolvedValue(layoutResult);
     const r = await runMaterialTag(item, "gbc", deps);
     // 一次视觉模型调用都不在 GBC 打标前发生（布局那次是后端，不走 describeImage）
     expect(describeImage).not.toHaveBeenCalled();
     expect(imageDataUri).not.toHaveBeenCalled();
-    expect(gbcTagAsset).toHaveBeenCalledWith("asset-1", "web-materials", gbc, vlm, embed);
+    // 第六参＝打标器（空＝后端默认 WD14）
+    expect(gbcTagAsset).toHaveBeenCalledWith("asset-1", "web-materials", gbc, vlm, embed, "");
     expect(generateMossLayout).toHaveBeenCalledWith("asset-1", vlm);
     expect(r.ok).toBe(true);
     expect(r.tags).toEqual(["1girl", "skirt"]);
     expect(r.gbc?.moss_layout?.layout).toEqual(layoutResult.layout);
     expect(r.summary).toContain("官方布局已生成");
+  });
+
+  it("可指定 PixAI 出标签（家族名透传给后端）", async () => {
+    vi.mocked(gbcTagAsset).mockResolvedValue(gbcResult);
+    vi.mocked(generateMossLayout).mockResolvedValue(layoutResult);
+    await runMaterialTag(item, "gbc", { ...deps, tagger: "pixai" });
+    expect(gbcTagAsset).toHaveBeenCalledWith(
+      "asset-1", "web-materials", gbc, vlm, embed, "pixai");
   });
 
   it("GBC 引擎未配置时止损（不调外部引擎、不生成布局）", async () => {

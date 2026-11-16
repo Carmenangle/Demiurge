@@ -5,7 +5,7 @@ import {
   listGenerations, deleteDoc, setTags, describeImage, tagStats, pruneGenerations, pruneOrphanRepos,
   searchGenerations, setGenerationDescription, type Generation,
   indexVisualGenerations, recordVisualPreference, type VisualPreferenceReason,
-  generateThumbs, listTaggers, tagGeneration, listTagSnapshots, activateTagSnapshot,
+  generateThumbs, listTaggers, tagGeneration, describeFromTags, listTagSnapshots, activateTagSnapshot,
   type TaggerInfo, type TagSnapshot,
   gbcTagAsset, getGbcGraph, generateMossLayout, type SavedGbc,
   // P1-3 结构化搜索（FTS5）＋ P1-2 回收站（2026-10-18）
@@ -26,7 +26,7 @@ import { shouldLoadMore } from "../lib/infiniteScroll";
 import { subscribeJobActivities } from "../lib/jobActivity";
 import { createJob, tickJob, finishJob } from "../api/jobs";
 import { imageDataUri } from "../lib/imageData";
-import { AI_TAG_PROMPT, fmtCreatedAt, seqOf, TAG_MODE_HINT, TAG_MODES, VISION_DESC_PROMPT, VLM_TWO_PARA_PROMPT, type TagMode } from "../lib/repoGalleryShared";
+import { AI_TAG_PROMPT, fmtCreatedAt, LOCAL_TAG_MODES, seqOf, TAG_MODE_HINT, TAG_MODES, VISION_DESC_PROMPT, VLM_TWO_PARA_PROMPT, type TagMode } from "../lib/repoGalleryShared";
 
 import { ConfirmModal } from "./Modal";
 import { CopyButton } from "./CopyButton";
@@ -236,8 +236,8 @@ function GalleryTags({
       <button className="tag-add" title={TAG_MODE_HINT[mode] ?? "反推打标"}
         disabled={tagging} onClick={onTag}>
         {tagging ? "…"
-          : mode === "desc" ? <FileText size={11} />
-          : mode === "wd14" ? <Tag size={11} />
+          : mode === "desc" || mode === "tipo" ? <FileText size={11} />
+          : mode === "wd14" || mode === "pixai" ? <Tag size={11} />
           : mode === "ai" ? <Eye size={11} />
           : <Sparkles size={11} />}
       </button>
@@ -260,16 +260,22 @@ function GalleryTags({
           }))}
         />
       )}
-      {/* WD14 模型选择只在 WD14 模式下有意义 */}
-      {mode === "wd14" && taggers.filter((t) => t.available).length > 1 && taggerModel && (
-        <TagPillSelect
-          label="打标模型"
-          title="反推打标模型"
-          value={taggerModel}
-          onChange={onTagger}
-          options={taggers.filter((t) => t.available).map((t) => ({ value: t.id, label: t.name }))}
-        />
-      )}
+      {/* 打标模型选择：wd14/pixai 档只列本家族；gbc 档列全部（它的标签来源就在这里选） */}
+      {(() => {
+        const family = mode === "wd14" ? "wd14" : mode === "pixai" ? "pixai" : mode === "gbc" ? "" : null;
+        if (family === null) return null;
+        const opts = taggers.filter((t) => t.available && (!family || t.family === family));
+        if (opts.length < 2 || !taggerModel) return null;
+        return (
+          <TagPillSelect
+            label="打标模型"
+            title={mode === "gbc" ? "GBC 出标签用的本地打标器" : "反推打标模型"}
+            value={taggerModel}
+            onChange={onTagger}
+            options={opts.map((t) => ({ value: t.id, label: t.name }))}
+          />
+        );
+      })()}
       {g.tags.length > 0 && (
         <button className="tag-add" title="清除全部标签" onClick={onClear}>
           <Trash2 size={11} />
@@ -1448,12 +1454,31 @@ export function RepoGallery({
   const tagModeLabel = (mode: string) =>
     TAG_MODES.find((m) => m.value === mode)?.label ?? mode;
 
+  // 当前模式实际生效的打标器：wd14 / pixai 只在本家族里挑（模式与家族一一对应），
+  // gbc 用下拉里选中的那个（任意家族）。找不到返回空串 ⇒ 后端按默认打标器走。
+  const taggerForMode = useCallback((mode: string) => {
+    const usable = taggers.filter((t) => t.available);
+    const family = mode === "wd14" ? "wd14" : mode === "pixai" ? "pixai" : "";
+    const pool = family ? usable.filter((t) => t.family === family) : usable;
+    return pool.find((t) => t.id === taggerModel)?.id || pool[0]?.id || "";
+  }, [taggers, taggerModel]);
+
   // 单张反推核心（不碰 UI 态）：返回 {ok, summary}。批量/单图都走它。
   // 2026-10-19：拆出来是为了让「单图」和「批量所选」共用同一份逻辑 + 都能登记 job。
   const reverseOne = async (g: Generation, mode: string) => {
     const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
-    if (mode === "wd14") {
-      const result = await tagGeneration(taggerModel, g.id, repoId, embed);
+    if (mode === "tipo") {
+      // 第 130 刀：已有标签 → TIPO → 自然语文段（不重新打标、不碰场景图、不花钱）
+      const r = await describeFromTags(g.id, repoId, embed);
+      patchItem(g.id, { description: r.description });
+      return {
+        ok: true,
+        summary: `TIPO 文段（${r.tags} 个标签）：${r.description.slice(0, 40)}…`,
+      };
+    }
+    if (mode === "wd14" || mode === "pixai") {
+      // 打标器按模式家族解析成具体 spec id（后端同样认家族名 `wd14`/`pixai`，双保险）
+      const result = await tagGeneration(taggerForMode(mode), g.id, repoId, embed);
       const snaps = await refreshSnapshots(g.id, repoId);
       patchItem(g.id, {
         tags: result.tags,
@@ -1468,9 +1493,9 @@ export function RepoGallery({
         return { ok: false, summary: "GBC 引擎未配置" };
       }
       if (!vlmChat) { showToast(vlmGapMessage(settings), "error"); return { ok: false, summary: "未配置视觉模型" }; }
-      // GBC 的种子描述由后端用 WD14 标签生成（物体/服装/配饰只认标签）；前端不再
-      // 花一次视觉模型调用写整图描述，也不再缓存
-      const result = await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed);
+      // GBC 的种子描述由后端用**本地打标器**标签生成（物体/服装/配饰只认标签；打标器
+      // 在模式条里选 WD14 或 PixAI）；前端不再花一次视觉模型调用写整图描述，也不再缓存
+      const result = await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode));
       const snaps = await refreshSnapshots(g.id, repoId);
       patchItem(g.id, {
         tags: result.tags,
@@ -1531,7 +1556,7 @@ export function RepoGallery({
   // 单图也走这条（total=1），保证「后台活动」对反推不再瞎眼（2026-10-19 用户实锤）。
   const runReverseBatch = async (targets: Generation[], mode: string) => {
     if (targets.length === 0) return;
-    if (!vlmChat && mode !== "wd14") { showToast(vlmGapMessage(settings), "error"); return; }
+    if (!vlmChat && !LOCAL_TAG_MODES.includes(mode)) { showToast(vlmGapMessage(settings), "error"); return; }
     const labelOf = (g: Generation) => g.prompt?.slice(0, 12) || g.id.slice(0, 8);
     let jobId = "";
     try {
@@ -2602,7 +2627,7 @@ export function RepoGallery({
                   mode={tagMode}
                   onMode={setTagMode}
                   taggers={taggers}
-                  taggerModel={taggerModel}
+                  taggerModel={taggerForMode(tagMode)}
                   onTagger={setTaggerModel}
                   onActivateSnapshot={(sid) => activateSnapshot(active, sid)}
                   onSearch={(t) => { setTagQuery(`${t}，`); setPage(1); setActive(null); }}

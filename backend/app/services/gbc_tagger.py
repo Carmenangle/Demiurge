@@ -30,8 +30,9 @@ _WORK_ROOT = DATA_DIR / "tmp" / "gbc"
 API_KEY_ENV = "DEMIURGE_GBC_VLM_KEY"
 _KEEP_WORK_DIRS = 20
 MAX_TAGS = 32
-#: WD14 置信度门槛。GBC 只把过线的标签落成实体，种子描述也必须按同一门槛生成，
-#: 否则描述会点名一个 GBC 根本不会产出的物体。build_config 与本文件的描述生成共用。
+#: 默认置信度门槛（WD14 的 general 阈值）。GBC 只把过线的标签落成实体，种子描述也必须按
+#: 同一门槛生成，否则描述会点名一个 GBC 根本不会产出的物体。⚠ 2026-11-14 起门槛随打标器
+#: 家族走（`tagger_registry.seed_threshold`：WD14 0.35 / PixAI 0.17），本常量只是缺省值。
 TAG_THRESHOLD = 0.35
 
 #: 姿态/朝向白名单（2026-11-07）：GBC 摘要由视觉模型写，姿势词会错（俯卧被写成
@@ -106,6 +107,13 @@ _GAZE_TAGS = frozenset({
     "looking at viewer", "looking ahead", "looking to the side", "looking down",
     "looking up", "facing viewer",
 })
+#: 背景/构图头词（2026-11-14）：`sky` 早就在 _NON_OBJECT_TAGS 里，但那张表只做**整串**匹配，
+#: `blue sky` / `ocean` / `beach` 这类会漏过去变成实体。PixAI 这类场景词命中率明显高于 WD14
+#: （它把 background 也当普通标签打），所以按**头词**再挡一层——GBC 给"beach"框出来的必然是整张图。
+_BACKGROUND_HEADS = frozenset({
+    "sky", "cloud", "clouds", "ocean", "sea", "water", "waves", "beach", "sand",
+    "sunlight", "sunset", "sunrise", "horizon", "angle",
+})
 
 #: 云端 VLM 的输出预算。GBC 默认实体请求只给 512 tokens，DeepSeek 这类推理模型
 #: 一次就烧掉 457 个思考 tokens，正文 JSON 被截断后整个实体被静默丢弃（2026-11-07 实测）。
@@ -175,8 +183,14 @@ def _is_cloud_endpoint(base_url: str) -> bool:
 
 
 def build_config(*, work_dir: Path, job_path: Path, sink_path: Path, rt: GbcRuntime,
-                 vlm_base_url: str, vlm_model: str, has_api_key: bool) -> str:
-    """生成 GBC 的 Python 配置文本（pprint 输出即合法 Python 字面量）。"""
+                 vlm_base_url: str, vlm_model: str, has_api_key: bool,
+                 tag_threshold: float = TAG_THRESHOLD) -> str:
+    """生成 GBC 的 Python 配置文本（pprint 输出即合法 Python 字面量）。
+
+    `tag_threshold` 由调用方按**打标器家族**给（WD14 0.35 / PixAI 0.17）：两家概率标定不同，
+    GBC 这一步是「标签分值过线才落成实体」，门槛与种子描述必须同源，否则描述点名了
+    GBC 不会产出的物体。
+    """
     endpoint: dict[str, object] = {
         "base_url": (vlm_base_url or "").strip().rstrip("/"),
         "max_inflight": 1,
@@ -211,7 +225,7 @@ def build_config(*, work_dir: Path, job_path: Path, sink_path: Path, rt: GbcRunt
         "sink": {"kind": "graphs", "path": str(sink_path)},
         "controls": {
             "root": "tags",
-            "tag_threshold": TAG_THRESHOLD,
+            "tag_threshold": float(tag_threshold),
             "max_top_level": max(1, int(rt.max_top_level)),
             "prompts": "json",
             # 单轮就够覆盖顶层物体；放宽轮次在 CPU 上会跑十几分钟（2026-11-05 实测）。
@@ -257,19 +271,24 @@ def _is_object_phrase(text: str) -> bool:
         return False
     if text in _GAZE_TAGS or text in _EXPRESSION_TAGS:
         return False
+    if len(text) < 3:  # 水印/文字标签会漏出单字母（"w" / "v"），不当物体
+        return False
     if re.sub(r"\s+", "_", text) in POSE_TAGS:
         return False
     head = text.split()[-1]
     if head.endswith("ing"):
         return False
+    if head in _BACKGROUND_HEADS:
+        return False
     return head not in _PERSON_HEADS and not _part_head(head) and head not in _BODY_HEADS
 
 
-def caption_from_tags(tags: object) -> str:
-    """WD14 标签（按置信度排序）→ GBC 种子描述：只点名标签里真有的物体。
+def object_phrases(tags: object) -> list[str]:
+    """标签 → 「能被 GBC 落成实体」的物体短语清单（按传入顺序，已去重与去包含）。
 
-    GBC 按「名词在描述里逐字出现」把标签落成实体，所以描述必须是标签的名词清单，
-    而不是另一轮视觉模型的自由发挥。返回空串 = 没有可用的物体标签。
+    这是第 99 刀「物体真源＝标签」的单点实现：`caption_from_tags` 用它拼机械描述。
+    `tipo_captioner.object_coverage` 也吃它的输出，用来**度量** TIPO 文本与标签清单的重合度
+    （第 129 刀后不再是闸——那套"过闸替换"已撤，TIPO 只做 GBC 失败时的兜底文段）。
     """
     phrases: list[str] = []
     for tag in tags if isinstance(tags, (list, tuple)) else []:
@@ -289,8 +308,18 @@ def caption_from_tags(tags: object) -> str:
             phrases.append(phrase)
     # 英文修饰语在前 ⇒ 短词是长词的后缀短语时只留最具体的那个
     # （swimsuit / one-piece swimsuit ⊂ white one-piece swimsuit）。
-    kept = [text for text in phrases
+    return [text for text in phrases
             if not any(other != text and other.endswith(" " + text) for other in phrases)]
+
+
+def caption_from_tags(tags: object) -> str:
+    """WD14/PixAI 标签（按置信度排序）→ GBC 种子描述：只点名标签里真有的物体。
+
+    GBC 按「名词在描述里逐字出现」把标签落成实体，所以描述必须是标签的名词清单，
+    而不是另一轮视觉模型的自由发挥。返回空串 = 没有可用的物体标签。
+    第 128 刀起这是**第三层兜底**：TIPO 扩写可用且过闸时由它顶上（见 tipo_captioner）。
+    """
+    kept = object_phrases(tags)
     if not kept:
         return ""
     return "Objects in the image: " + ", ".join(kept) + "."
@@ -520,7 +549,8 @@ def _read_graph(sink_path: Path) -> dict:
 
 def run_one(*, image_path: Path, caption: str, tags: dict[str, float], rt: GbcRuntime,
             vlm_base_url: str, vlm_model: str, vlm_api_key: str = "",
-            vlm_proxy: str = "", key: str = "") -> dict:
+            vlm_proxy: str = "", key: str = "",
+            tag_threshold: float = TAG_THRESHOLD) -> dict:
     """跑一次 GBC，返回 graph dict（`vertices/img_size/detail_caption`）。"""
     missing = missing_parts(rt)
     if missing:
@@ -545,7 +575,7 @@ def run_one(*, image_path: Path, caption: str, tags: dict[str, float], rt: GbcRu
     config_path.write_text(
         build_config(work_dir=work_dir, job_path=job_path, sink_path=sink_path, rt=rt,
                      vlm_base_url=vlm_base_url, vlm_model=vlm_model,
-                     has_api_key=bool(vlm_api_key)),
+                     has_api_key=bool(vlm_api_key), tag_threshold=tag_threshold),
         encoding="utf-8",
     )
 

@@ -297,11 +297,13 @@ def tag_generation(req: TaggerTagRequest) -> dict[str, object]:
 class GbcTagRequest(EmbedAuth):
     """GBC 场景图打标：运行环境 + VLM 都走 wire 透传（与 embed 同模式）。
 
-    前端不传整图描述：种子描述由后端按 WD14 标签生成（标签是物体真源）；
-    `vlm_*` 只用于 GBC 自己给实体写观察。
+    前端不传整图描述：种子描述由后端按**标签**生成（标签是物体真源）；
+    `vlm_*` 只用于 GBC 自己给实体写观察。`tagger` 选本地打标器（spec id 或家族名
+    `wd14` / `pixai`，空＝默认），两条线共用这一条 GBC 链路。
     """
     id: str
     repo_id: str = "home"
+    tagger: str = ""
     gbc_exe: str = ""
     sam3_dir: str = ""
     embed_dir: str = ""
@@ -316,7 +318,7 @@ class GbcTagRequest(EmbedAuth):
 
 @router.post("/gbc-tag")
 def gbc_tag(req: GbcTagRequest) -> dict[str, object]:
-    """GBC 场景图打标：WD14 出标签，GBC 产出实体/关系图 + MOSS 布局 JSON。
+    """GBC 场景图打标：本地打标器（WD14 / PixAI）出标签，GBC 产出实体/关系图 + MOSS 布局 JSON。
 
     GBC 是外部引擎（自带 torch/SAM-3），未配置或权重缺失回 503 并点名缺件。
     """
@@ -332,11 +334,37 @@ def gbc_tag(req: GbcTagRequest) -> dict[str, object]:
             req.id, req.repo_id, runtime=runtime,
             vlm_base_url=req.vlm_base_url, vlm_model=req.vlm_model,
             vlm_api_key=req.vlm_api_key, vlm_proxy=req.vlm_proxy, cfg=req.embed_cfg(),
+            tagger=req.tagger,
         )
     except gbc_tagger.GbcUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except gbc_tagger.GbcFailed as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except asset_library.TaggerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except asset_library.AssetMissing as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class DescribeFromTagsRequest(EmbedAuth):
+    """已有标签 → TIPO → 自然语描述（不重新打标、不碰场景图）。"""
+    id: str
+    repo_id: str = "home"
+    model_dir: str = ""
+
+
+@router.post("/describe-from-tags")
+def describe_from_tags(req: DescribeFromTagsRequest) -> dict[str, object]:
+    """用资产**已有标签**跑 TIPO 本地生成一段自然语描述，写回 `description`。
+
+    给「已经打好标签、想要一段能读的描述」的场景。TIPO 是软依赖（模型目录 +
+    transformers/torch）：未就绪回 503 并点名缺什么；资产没标签回 400（不偷偷先打标）。
+    """
+    try:
+        return asset_library.describe_from_tags(
+            req.id, req.repo_id, req.embed_cfg(), model_dir=req.model_dir or None)
     except asset_library.TaggerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except asset_library.AssetMissing as exc:

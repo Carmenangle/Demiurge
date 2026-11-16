@@ -66,7 +66,7 @@ const EXPECTED: Record<string, string[]> = {
     "WEB_MATERIALS_REPO_ID", "listGenerations", "wd14Tag", "TaggerInfo", "listTaggers",
     "tagGeneration", "TagSnapshot", "listTagSnapshots", "activateTagSnapshot", "deleteTagSnapshot",
     "generateThumbs", "searchGenerations", "VisualPreferenceReason", "recordVisualPreference",
-    "setGenerationDescription", "indexVisualGenerations", "describeMissingAssets",
+    "setGenerationDescription", "describeFromTags", "indexVisualGenerations", "describeMissingAssets",
     "pruneGenerations", "pruneOrphanRepos", "RepoSyncRepo", "RepoSyncReport", "repoSyncReport",
     "repoSyncFix", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
     "clearTrash", "TagStat", "tagStats", "setTags", "deleteDoc", "updateDoc",

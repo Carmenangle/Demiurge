@@ -4,8 +4,8 @@
 // 落在合成仓库 `web-materials`，三个后端打标端点都只认 asset_id + repo_id。
 // GBC 复用资产库同一条链：英文场景描述缓存 + 打标后自动生成官方布局 JSON。
 import {
-  describeImage, ensureWebMaterialIndex, gbcTagAsset, generateMossLayout, getGbcGraph,
-  listTagSnapshots, setGenerationDescription, tagFromText, tagGeneration,
+  describeImage, describeFromTags, ensureWebMaterialIndex, gbcTagAsset, generateMossLayout,
+  getGbcGraph, listTagSnapshots, setGenerationDescription, tagFromText, tagGeneration,
   WEB_MATERIALS_REPO_ID, type Embed, type MossLayoutPayload, type SavedGbc, type WebMaterial,
 } from "../api/ai";
 import type { GbcEngine } from "../stores/settings";
@@ -20,6 +20,8 @@ export interface MaterialTagDeps {
   embed: Embed;
   /** 素材根目录（<outputDir>/_web_materials）；补登记历史素材用 */
   outputDir: string;
+  /** GBC 出标签用的本地打标器（spec id 或家族名；空＝后端默认 WD14） */
+  tagger?: string;
 }
 
 export interface MaterialTagOutcome {
@@ -61,10 +63,20 @@ export async function runMaterialTag(
   const repoId = WEB_MATERIALS_REPO_ID;
   const { vlm, embed } = deps;
 
-  if (mode === "wd14") {
-    // model 传空 = 后端默认打标器（与资产库「WD14 本地」同一档）
-    const result = await tagGeneration("", id, repoId, embed);
+  if (mode === "wd14" || mode === "pixai") {
+    // model 传空 = 后端默认打标器；pixai 传家族名，由后端解析到已装好的 PixAI 模型
+    const result = await tagGeneration(mode === "pixai" ? "pixai" : "", id, repoId, embed);
     return { ok: true, summary: `${result.total} 个标签`, tags: result.tags };
+  }
+
+  if (mode === "tipo") {
+    // 第 130 刀：已有标签 → TIPO 本地扩写（不重新打标、不碰场景图）。无标签会 400。
+    const r = await describeFromTags(id, repoId, embed);
+    return {
+      ok: true,
+      summary: `${r.tags} 个标签 → TIPO 文段：${r.description.slice(0, 40)}…`,
+      description: r.description,
+    };
   }
 
   if (mode === "gbc") {
@@ -73,9 +85,9 @@ export async function runMaterialTag(
       return { ok: false, summary: GBC_NOT_CONFIGURED };
     }
     if (!vlm) return { ok: false, summary: "未配置视觉模型" };
-    // GBC 的种子描述由后端用 WD14 标签生成（物体/服装/配饰只认标签）；前端不再
+    // GBC 的种子描述由后端用本地打标器标签生成（物体/服装/配饰只认标签）；前端不再
     // 花一次视觉模型调用写整图描述，也不再缓存
-    const result = await gbcTagAsset(id, repoId, gbc, vlm, embed);
+    const result = await gbcTagAsset(id, repoId, gbc, vlm, embed, deps.tagger || "");
     const base = `${result.total} 个标签 · ${result.outline.entities.length} 物体 / `
       + `${result.outline.relations.length} 条关系（${Math.round(result.elapsed_s)}s）`
       + (result.warning ? `；${result.warning}` : "");

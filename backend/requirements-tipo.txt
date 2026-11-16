@@ -1,0 +1,23 @@
+# TIPO caption 扩写（Danbooru tags → 自然语）的可选本地依赖。
+# 不放入基础离线 vendor（与 requirements-reranker.txt 同款口径）：未安装时
+# `services/tipo_captioner` 整层跳过，GBC 种子描述回退 `caption_from_tags`（不阻断出图）。
+#
+# 模型权重放 `backend/data/models/tipo/`（HF: KBlueLeaf/TIPO-200M，transformers 格式）：
+#   config.json / generation_config.json / model.safetensors / tokenizer.model /
+#   tokenizer_config.json / special_tokens_map.json / added_tokens.json
+#
+# ⚠ 实测三条硬约束（2026-11-16 本机装机）：
+#   1. **transformers 必须 <5**：5.x 移除 slow tokenizer，`tokenizer.model`（SentencePiece）
+#      会被当 tiktoken BPE 解析 ⇒ `Error parsing line b'\x0e'`。4.46.3 实测可用。
+#   2. **sentencepiece 必装**：不装则 transformers 回退 tiktoken 提取器，同样解析失败。
+#   3. **protobuf 必须 >=7.36**：sentencepiece 0.2.3 的 gencode 是 7.36.1，
+#      低于它会在 import 时抛 `VersionError`（本机原为 7.35.1）。
+#   torch 装 CPU wheel 即可（约 250 MB，不必 CUDA 版）：
+#     pip install torch --index-url https://download.pytorch.org/whl/cpu
+#
+# ⚠ 不依赖 tipo-kgen / llama-cpp：prompt 模板与输出解析在 `tipo_captioner` 内按官方
+# `apply_tipo_prompt` / `parse_tipo_result` 逐字对齐，并用测试锁住形状。
+transformers>=4.41,<5
+sentencepiece>=0.2.0
+protobuf>=7.36
+torch>=2.2
