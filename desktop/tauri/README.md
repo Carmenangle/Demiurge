@@ -44,6 +44,21 @@ WPF 壳（`../Demiurge.Desktop`）的换壳实现。**合同不变**：
 创建失败，错成 `Failed to setup app: 拒绝访问。 (os error 5)`，窗口根本不出现。所以这里一律
 `.data_directory(<home>/webview2)`。诊断手法与完整证据见 `../README.md` 的 Tauri 小节。
 
+## 🔴 页面拖放必须走原生 WebView2（2026-11-16）
+
+Tauri 2 默认 `dragDropEnabled = true`：`tauri-runtime-wry` 会给 wry 一个拖放处理器，wry 先
+`ICoreWebView2Controller4::SetAllowExternalDrop(false)`，再枚举窗口子级 `RevokeDragDrop` + `RegisterDragDrop`，
+把 OLE 投放从页面手里抢走。前端所有 HTML5 拖放（资产库整页拖入、角色卡、世界书、对话框附件、上网素材）
+**一条都不会触发**，表现为「拖到 exe 窗口上卡一下、什么也没发生」；`DoDragDrop` 仍返回 `Copy`，极具迷惑性。
+本壳没有也**不需要** Rust 侧 `DragDropEvent` 消费者，所以 `build_window_with` 必须挂
+`.disable_drag_drop_handler()`（tauri 2.12.5 官方注释：Windows 上要用 HTML5 拖放 API 就必须禁用它）。
+
+**真机验证（2026-11-16）**：以同一 Tauri 构建参数开临时窗口载入真实 `http://127.0.0.1:8010/`，
+系统级 OLE 拖放（WPF `DoDragDrop` + `mouse_event`，`WindowFromPoint` 校验落点）⇒ 页面覆盖层依次出现
+`DRAG_ENTER types=Files` 与 `DROP_OK files=1 name=probe_payload.xyz`，页面自己的输入框同时挂上文件 chip。
+重建根 exe（sha1 `0babf6ea…`，13,998,080 B），`--self-test` 19/19。⚠ 换壳后旧进程仍持旧映像，
+必须**彻底关闭再打开**才生效。
+
 ## 安装版布局（2026-10-24，第一步）
 
 便携包是「整目录可写」；安装版可能落在 `Program Files`（只读），所以三层必须拆开：

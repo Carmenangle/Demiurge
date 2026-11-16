@@ -398,6 +398,9 @@ fn build_window_with(
             window_settings.height.unwrap_or(settings::DEFAULT_HEIGHT),
         )
         .data_directory(data_dir)
+        // 页面走 HTML5 拖放（资产库/角色卡/世界书/上网素材，与浏览器版同一条路径）：
+        // 保留 wry 的处理器会 SetAllowExternalDrop(false) 抢走 OLE 投放，页面收不到 drop。
+        .disable_drag_drop_handler()
         // 导航白名单（对齐 WPF 壳 MainWindow 的 OnNavigationStarting/OnNewWindowRequested）：
         // 主窗口只留本应用自己的页面，其余导航取消；只有 http(s) 外链才转系统浏览器，
         // file:/ms-*/intent: 等系统协议一律不交处理器。
