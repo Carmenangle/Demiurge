@@ -333,8 +333,12 @@ export const CardNodeComponent = memo(function CardNodeComponent({ id, data, sel
         <div style={{ display: "flex", gap: 8, flex: 1, minHeight: 0 }}>
           {/* 左侧：视频 */}
           <div style={{ flex: "0 0 55%", minWidth: 0 }}>
-            <video src={genMediaUrl(d.gens[0])} poster={d.gens[0]?.thumbUrl || undefined} controls
-              style={{ width: "100%", aspectRatio: "16/9", borderRadius: 6, background: "#000" }} />
+            {/* 比例真源＝视频自身宽高比（loadedmetadata 量测，复用图片那条 naturalSize 通道）；写死 16/9 会把竖版视频压成宽框。 */}
+            <video src={genMediaUrl(d.gens[0])} poster={d.gens[0]?.thumbUrl || undefined} controls preload="metadata"
+              onLoadedMetadata={(e) => { const v = e.currentTarget; if (v.videoWidth && d.gens[0]) d.onImgLoaded(d.gens[0].image_url, v.videoWidth, v.videoHeight); }}
+              ref={(el) => { if (el && el.readyState >= 1 && el.videoWidth && d.gens[0] && !d.naturalSize) d.onImgLoaded(d.gens[0].image_url, el.videoWidth, el.videoHeight); }}
+              style={{ width: "100%", maxHeight: "100%", objectFit: "contain",
+                aspectRatio: size && size.w > 0 ? `${size.w} / ${size.h}` : "16/9", borderRadius: 6, background: "#000" }} />
           </div>
           {/* 右侧：提示词 + 视频参数 */}
           <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4, overflow: "hidden" }}>
