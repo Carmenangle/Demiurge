@@ -101,20 +101,26 @@ def describe_datauri(vlm: dict, data_uri: str, hint: str = "") -> str:
     return _llm.flatten_content(resp.content).strip()
 
 
-def missing_description_assets(repo_ids: list[str]) -> list[dict]:
-    """列出「缺描述」的图片资产（排除回收站；全量，不受分页限制）。"""
+def missing_description_assets(repo_ids: list[str],
+                               group_ids: list[str] | None = None) -> list[dict]:
+    """列出「缺描述」的图片资产（排除回收站；全量，不受分页限制）。
+
+    group_ids 非空 ⇒ 组作用域优先（组可跨仓库，此时不看 repo_ids）。
+    """
     from app.services import asset_store
 
-    rows = asset_store.list_assets(repo_ids, media_type="image")
+    rows = asset_store.list_assets(
+        None if group_ids else repo_ids, media_type="image", group_ids=group_ids)
     return [r for r in rows if not str(r.get("description") or "").strip()]
 
 
 def run_describe_missing(job_id: str, repo_ids: list[str], cfg, vlm: dict,
-                         hint: str = "", concurrency: int = CONCURRENCY) -> dict:
+                         hint: str = "", concurrency: int = CONCURRENCY,
+                         group_ids: list[str] | None = None) -> dict:
     """批量补描述（后台线程里跑）。逐张 tick，可协作式取消。返回 {ok, failed, total}。"""
     from app.services import rag_store
 
-    targets = missing_description_assets(repo_ids)
+    targets = missing_description_assets(repo_ids, group_ids)
     jobs.set_total(job_id, len(targets))
     if not targets:
         jobs.set_detail(job_id, "没有缺描述的资产")

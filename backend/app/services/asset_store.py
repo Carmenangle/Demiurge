@@ -168,6 +168,62 @@ def upsert_asset(item: dict) -> None:
         conn.close()
 
 
+def replace_asset(item: dict) -> None:
+    """覆盖写：与 upsert_asset 的 coalesce 语义相反，空 prompt/description/tags 也如实落库。
+
+    只给导入链的「同名覆盖」用（2026-11-16 用户定案：覆盖＝完全以这次拖入的文件为准）。
+    `deleted_at` 一并清空——用户明确覆盖了这个文件名，记录必须回到可见区，
+    否则会出现「盘上是新文件、列表里却在回收站」。其余调用方仍走 upsert_asset。
+    """
+    tags = item.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t for t in tags.split(",") if t.strip()]
+    tags = [str(t).strip() for t in tags if str(t).strip()]
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute(
+                """
+                insert into assets (
+                    id, repo_id, kind, media_type, source, image_url, thumb_url,
+                    prompt, description, tags_json, template_name, model_name,
+                    lora_names, created_at, deleted_at, source_url, source_meta, derived_from
+                ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                on conflict(id) do update set
+                    repo_id=excluded.repo_id, kind=excluded.kind,
+                    media_type=excluded.media_type, source=excluded.source,
+                    image_url=excluded.image_url, thumb_url=excluded.thumb_url,
+                    prompt=excluded.prompt, description=excluded.description,
+                    tags_json=excluded.tags_json,
+                    template_name=excluded.template_name, model_name=excluded.model_name,
+                    lora_names=excluded.lora_names, created_at=excluded.created_at,
+                    deleted_at=null,
+                    source_url=excluded.source_url, source_meta=excluded.source_meta,
+                    derived_from=excluded.derived_from
+                """,
+                (
+                    item["id"], item.get("repo_id") or "", item.get("kind") or "generation",
+                    item.get("media_type") or "image", item.get("source") or "",
+                    item.get("image_url") or "", item.get("thumb_url") or "",
+                    item.get("prompt") or "", item.get("description") or "",
+                    json.dumps(tags, ensure_ascii=False),
+                    item.get("template_name") or "", item.get("model_name") or "",
+                    item.get("lora_names") or "", int(item.get("created_at") or 0),
+                    item.get("deleted_at"),
+                    item.get("source_url") or "", item.get("source_meta") or "",
+                    item.get("derived_from") or "[]",
+                ),
+            )
+            conn.execute("delete from asset_tags where asset_id = ?", (item["id"],))
+            if tags:
+                conn.executemany(
+                    "insert or ignore into asset_tags (asset_id, tag, repo_id) values (?,?,?)",
+                    [(item["id"], t, item.get("repo_id") or "") for t in tags],
+                )
+    finally:
+        conn.close()
+
+
 def upsert_from_generation(repo_id: str, metadata: dict, doc_id: str) -> None:
     """Chroma generation metadata → 主表（双写入口；键名沿用 metadata 真源）。"""
     meta = metadata or {}
@@ -239,6 +295,9 @@ def delete_rows(ids: list[str]) -> int:
             conn.execute(f"delete from assets where id in ({_placeholders(ids)})", ids)
             conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(ids)})", ids)
             conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(ids)})", ids)
+            # 组成员随资产一起清：留着悬空 asset_id 会让组角标虚高（2026-11-16）
+            conn.execute(
+                f"delete from asset_group_items where asset_id in ({_placeholders(ids)})", ids)
         return len(ids)
     finally:
         conn.close()
@@ -294,6 +353,8 @@ def clear_trash(repo_ids: list[str]) -> int:
                 conn.execute(f"delete from assets where id in ({_placeholders(ids)})", ids)
                 conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(ids)})", ids)
                 conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(ids)})", ids)
+                conn.execute(
+                    f"delete from asset_group_items where asset_id in ({_placeholders(ids)})", ids)
         return len(ids)
     finally:
         conn.close()
@@ -314,15 +375,43 @@ def _scope_clause(repo_ids: list[str] | None, deleted: bool,
     return " and ".join(clauses), args
 
 
+def _group_clause(group_id: str = "", ungrouped: bool = False,
+                  alias: str = "", group_ids: list[str] | None = None) -> tuple[str, list]:
+    """资产组作用域（2026-11-16）：group_id 非空＝只看该组成员；ungrouped＝只看未归组。
+
+    组视图是**独立范围**（组可跨仓库）⇒ 调用方此时不应再叠 repo_id 过滤，
+    否则「仓库被删/改名后组里的图消失」。两者同时给时 group_id 优先。
+    group_ids（组中组维护作用域）＝属于其中任一组；优先级排在单个 group_id 之后。
+    """
+    prefix = f"{alias}." if alias else ""
+    if group_id:
+        return (f"{prefix}id in (select asset_id from asset_group_items where group_id = ?)",
+                [group_id])
+    ids = [str(g) for g in (group_ids or []) if str(g)]
+    if ids:
+        return (f"{prefix}id in (select asset_id from asset_group_items "
+                f"where group_id in ({_placeholders(ids)}))", ids)
+    if ungrouped:
+        return f"{prefix}id not in (select asset_id from asset_group_items)", []
+    return "", []
+
+
 def list_assets(repo_ids: list[str] | None, *, limit: int = 0, before_ts: int = 0,
-                media_type: str = "", deleted: bool = False, offset: int = 0) -> list[dict]:
+                media_type: str = "", deleted: bool = False, offset: int = 0,
+                group_id: str = "", ungrouped: bool = False,
+                group_ids: list[str] | None = None) -> list[dict]:
     """列表（created_at 倒序）。limit=0 ⇒ 全量。
 
     deleted=True ⇒ 回收站视图（按 deleted_at 倒序）。
     offset>0 ⇒ 按偏移取（2026-10-19：分页条要显示「共 N 页」并直达任意页，
     光有 keyset 游标做不到——前端不知道总页数，也只能顺序翻）。
+    group_id/ungrouped/group_ids ⇒ 资产组作用域（2026-11-16，见 `_group_clause`）。
     """
     where, args = _scope_clause(repo_ids, deleted)
+    gwhere, gargs = _group_clause(group_id, ungrouped, group_ids=group_ids)
+    if gwhere:
+        where += " and " + gwhere
+        args.extend(gargs)
     if media_type:
         where += " and media_type = ?"
         args.append(media_type)
@@ -375,14 +464,20 @@ def _fts_query(text: str) -> str:
 
 def search_assets(repo_ids: list[str] | None, *, q: str = "", tags: tuple[str, ...] | list[str] = (),
                   media_type: str = "", limit: int = 0, before_ts: int = 0,
-                  deleted: bool = False) -> list[dict]:
+                  deleted: bool = False, group_id: str = "",
+                  ungrouped: bool = False) -> list[dict]:
     """结构化搜索（P1-3）：FTS5 全文 + LIKE 兜底 + asset_tags 精确 AND。
 
     - tags 多个 = AND（每张图都要带齐这些标签）；
     - q 同时命中的两种渠道：FTS5（英文标签/词，游标级快）OR LIKE（中文子串兜底）；
     - 语义检索不在这里——`/rag/search-generations` 仍走 Chroma hybrid，二者可并存。
+    - group_id/ungrouped：组作用域（2026-11-16）——组内搜索不得漏到别处/别组。
     """
     where, args = _scope_clause(repo_ids, deleted)
+    gwhere, gargs = _group_clause(group_id, ungrouped, alias="assets")
+    if gwhere:
+        where += " and " + gwhere
+        args.extend(gargs)
     if media_type:
         where += " and media_type = ?"
         args.append(media_type)
@@ -463,11 +558,12 @@ def iter_export_rows() -> list[dict]:
 
 
 def count_assets(repo_ids: list[str] | None = None, *, deleted: bool | None = None,
-                 media_type: str = "") -> int:
+                 media_type: str = "", group_id: str = "", ungrouped: bool = False) -> int:
     """计数（deleted=None ⇒ 全部，含回收站）。读路径回退判定用（0 = 未回填）。
 
     media_type 与 list_assets 同口径（2026-10-19：媒体筛选下推后，分页条的
     「共 N 页」必须按过滤后的数量算，否则会出现「共 10 页但内容只有一页」的假页）。
+    group_id/ungrouped：与 list_assets 同口径（组视图的 total 才对得上）。
     """
     clauses: list[str] = []
     args: list = []
@@ -476,6 +572,10 @@ def count_assets(repo_ids: list[str] | None = None, *, deleted: bool | None = No
     if repo_ids:
         clauses.append(f"repo_id in ({_placeholders(repo_ids)})")
         args.extend(repo_ids)
+    gwhere, gargs = _group_clause(group_id, ungrouped)
+    if gwhere:
+        clauses.append(gwhere)
+        args.extend(gargs)
     if media_type:
         clauses.append("media_type = ?")
         args.append(media_type)
@@ -483,5 +583,306 @@ def count_assets(repo_ids: list[str] | None = None, *, deleted: bool | None = No
     conn = get_connection()
     try:
         return int(conn.execute(f"select count(*) from assets{where}", args).fetchone()[0])
+    finally:
+        conn.close()
+
+
+# ────────────────── 资产库文件夹摘要（2026-11-16） ──────────────────
+#
+# 资产库默认按「仓库 → 小仓库 → 图」浏览（像文件夹）。文件夹卡片要两样东西：
+# 张数 + 最新一张的封面。逐仓库拉全量列表再数（旧口子，千图库 = 几十次全量请求）
+# 撑不住，这里一次 SQL 出全量摘要。
+#
+# 口径：**只为「未归组」的资产计数/取封面**——组把图从仓库文件夹里「转移」走了，
+# 文件夹角标必须等于点进去看到的张数（否则角标 N、里面 M < N）。
+
+def _folder_latest_sql(scope_sql: str) -> str:
+    """取每仓库最新一张可作封面的图（窗口函数一次算完，不做 correlated subquery）。
+
+    封面只认「图」或「有缩略图的视频」：音频/无缩略图视频当封面会渲染成破图。
+    """
+    return f"""
+        select * from (
+            select a.*, row_number() over (
+                partition by a.repo_id order by a.created_at desc
+            ) as rn
+            from assets a
+            where a.deleted_at is null and {scope_sql}
+              and (a.media_type = 'image' or a.thumb_url <> '')
+              and a.id not in (select asset_id from asset_group_items)
+        ) where rn = 1
+    """
+
+
+def folder_summaries(repo_ids: list[str]) -> dict[str, dict]:
+    """每个仓库的「未归组资产」张数 + 最新封面（一次查询）。
+
+    `grouped` = 已转移到组的张数：组是移动语义，文件夹里看不到它们；带上这个数
+    前端才能在「0 张」的文件夹上说明「图在组里」，避免看起来像数据丢了。
+    """
+    ids = [str(r) for r in repo_ids if str(r)]
+    if not ids:
+        return {}
+    ph = _placeholders(ids)
+    conn = get_connection()
+    try:
+        counts = {
+            row["repo_id"]: int(row["n"])
+            for row in conn.execute(
+                f"""select a.repo_id as repo_id, count(*) as n from assets a
+                    where a.deleted_at is null and a.repo_id in ({ph})
+                      and a.id not in (select asset_id from asset_group_items)
+                    group by a.repo_id""",
+                ids,
+            )
+        }
+        grouped = {
+            row["repo_id"]: int(row["n"])
+            for row in conn.execute(
+                f"""select a.repo_id as repo_id, count(*) as n
+                    from asset_group_items i join assets a on a.id = i.asset_id
+                    where a.deleted_at is null and a.repo_id in ({ph})
+                    group by a.repo_id""",
+                ids,
+            )
+        }
+        latest = {
+            row["repo_id"]: row
+            for row in conn.execute(
+                _folder_latest_sql(f"a.repo_id in ({ph})"), ids)
+        }
+    finally:
+        conn.close()
+    out: dict[str, dict] = {}
+    for repo_id in ids:
+        row = latest.get(repo_id)
+        out[repo_id] = {
+            "count": counts.get(repo_id, 0),
+            "grouped": grouped.get(repo_id, 0),
+            "latest": ({
+                "url": row["image_url"],
+                "thumbUrl": _fresh_thumb_url(row["thumb_url"], row["image_url"]),
+                "mediaType": row["media_type"] or "image",
+                "created_at": int(row["created_at"] or 0),
+            } if row is not None else None),
+        }
+    return out
+
+
+# ─────────────────────────── 资产组（2026-11-16） ───────────────────────────
+#
+# 组的真源在本表；不落盘、不改 image_url、不进仓库注册表。
+# 一张图最多归一个组（`asset_group_items.asset_id` 主键）⇒「转移到组」是移动，
+# 不是多集合打标；「移出组」＝删成员行，图回到所属仓库文件夹。
+
+def list_groups() -> list[dict]:
+    """全部组（新建时间倒序）+ 成员数 + 最新封面（口径同文件夹：只认可渲染的封面）。
+
+    `parent_id` 空＝顶层组；非空＝组中组（父组 id）。成员的计数/封面只算直属，
+    子树折叠由前端按 parent_id 做（与仓库父子口径一致）。
+    """
+    conn = get_connection()
+    try:
+        groups = [dict(row) for row in conn.execute(
+            "select id, name, parent_id, created_at from asset_groups "
+            "order by created_at desc, name asc")]
+        counts = {
+            row["group_id"]: int(row["n"])
+            for row in conn.execute(
+                """select i.group_id as group_id, count(*) as n
+                   from asset_group_items i join assets a on a.id = i.asset_id
+                   where a.deleted_at is null
+                   group by i.group_id""")
+        }
+        latest: dict[str, dict] = {}
+        for row in conn.execute(
+            """select * from (
+                   select i.group_id as gid, a.image_url as image_url, a.thumb_url as thumb_url,
+                          a.media_type as media_type, a.created_at as created_at,
+                          row_number() over (partition by i.group_id
+                                             order by a.created_at desc) as rn
+                   from asset_group_items i join assets a on a.id = i.asset_id
+                   where a.deleted_at is null and (a.media_type = 'image' or a.thumb_url <> '')
+               ) where rn = 1"""
+        ):
+            latest[row["gid"]] = row
+    finally:
+        conn.close()
+    out: list[dict] = []
+    for group in groups:
+        row = latest.get(group["id"])
+        out.append({
+            "id": group["id"],
+            "name": group["name"],
+            "parent_id": group["parent_id"] or "",
+            "created_at": int(group["created_at"] or 0),
+            "count": counts.get(group["id"], 0),
+            "latest": ({
+                "url": row["image_url"],
+                "thumbUrl": _fresh_thumb_url(row["thumb_url"], row["image_url"]),
+                "mediaType": row["media_type"] or "image",
+                "created_at": int(row["created_at"] or 0),
+            } if row is not None else None),
+        })
+    return out
+
+
+def group_name_taken(name: str, parent_id: str = "", exclude_id: str = "") -> bool:
+    """同父级下同名组判定（大小写不敏感；重命名时排除自身）。
+
+    组中组同名只看兄弟层（与仓库文件夹一致）：A/喜欢 与 B/喜欢 可共存。
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "select id from asset_groups "
+            "where lower(name) = lower(?) and parent_id = ? and id <> ?",
+            (name, parent_id or "", exclude_id),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def insert_group(group_id: str, name: str, created_at: int, parent_id: str = "") -> None:
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute(
+                "insert into asset_groups (id, name, parent_id, created_at) values (?,?,?,?)",
+                (group_id, name, parent_id or "", int(created_at)),
+            )
+    finally:
+        conn.close()
+
+
+def rename_group(group_id: str, name: str) -> bool:
+    conn = get_connection()
+    try:
+        with conn:
+            cur = conn.execute(
+                "update asset_groups set name = ? where id = ?", (name, group_id))
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_group(group_id: str) -> dict[str, int]:
+    """删组：释放成员关系（返回释放张数），子组上升到被删组的父级（不跟着陪葬）。
+
+    图本身不动（回所属仓库文件夹）；组中组是分层分类，删中间层不该连带删内容。
+    """
+    conn = get_connection()
+    try:
+        with conn:
+            row = conn.execute(
+                "select parent_id from asset_groups where id = ?", (group_id,)).fetchone()
+            parent = (row["parent_id"] if row is not None else "") or ""
+            count_row = conn.execute(
+                "select count(*) from asset_group_items where group_id = ?", (group_id,)).fetchone()
+            released = int(count_row[0]) if count_row is not None else 0
+            cur = conn.execute(
+                "update asset_groups set parent_id = ? where parent_id = ?", (parent, group_id))
+            reparented = max(0, cur.rowcount)
+            conn.execute("delete from asset_group_items where group_id = ?", (group_id,))
+            conn.execute("delete from asset_groups where id = ?", (group_id,))
+        return {"released": released, "reparented": reparented}
+    finally:
+        conn.close()
+
+
+def group_subtree_ids(group_id: str) -> list[str]:
+    """组自身 + 全部后代组 id（组中组；带环防护，坏数据不会死循环）。"""
+    if not group_id:
+        return []
+    conn = get_connection()
+    try:
+        rows = conn.execute("select id, parent_id from asset_groups").fetchall()
+    finally:
+        conn.close()
+    children: dict[str, list[str]] = {}
+    for row in rows:
+        children.setdefault(row["parent_id"] or "", []).append(row["id"])
+    out: list[str] = []
+    seen: set[str] = set()
+    queue = [group_id]
+    while queue:
+        gid = queue.pop(0)
+        if not gid or gid in seen:
+            continue
+        seen.add(gid)
+        out.append(gid)
+        queue.extend(children.get(gid, []))
+    return out
+
+
+def asset_ids_in_groups(group_ids: list[str], repo_id: str = "") -> set[str]:
+    """属于这些组（不含子树展开，调用方先用 `group_subtree_ids`）的资产 id。
+
+    repo_id 非空时顺带按仓库收窄——视觉索引逐仓库取条目，避免一次 IN 上千个 id。
+    """
+    ids = [str(g) for g in (group_ids or []) if str(g)]
+    if not ids:
+        return set()
+    sql = (f"select asset_id from asset_group_items where group_id in ({_placeholders(ids)})")
+    args: list = list(ids)
+    if repo_id:
+        sql += " and asset_id in (select id from assets where repo_id = ?)"
+        args.append(repo_id)
+    conn = get_connection()
+    try:
+        return {row["asset_id"] for row in conn.execute(sql, args)}
+    finally:
+        conn.close()
+
+
+def repo_ids_of_groups(group_ids: list[str]) -> list[str]:
+    """这些组（含子树请先展开）成员所在仓库（去重；组视图不依赖前端仓库注册表）。"""
+    ids = [str(g) for g in (group_ids or []) if str(g)]
+    if not ids:
+        return []
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"""select distinct a.repo_id as repo_id
+                from asset_group_items i join assets a on a.id = i.asset_id
+                where i.group_id in ({_placeholders(ids)}) and a.repo_id <> ''""",
+            ids,
+        ).fetchall()
+        return [row["repo_id"] for row in rows]
+    finally:
+        conn.close()
+
+
+def move_assets(asset_ids: list[str], group_id: str) -> int:
+    """把资产移到组（group_id 空＝移出组，回到所属仓库文件夹）。
+
+    - 只认真实存在的资产 id（回收站里的也算：恢复后仍在同一组，符合直觉）；
+    - upsert 成员行 ⇒ 从 A 组转 B 组是一步（asset_id 主键冲突即改归属）；
+    - 组存在性由调用方（服务层）先校验，这里不重复查。
+    """
+    ids = [str(a) for a in asset_ids if str(a)]
+    if not ids:
+        return 0
+    conn = get_connection()
+    try:
+        existing = {row["id"] for row in conn.execute(
+            f"select id from assets where id in ({_placeholders(ids)})", ids)}
+        ids = [a for a in ids if a in existing]
+        if not ids:
+            return 0
+        with conn:
+            if group_id:
+                conn.executemany(
+                    """insert into asset_group_items (asset_id, group_id, added_at)
+                       values (?,?,?)
+                       on conflict(asset_id) do update set
+                           group_id = excluded.group_id, added_at = excluded.added_at""",
+                    [(a, group_id, _now_ms()) for a in ids],
+                )
+            else:
+                conn.execute(
+                    f"delete from asset_group_items where asset_id in ({_placeholders(ids)})", ids)
+        return len(ids)
     finally:
         conn.close()

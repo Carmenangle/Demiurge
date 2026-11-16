@@ -162,7 +162,8 @@ describe("多仓库增量加载（2026-10-18）", () => {
     expect(gallery).toContain("const needFull = !enhanced || fullyLoaded;");
     expect(gallery).toContain("repoIds.length === 1 ? repoIds[0] : repoIds");
     // 2026-10-19：媒体类型下推，首屏请求带 mediaType（total 与 items 同口径）
-    expect(gallery).toContain("listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media })");
+    // 2026-11-16：再叠文件夹/组作用域（groupOpts 展开，组视图不叠仓库范围）
+    expect(gallery).toContain("listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media, ...groupOpts })");
   });
 
   it("翻页不再限定单仓库（多仓库同样接续）", () => {
@@ -438,14 +439,15 @@ describe("统一后台任务进度（2026-10-18：视觉索引/补缩略图/同�
   });
 
   it("视觉索引/补缩略图一次传 repo_ids（聚合成一个总进度）", () => {
-    expect(gallery).toContain("await indexVisualGenerations(repoIds, embed)");
+    // 2026-11-16：视觉索引按当前视图收窄——组视图传 groupId（只索引组内/子组），首页/仓库页传空
+    expect(gallery).toContain('await indexVisualGenerations(repoIds, embed, { groupId: groupId || "" });');
     expect(gallery).toContain("await generateThumbs(repoIds, embed)");
     expect(gallery).not.toContain("for (const repoId of repoIds) {\n        const result = await indexVisualGenerations");
   });
 
-  it("视觉描述按钮说明覆盖范围（资产库页＝全库，子仓库页＝该仓库）", () => {
+  it("视觉描述按钮说明覆盖范围（资产库页＝全库，子仓库页＝该仓库，组视图＝该组）", () => {
     expect(gallery).toContain("当前视图的全部仓库");
-    expect(gallery).toContain("在「资产库」总页点＝补全库；在子仓库页点＝只补该仓库");
+    expect(gallery).toContain("首页＝全库；子仓库页＝该仓库；组视图＝当前组（含子组）");
   });
 
   // 2026-10-19 用户实锤：单图反推/视觉描述跑在浏览器里，没登记 job ⇒ 右侧「后台活动」
@@ -535,7 +537,7 @@ describe("统一后台任务进度（2026-10-18：视觉索引/补缩略图/同�
   // 且 total 是未筛选的总数 ⇒ 分页条出现「共 10 页但内容只有一页」的假页。
   it("媒体类型筛选下推 SQL（切筛选重取第一页，total 与 items 同口径）", () => {
     expect(ragApi).toContain("media_type: opts.mediaType ?? \"\"");
-    expect(gallery).toContain("listGenerations(scope, embed, { limit: take, offset: loaded, mediaType: media })");
+    expect(gallery).toContain("listGenerations(scope, embed, { limit: take, offset: loaded, mediaType: media, ...groupOpts })");
     // 切筛选 ⇒ 旧列表作废、从第一页重取
     expect(gallery).toContain("}, [mediaFilter]);");
     expect(gallery).toContain("setItems([]);");
@@ -561,5 +563,139 @@ describe("统一后台任务进度（2026-10-18：视觉索引/补缩略图/同�
     expect(styles).toContain(".gallery-masonry { display: flex; gap: 12px; align-items: flex-start; }");
     expect(styles).toContain(".gallery-masonry-col .gallery-cell { margin: 0; }");
     expect(masonry).toContain("export function distributeMasonry");
+  });
+});
+
+// ===== 资产库文件夹 / 组（2026-11-16）=====
+// 用户定案：像「上网素材」的多页文件夹那样——左上角显示张数、点进去看图、
+// 封面取里面最新一张且**不裁成正方体**；默认按「仓库 → 小仓库」分组；另可新建组
+// （虚拟文件夹，不是仓库），批量选择里能「转移到组」。
+describe("资产库文件夹与组（2026-11-16）", () => {
+  const folderCards = readFileSync(new URL("../components/AssetFolderCards.tsx", import.meta.url), "utf8");
+  const folderLib = readFileSync(new URL("./assetFolders.ts", import.meta.url), "utf8");
+
+  it("文件夹卡片：左上角张数角标 + 封面用最新一张 + 不裁方（自然宽高比）", () => {
+    expect(folderCards).toContain("asset-folder-count");
+    expect(folderCards).toContain("<Folder size={12} /> {item.count} 张");
+    expect(folderCards).toContain("src={item.latest!.thumbUrl || item.latest!.url}");
+    expect(folderCards).toContain("noteRatio(item.id, el.naturalWidth / el.naturalHeight)");
+    // 裁成正方体会把 9:16 的封面裁成中间一条 ⇒ 资产库文件夹卡必须 height:auto
+    expect(styles).toContain(".asset-folder-cell img { width: 100%; height: auto; display: block; }");
+    expect(styles).not.toContain(".asset-folder-cell img { width: 100%; height: 100%; object-fit: cover;");
+  });
+
+  it("点文件夹进入内部：仓库→小仓库折叠、组卡片点开看组内图", () => {
+    expect(folderLib).toContain("export function repoFolderCards");
+    expect(folderLib).toContain("export function childFolderCards");
+    expect(folderLib).toContain("export function groupFolderCards");
+    // 顶层仓库卡片的张数/封面包含子仓库（打开后是「小仓库 + 直属图」，数量要对得上）
+    expect(folderLib).toContain("const ids = [repo.id, ...(children.get(repo.id) || []).map((child) => child.id)];");
+    expect(assetsView).toContain("childFolderCards(repos, scope.repoId, folders)");
+    expect(assetsView).toContain("const openFolder = (card: FolderCard)");
+  });
+
+  it("首页＝文件夹卡 + 全部图片（同一屏），工具栏功能不再因根目录而消失", () => {
+    expect(assetsView).toContain("repoFolderCards(repos, folders)");
+    expect(assetsView).toContain("gallery({ repoIds: [scope.repoId], ungroupedOnly: true })");
+    // 根目录直接渲染完整画廊（搜索/筛选/导入/批量/维护等工具栏都在里面）
+    expect(assetsView).toContain('gallery({ repoIds })');
+    // 旧的「全部资产」独立 scope 已取消（首页本身就是平铺图 + 文件夹卡）
+    expect(assetsView).not.toContain('{ kind: "all" }');
+    expect(assetsView).not.toContain('scope.kind === "all"');
+    // 空仓库不占位：无产出且无归组图的仓库不出卡片
+    expect(folderLib).toContain(".filter((card) => card.count + (card.grouped || 0) > 0);");
+  });
+
+  it("新建组（组不是仓库）：只写分组关系，不建仓库、不落盘", () => {
+    expect(assetsView).toContain("createAssetGroup(name, parentId)");
+    expect(assetsView).toContain("deleteAssetGroup(dialog.card.id)");
+    expect(assetsView).toContain("只删除分组关系，不删图片文件");
+    expect(ragApi).toContain('"/rag/asset-groups/create"');
+    expect(ragApi).toContain('"/rag/asset-groups/delete"');
+    // 组接口不得借道仓库创建
+    expect(assetsView).not.toContain("addRepo(");
+  });
+
+  it("批量选择里有「转移到组」：含新建组并转移、移出组回仓库", () => {
+    expect(gallery).toContain("转移到组（${selected.size}）");
+    expect(gallery).toContain("onMoveToGroup");
+    expect(gallery).toContain("移出组（回所属仓库文件夹）");
+    expect(gallery).toContain("新建组并转移…");
+    expect(gallery).toContain("await onMoveToGroup(ids, targetGroupId)");
+    expect(ragApi).toContain('"/rag/asset-groups/move"');
+  });
+
+  it("组视图/文件夹视图把作用域下推后端（搜索也不出界），组视图导入自动归组", () => {
+    expect(ragApi).toContain("group_id: opts.groupId ?? \"\"");
+    expect(ragApi).toContain("ungrouped: opts.ungrouped === true");
+    expect(gallery).toContain("const groupOpts = { groupId: groupId || \"\", ungrouped: ungroupedOnly === true };");
+    expect(gallery).toContain("groupId: groupId || \"\", ungrouped: ungroupedOnly === true,");
+    // 组视图可导入：文件仍落真实仓库（组内已加载图所属仓库唯一才自动，否则弹选择器），导完自动转移到当前组
+    expect(gallery).toContain("grouped = await onMoveToGroup(newIds, destGroupId);");
+    expect(gallery).toContain("const memberRepos = [...new Set(");
+    expect(gallery).toContain("memberRepos.length === 1 ? memberRepos[0] : \"\"");
+    expect(gallery).not.toContain("组只是分类、不落盘");
+  });
+
+  it("同名 txt 只在同一批内配对（不扫磁盘，重名随图改名）", () => {
+    // 前端：.txt 进同一批上传，媒体为空时明确拒绝
+    expect(gallery).toContain("const IMPORT_PROMPT_EXT = /\\.txt$/i;");
+    expect(gallery).toContain("const batch = [...media, ...sidecars];");
+    expect(gallery).toContain(".txt 只作同名图片/视频的提示词");
+    // 契约：后端回配对/未配对份数，前端如实提示
+    expect(ragApi).toContain("promptSidecars?: number;");
+    expect(ragApi).toContain("sidecarMisses?: number;");
+    expect(gallery).toContain("份同名提示词已写入");
+    expect(gallery).toContain("个 txt 没配到同名图，已忽略");
+  });
+});
+
+// ===== 组中组 + 首页回归 + 维护作用域（2026-11-16 续）=====
+// 用户三条定案：① 空仓库不占位；② 维护（补视觉描述/建视觉索引）跟着当前组走；
+// ③ 首页本来就该是「文件夹卡 + 图片 + 全套工具栏」，组可无限套娃（组中组）。
+describe("组中组与首页回归（2026-11-16 续）", () => {
+  const folderCards = readFileSync(new URL("../components/AssetFolderCards.tsx", import.meta.url), "utf8");
+  const folderLib = readFileSync(new URL("./assetFolders.ts", import.meta.url), "utf8");
+
+  it("没有实际产出的仓库不出卡片（有归组图的仓库仍显示）", () => {
+    expect(folderLib).toContain(".filter((card) => card.count + (card.grouped || 0) > 0);");
+  });
+
+  it("组中组：parent_id 一路传到后端，子组卡片与祖先面包屑都在", () => {
+    // 契约字段 + 创建时带 parent_id（顶层组传空串）
+    expect(ragApi).toContain("parent_id: string;");
+    expect(ragApi).toContain("name, parent_id: parentId,");
+    expect(ragApi).toContain("export function createAssetGroup(name: string, parentId = \"\")");
+    // 纯逻辑：子组枚举（同层）+ 祖先路径（面包屑可逐级点回）
+    expect(folderLib).toContain("export function childGroupCards");
+    expect(folderLib).toContain("export function groupAncestorPath");
+    // 视图：组视图里渲染子组卡 + 「新建子组」入口
+    expect(assetsView).toContain("childGroupCards(groups, scope.groupId)");
+    expect(assetsView).toContain("新建子组");
+    expect(assetsView).toContain("子组（{childGroups.length}）");
+    // 删组不级联删子组：子组上升到被删组的父级
+    expect(assetsView).toContain("个子组移到上一层");
+    expect(ragApi).toContain("reparented: number");
+    // 「转移到组」菜单用完整路径区分同名子组
+    expect(gallery).toContain("groupAncestorPath(assetGroups || [], g.id)");
+  });
+
+  it("维护作用域跟着当前组：补视觉描述 / 建视觉索引都传 groupId", () => {
+    expect(ragApi).toContain("export function indexVisualGenerations(");
+    expect(ragApi).toContain("export function describeMissingAssets(");
+    // 后端按「当前组 + 全部子组」收窄（组成员可跨仓库，故不叠仓库范围）
+    expect(ragApi).toContain("group_id: opts.groupId ?? \"\"");
+    expect(gallery).toContain('describeMissingAssets(repoIds, {');
+    expect(gallery).toContain('}, embed, "", { groupId: groupId || "" });');
+    expect(gallery).toContain('indexVisualGenerations(repoIds, embed, { groupId: groupId || "" })');
+    // 维护菜单里说清区间，别让人以为永远全库
+    expect(gallery).toContain("组视图＝当前组（含子组）");
+    expect(gallery).toContain("组视图只索引当前组（含子组）的图");
+  });
+
+  it("文件夹卡可复用为「新建子组」入口（文案参数化）", () => {
+    expect(folderCards).toContain('newLabel = "新建组"');
+    expect(folderCards).toContain("<span>{newLabel}</span>");
+    expect(assetsView).toContain('newLabel="新建子组"');
   });
 });

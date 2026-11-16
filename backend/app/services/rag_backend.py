@@ -19,8 +19,12 @@ _LOCAL_MODEL_LOCK = RLock()
 
 
 _MAX_REMOTE_TEXT_CHARS = 2_000
+#: 每请求最多嵌多少条文本。远程供应商保守取 1；本机 Ollama 支持批量输入
+#: （2026-11-16 实测：1 条 0.87s、64 条 6.86s ≈ 8 倍吞吐），导入整批一次发送。
 _MAX_REMOTE_BATCH_ITEMS = 1
 _MAX_REMOTE_BATCH_CHARS = 2_000
+_LOCAL_BATCH_ITEMS = 64
+_LOCAL_BATCH_CHARS = 32_000
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,8 @@ class _RemoteEmbeddings(Embeddings):
         self._model = cfg.embed_model
         self._proxy = _effective_proxy(cfg)
         self._keep_alive = _is_loopback_url(cfg.base_url)
+        self._batch_items = _LOCAL_BATCH_ITEMS if self._keep_alive else _MAX_REMOTE_BATCH_ITEMS
+        self._batch_chars = _LOCAL_BATCH_CHARS if self._keep_alive else _MAX_REMOTE_BATCH_CHARS
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
         client_kwargs: dict[str, Any] = {"trust_env": False, "timeout": 120}  # 后塞 proxy(str)，值域必须宽
@@ -71,8 +77,8 @@ class _RemoteEmbeddings(Embeddings):
         batch_chars = 0
         for text in bounded:
             if batch and (
-                len(batch) >= _MAX_REMOTE_BATCH_ITEMS
-                or batch_chars + len(text) > _MAX_REMOTE_BATCH_CHARS
+                len(batch) >= self._batch_items
+                or batch_chars + len(text) > self._batch_chars
             ):
                 batches.append(batch)
                 batch = []

@@ -199,38 +199,23 @@ def _inherit_existing_fields(store, doc_id: str, prompt: str, tags: str,
     )
 
 
-def index_generation(repo_id: str, cfg: EmbedConfig,
-                     prompt: str, tags: str = "", image_url: str = "",
-                     created_at: int | None = None, description: str = "",
-                     template_name: str = "", model_name: str = "",
-                     lora_names: str = "", media_type: str = "image",
-                     derived_from: list | None = None,
-                     source: str = "", source_url: str = "",
-                     source_meta: str = "") -> None:
-    """生图完成后入库：提示词 + 标签合为一条文档，附图片URL元数据。写入本仓库库。
+def _generation_payload(repo_id: str, *, prompt: str, tags: str = "",
+                        image_url: str = "", created_at: int | None = None,
+                        description: str = "", template_name: str = "",
+                        model_name: str = "", lora_names: str = "",
+                        media_type: str = "image",
+                        derived_from: list | None = None,
+                        source: str = "", source_url: str = "",
+                        source_meta: str = "") -> tuple[str, str, dict] | None:
+    """一条资产文档的 (doc_id, 嵌入文本, metadata)；既无文本也无图返回 None。
 
-    只要有图片就入库——智能体出图常无提示词文本，此时用占位文本嵌入，
-    避免因文本为空而整张图被丢弃（资产库会漏图）。
-    标签同时结构化存入 metadata.tags（逗号串），供资产库标签展示/搜索/增删。
-    template_name / model_name / lora_names 为工作流生成元数据（逗号分隔），
-    供画布卡片展示「用哪个模板/主模型/LoRA 生成的」。
-    media_type = image|video（默认 image）；derived_from 为派生链弱引用
-    （[{asset_id|media_slot_ref, turn_id, kind}]，M2.1 只读展示不级联重建）。
-    source / source_url / source_meta（P2-1 素材链专用）：素材资产记录带来源
-    （渠道/来源页/作者/评级/搜索词 JSON）。默认空串 ⇒ **不写这三个键**，
-    既有生成链与历史记录形状逐字不变。
+    单条入库与批量导入共用这一份映射（字段/占位文本/缩略图口径只此一处）。
     """
-    store = _store(_repo_collection(repo_id), cfg)
     img = (image_url or "").strip()
-    doc_id = generation_doc_id(repo_id, img)
-    # 2026-10-22：幂等重入（仓库同步补录 / 「发送至对话框」建画布节点 / 恢复重建索引）
-    # 常带空 prompt 再调一次；Chroma 的 add 对同 id 静默忽略、主表若不补就会写空 ⇒
-    # 两侧劈叉（真机 130 条提示词被清空）。写之前把缺省字段沿用既有值。
-    prompt, tags, description = _inherit_existing_fields(
-        store, doc_id, prompt, tags, description)
     text = "\n".join(t for t in [prompt, tags, description] if t and t.strip())
     if not text.strip() and not img:
-        return  # 既无文本也无图，无意义
+        return None
+    doc_id = generation_doc_id(repo_id, img)
     embed_text = text if text.strip() else ("生成视频" if media_type == "video" else "生成图片")
     tag_list = _auto_tags(prompt, tags)
     metadata = {"kind": "generation", "image_url": image_url or "",
@@ -255,6 +240,47 @@ def index_generation(repo_id: str, cfg: EmbedConfig,
         metadata["source_url"] = source_url
     if source_meta:
         metadata["source_meta"] = source_meta
+    return doc_id, embed_text, metadata
+
+
+def index_generation(repo_id: str, cfg: EmbedConfig,
+                     prompt: str, tags: str = "", image_url: str = "",
+                     created_at: int | None = None, description: str = "",
+                     template_name: str = "", model_name: str = "",
+                     lora_names: str = "", media_type: str = "image",
+                     derived_from: list | None = None,
+                     source: str = "", source_url: str = "",
+                     source_meta: str = "") -> None:
+    """生图完成后入库：提示词 + 标签合为一条文档，附图片URL元数据。写入本仓库库。
+
+    只要有图片就入库——智能体出图常无提示词文本，此时用占位文本嵌入，
+    避免因文本为空而整张图被丢弃（资产库会漏图）。
+    标签同时结构化存入 metadata.tags（逗号串），供资产库标签展示/搜索/增删。
+    template_name / model_name / lora_names 为工作流生成元数据（逗号分隔），
+    供画布卡片展示「用哪个模板/主模型/LoRA 生成的」。
+    media_type = image|video（默认 image）；derived_from 为派生链弱引用
+    （[{asset_id|media_slot_ref, turn_id, kind}]，M2.1 只读展示不级联重建）。
+    source / source_url / source_meta（P2-1 素材链专用）：素材资产记录带来源
+    （渠道/来源页/作者/评级/搜索词 JSON）。默认空串 ⇒ **不写这三个键**，
+    既有生成链与历史记录形状逐字不变。
+    """
+    store = _store(_repo_collection(repo_id), cfg)
+    doc_id = generation_doc_id(repo_id, (image_url or "").strip())
+    # 2026-10-22：幂等重入（仓库同步补录 / 「发送至对话框」建画布节点 / 恢复重建索引）
+    # 常带空 prompt 再调一次；Chroma 的 add 对同 id 静默忽略、主表若不补就会写空 ⇒
+    # 两侧劈叉（真机 130 条提示词被清空）。写之前把缺省字段沿用既有值。
+    prompt, tags, description = _inherit_existing_fields(
+        store, doc_id, prompt, tags, description)
+    payload = _generation_payload(
+        repo_id, prompt=prompt, tags=tags, image_url=image_url,
+        created_at=created_at, description=description,
+        template_name=template_name, model_name=model_name,
+        lora_names=lora_names, media_type=media_type,
+        derived_from=derived_from, source=source, source_url=source_url,
+        source_meta=source_meta)
+    if payload is None:
+        return  # 既无文本也无图，无意义
+    doc_id, embed_text, metadata = payload
     store.add_documents([
         Document(page_content=embed_text, metadata=metadata)
     ], ids=[doc_id])
@@ -264,6 +290,50 @@ def index_generation(repo_id: str, cfg: EmbedConfig,
         asset_store.upsert_from_generation(repo_id, metadata, doc_id)
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 主表双写失败不阻断入库
         _log.warning("资产主表双写失败 id=%s: %s", doc_id, exc)
+
+
+def index_generations(repo_id: str, cfg: EmbedConfig, items: list[dict]) -> int:
+    """批量写语义索引（整批一次嵌入 + 一次 add），返回写入条数。
+
+    只给「刚入库、主表已写好」的导入链用：**不继承旧字段、不双写主表**；
+    items 的键与 index_generation 参数同名（camelCase 不收）。逐条嵌入在真机
+    会放大成 N 次 HTTP+GPU 调用（2026-11-16：600 张跑 48 分钟），批量后 64 张/请求。
+    `replace=True` 的条目先删同 id 旧向量再写——Chroma 的 add 对已存在 id 是静默忽略，
+    同名覆盖若不先删，检索仍会命中旧提示词的向量。
+    """
+    store = _store(_repo_collection(repo_id), cfg)
+    docs: list[Document] = []
+    ids: list[str] = []
+    replace_ids: list[str] = []
+    for item in items:
+        payload = _generation_payload(
+            repo_id,
+            prompt=str(item.get("prompt") or ""),
+            tags=str(item.get("tags") or ""),
+            image_url=str(item.get("image_url") or ""),
+            created_at=item.get("created_at"),
+            description=str(item.get("description") or ""),
+            template_name=str(item.get("template_name") or ""),
+            model_name=str(item.get("model_name") or ""),
+            lora_names=str(item.get("lora_names") or ""),
+            media_type=str(item.get("media_type") or "image"),
+            derived_from=item.get("derived_from"),
+            source=str(item.get("source") or ""),
+            source_url=str(item.get("source_url") or ""),
+            source_meta=str(item.get("source_meta") or ""),
+        )
+        if payload is None:
+            continue
+        doc_id, embed_text, metadata = payload
+        ids.append(doc_id)
+        docs.append(Document(page_content=embed_text, metadata=metadata))
+        if item.get("replace"):
+            replace_ids.append(doc_id)
+    if replace_ids:
+        store.delete(ids=replace_ids)
+    if docs:
+        store.add_documents(docs, ids=ids)
+    return len(docs)
 
 
 def index_generation_reliable(

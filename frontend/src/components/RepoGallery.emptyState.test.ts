@@ -46,3 +46,45 @@ describe("资产库空态必须可自救", () => {
     expect(seg).toBeLessThan(src.indexOf("第二行 · 筛选与维护"));
   });
 });
+
+// 2026-11-16 用户报障：生成内容页即使 0 张素材，也会时不时闪出一排正方形空占位格又消失。
+// 根因＝骨架屏挂在裸 `loading` 上，而 `loading` 在同一作用域的每次后台刷新也会翻转；
+// 触发源是 RepoGallery 刷新 effect 依赖了 `embed` 对象身份（AssetsView 内联构造，每次
+// 父级重渲染都是新引用）＋空库 800ms 重试再闪一次。
+describe("空库不许反复闪骨架格", () => {
+  it("骨架屏只在作用域/筛选真正变化后的首次取数出现", () => {
+    expect(src).toContain("const viewSig = `${key}|${mediaFilter}`");
+    expect(src).toContain('const [loadedSig, setLoadedSig] = useState("")');
+    expect(src).toContain("setLoadedSig(viewSig)");
+    expect(src).toContain("{loading && loadedSig !== viewSig ? (");
+    expect(src).not.toContain("{loading ? (");
+  });
+
+  it("embed 用内容签名进依赖——父级重渲染不再触发重拉", () => {
+    expect(src).toContain("const embedKey = JSON.stringify(embed)");
+    expect(src).toContain("}, [key, embedKey, fullyLoaded]");
+    expect(src).toContain("}, [semanticMode, tagQuery, key, embedKey]");
+    expect(src).not.toContain("}, [key, embed, fullyLoaded]");
+  });
+
+  it("AssetsView 传下来的 embed 用 useMemo 稳定引用", () => {
+    const view = readFileSync("src/views/PlaceholderViews.tsx", "utf-8").replace(/\r\n/g, "\n");
+    expect(view).toContain("const embed = useMemo(() => resolvedEmbedModel(settings), [settings])");
+  });
+});
+
+// 2026-11-16 用户报障：组视图已经是 538 张，父页面「炼丹素材」的组卡片还写着 400 张。
+// 后端 /rag/asset-groups/list 是实时聚合（无缓存），400 只是页面没刷新——后台导入/归组
+// 不产生前端事件。修法：切目录（scope 变化）与窗口重新获得焦点时补拉一次摘要。
+describe("组卡片张数跟着后台变化补拉", () => {
+  const view = readFileSync("src/views/PlaceholderViews.tsx", "utf-8").replace(/\r\n/g, "\n");
+
+  it("切目录补拉文件夹/组摘要", () => {
+    expect(view).toContain('const scopeSig = scope.kind === "group" ? `g:${scope.groupId}`');
+    expect(view).toContain("useEffect(() => { void reload(); }, [reload, scopeSig])");
+  });
+
+  it("窗口重新获得焦点也补拉（切出去看导入进度再切回来）", () => {
+    expect(view).toContain('window.addEventListener("focus", onFocus)');
+  });
+});

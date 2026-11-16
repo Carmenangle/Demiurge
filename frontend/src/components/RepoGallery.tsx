@@ -1,5 +1,5 @@
 import { useEffect, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, ExternalLink, Eye, FileText, Images, Music, Play, Plus, RotateCcw, Search, Send, Sparkles, Tag, Trash2, Upload, X } from "lucide-react";
+import { Check, ChevronDown, ExternalLink, Eye, FileText, Folder, Images, Music, Play, Plus, RotateCcw, Search, Send, Sparkles, Tag, Trash2, Upload, X } from "lucide-react";
 import { activeVlmChat, vlmGapMessage, useSettings } from "../stores/settings";
 import {
   listGenerations, deleteDoc, setTags, describeImage, tagStats, pruneGenerations, pruneOrphanRepos,
@@ -11,8 +11,15 @@ import {
   // P1-3 结构化搜索（FTS5）＋ P1-2 回收站（2026-10-18）
   searchAssets, listTrash, restoreAsset, purgeAsset, clearTrash, tagFromText,
   describeMissingAssets, importAssets,
+  // 资产库组（2026-11-16）：批量「转移到组」的组列表与新建入口由上层持有（唯一真源）
+  type AssetGroupSummary,
 } from "../api/ai";
 import { parseAssetQuery, removeTagFromQuery } from "../lib/assetQuery";
+import { findSiblingGroup, groupAncestorPath } from "../lib/assetFolders";
+import {
+  defaultImportRepo, repoPickAncestors, repoPickPath, repoPickTree,
+  type RepoChoice, type RepoPickNode,
+} from "../lib/repoPickTree";
 import { useOverlayRoute } from "../lib/overlayRoute";
 import { distributeMasonry, masonryColumnCount } from "../lib/masonry";
 import { shouldLoadMore } from "../lib/infiniteScroll";
@@ -28,12 +35,49 @@ import { RepoSyncModal } from "./RepoSyncModal";
 import { Pager } from "./Pager";
 import { ToastLayer } from "./canvas/ToastLayer";
 import type { ToastItem } from "./canvas/CanvasTypes";
+import { DROP_MAX_FILES, expandDroppedEntries } from "../lib/dropExpand";
+import { importStemKey, planImportBatches } from "../lib/importBatches";
 
 // 合并展示时给每张图附带来源仓库 id（资产库按仓库名搜索用）
 export type GenWithRepo = Generation & { repoId?: string };
 
 // 导入支持的本机媒体扩展名（与后端 media_metadata 的 IMAGE_/VIDEO_SUFFIXES 对齐）
 const IMPORT_MEDIA_EXT = /\.(png|jpe?g|webp|gif|bmp|avif|mp4|webm|mov|mkv|m4v|avi)$/i;
+/** 与图片/视频同名的 .txt 作提示词（配对只在本批内按文件名做，不扫磁盘） */
+const IMPORT_PROMPT_EXT = /\.txt$/i;
+
+/** item 很多时不再逐个取 entry：大批量普通文件投放逐项调用 webkitGetAsEntry 会同步拖慢主线程，
+ *  而文件夹投放（含多选文件夹）一般只有个位数 item。 */
+const ENTRY_PROBE_MAX_ITEMS = 64;
+
+/** 拖放里逐个 item 取 entry；只在 drop 事件同步阶段有效，监听器必须当场调用 */
+function droppedFileEntries(dt: DataTransfer): FileSystemEntry[] | null {
+  try {
+    if (!dt.items || dt.items.length === 0 || dt.items.length > ENTRY_PROBE_MAX_ITEMS) return null;
+    const entries = Array.from(dt.items)
+      .filter((item) => item.kind === "file")
+      .map((item) => item.webkitGetAsEntry?.() ?? null)
+      .filter((entry): entry is FileSystemEntry => !!entry);
+    return entries.length > 0 ? entries : null;
+  } catch {
+    return null;
+  }
+}
+
+const dropKeep = (name: string) => IMPORT_MEDIA_EXT.test(name) || IMPORT_PROMPT_EXT.test(name);
+
+/** 导入冲突弹窗的四个选项（2026-11-16 用户定案：覆盖必须由用户选择，绝不自动做） */
+type ImportConflictChoice = "skip" | "overwrite" | "rename" | "cancel";
+
+/** 冲突重发只带这些媒体 + 它们的同名 txt（同批其余文件已经导入成功，不重复上传） */
+function pickConflictFiles(batch: File[], names: string[]): File[] {
+  const media = new Set(names);
+  const stems = new Set(names.map(importStemKey));
+  return batch.filter((f) => (
+    media.has(f.name)
+    || (IMPORT_PROMPT_EXT.test(f.name) && stems.has(importStemKey(f.name)))
+  ));
+}
 
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -240,7 +284,15 @@ const MEDIA_KIND_LABEL = { all: "全部", image: "图片", video: "视频", audi
 // 仓库图片网格：拉取一组仓库的生成记录（图+提示词），点击看大图与生成参数。
 // repoIds 传多个时合并展示（顶层仓库聚合自身 + 所有子仓库的图）。
 // 支持：出图后自动刷新、超量折叠、删除资产索引（保留本机文件）。
-export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, onSendToChat, onSendAsRecipe, onBatchSendToCanvas }: {
+//
+// 2026-11-16 资产库改成文件夹式导航后，本组件同时承担「文件夹内的图片网格」：
+// - groupId：组视图（后端按组成员过滤，不叠仓库范围）；
+// - ungroupedOnly：仓库文件夹视图（只列未归组的图，与文件夹角标同口径）。
+export function RepoGallery({
+  repoIds, embed, repoNames, hideTitle, enhanced, onSendToChat, onSendAsRecipe, onBatchSendToCanvas,
+  groupId = "", ungroupedOnly = false, assetGroups, onMoveToGroup, onCreateGroup,
+  repoChoices, groupName = "",
+}: {
   repoIds: string[];
   embed: ReturnType<typeof useSettings>["settings"]["embedModel"];
   repoNames?: Record<string, string>;
@@ -249,6 +301,20 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
   onSendToChat?: (g: GenWithRepo) => void;     // 发送至对话框（仅图片，弹框选仓库由上层处理）
   onSendAsRecipe?: (g: GenWithRepo) => void;   // 发送至对话（完整配方：提示词+图片/参考图）
   onBatchSendToCanvas?: (items: GenWithRepo[]) => void;  // 批量发送至画布（选目标小仓库）
+  /** 组视图：非空 ⇒ 只列该组成员（后端不叠仓库范围） */
+  groupId?: string;
+  /** 仓库文件夹视图：只列未归组资产（与文件夹角标同口径） */
+  ungroupedOnly?: boolean;
+  /** 可转移的目标组（上层统一拉取，避免两处各自缓存漂移） */
+  assetGroups?: AssetGroupSummary[];
+  /** 批量转移：返回实际移动张数（上层负责刷新文件夹摘要） */
+  onMoveToGroup?: (ids: string[], groupId: string) => Promise<number>;
+  /** 新建组并返回（转移弹层里「新建组并转移」用；失败返回 null）。parentId 非空＝建在该组内 */
+  onCreateGroup?: (name: string, parentId?: string) => Promise<AssetGroupSummary | null>;
+  /** 导入目标仓库的层级（含 parentId / 最近使用）：有值时导入弹层按文件夹树展示 */
+  repoChoices?: RepoChoice[];
+  /** 当前组名：导入弹层标题与「导入当前组」说明用 */
+  groupName?: string;
 }) {
   const { settings } = useSettings();
   const [items, setItems] = useState<GenWithRepo[]>([]);
@@ -298,6 +364,24 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
   const [selMode, setSelMode] = useState(false);     // 批量选择模式（增强页开）
   const [selected, setSelected] = useState<Set<string>>(new Set());  // 选中的图 id
   const [batchDel, setBatchDel] = useState(false);   // 批量删除确认
+  // 2026-11-16 批量「转移到组」：弹层里列组（上层给）+ 新建组并转移。
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moveBusy, setMoveBusy] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const moveRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!moveOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moveRef.current && !moveRef.current.contains(e.target as Node)) setMoveOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMoveOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moveOpen]);
   // 2026-10-18：浏览器侧检测到的裂图 id（缩略图与原图都加载失败）。
   // 后端「清理裂图」按磁盘/probe 判定，外部死链探测失败时会保守保留 ⇒
   // 这里以**渲染事实**兜底：工具栏出「删除 N 条裂图记录」，走既有批量删除确认。
@@ -445,8 +529,18 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     void genMossLayout(id);
   }, [active?.id, gbcGraphs]);
 
-  const key = repoIds.join(",");
+  // 作用域签名：仓库集合 + 组/未归组过滤（2026-11-16）。切文件夹/切组必须重置分页态，
+  // 否则会沿用上一个文件夹的 fullyLoaded 与页码，出现「新文件夹里只显示半页」。
+  const key = [repoIds.join(","), groupId || "", ungroupedOnly ? "ungrouped" : ""].join("|");
   const reposSet = repoIds;
+  // embed 是设置派生的对象，父级每次重渲染都可能给新引用（内联 resolvedEmbedModel）。
+  // 直接进依赖 ⇒ 任何父级状态变化都重拉列表 + 骨架屏闪一下（2026-11-16 用户报障：
+  // 0 素材的组也会时不时闪出一排空格子）。依赖用内容签名，只有配置真变才重取。
+  const embedKey = JSON.stringify(embed);
+  // 「加载骨架」只属于作用域/筛选真正变化后的首次取数；同作用域的后台刷新保持现有画面，
+  // 否则空库每次刷新都会先闪一排空格子再回到空态。
+  const viewSig = `${key}|${mediaFilter}`;
+  const [loadedSig, setLoadedSig] = useState("");
 
   // P0-1 分页浏览态：资产库页 + 未升级全量。needFull=false 时首屏只拉一页。
   // 多仓库由后端合并 keyset（同一游标各库取 limit+1 后归并）⇒ 也不再全量。
@@ -466,33 +560,41 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     const scope: string | string[] = repoIds.length === 1 ? repoIds[0] : repoIds;
     // 媒体类型下推 SQL（2026-10-19）：total 与 items 同口径，分页条才是真页数
     const media = mediaFilter === "all" ? "" : mediaFilter;
+    // 组/文件夹作用域（2026-11-16）：组视图不叠仓库范围，文件夹视图只列未归组
+    const groupOpts = { groupId: groupId || "", ungrouped: ungroupedOnly === true };
     // ⚠ 分页元信息与 items 必须同批更新：hasMore 先翻转会让 effect 在「items 还是空」
     //   那一帧跑完一次然后早退（本轮「滚到底不加载」的真根因），故统一放到第二段 then。
     let pageMeta = { hasMore: false, total: 0 };
-    const firstPage = () => listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media })
+    const firstPage = () => listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media, ...groupOpts })
       .then((r) => {
         pageMeta = { hasMore: r.has_more === true, total: r.total ?? 0 };
         return (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo));
       })
       .catch(() => { pageMeta = { hasMore: false, total: 0 }; return [] as GenWithRepo[]; });
-    const allPages = () => Promise.all(repoIds.map((id) =>
-      listGenerations(id, embed, { mediaType: media })
-        .then((r) => (r.items || []).map((g) => ({ ...g, repoId: id } as GenWithRepo)))
-        .catch(() => [] as GenWithRepo[]),
-    ))
-      .then((lists) => {
-        // 合并去重（按 id），保留来源仓库 id
-        const seen = new Set<string>();
-        const merged: GenWithRepo[] = [];
-        for (const list of lists) for (const g of list) {
-          if (!seen.has(g.id)) { seen.add(g.id); merged.push(g); }
-        }
-        return merged;
-      });
+    // 组视图：组可跨仓库 ⇒ 一次多仓库合并取全（逐仓库拉 N 次没必要）
+    const allPages = () => (groupId
+      ? listGenerations(repoIds, embed, { mediaType: media, ...groupOpts })
+        .then((r) => (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || "" } as GenWithRepo)))
+        .catch(() => [] as GenWithRepo[])
+      : Promise.all(repoIds.map((id) =>
+        listGenerations(id, embed, { mediaType: media, ...groupOpts })
+          .then((r) => (r.items || []).map((g) => ({ ...g, repoId: id } as GenWithRepo)))
+          .catch(() => [] as GenWithRepo[]),
+      ))
+        .then((lists) => {
+          // 合并去重（按 id），保留来源仓库 id
+          const seen = new Set<string>();
+          const merged: GenWithRepo[] = [];
+          for (const list of lists) for (const g of list) {
+            if (!seen.has(g.id)) { seen.add(g.id); merged.push(g); }
+          }
+          return merged;
+        }));
     (full ? allPages() : firstPage())
       .then((merged) => {
         if (!alive) return;
         setItems(merged);
+        setLoadedSig(viewSig);   // 本作用域首屏已落地 ⇒ 后续刷新不再闪骨架格
         setHasMore(full ? false : pageMeta.hasMore);
         setTotalCount(full ? merged.length : pageMeta.total);
         // 全量标签统计（新增图/改标签后刷新时同步更新，供输入补全）
@@ -513,40 +615,335 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
   // 并读取内嵌元信息（ComfyUI PNG / A1111 / EXIF / 视频容器标签）→ 提示词与生成参数。
   // 多仓库（资产库聚合页）先选目标作品；子仓库页只有一个仓库时直达。
   const importInputRef = useRef<HTMLInputElement | null>(null);
-  const dragDepthRef = useRef(0);
   const [dragActive, setDragActive] = useState(false);
+  // 拖拽里的文件数（items.length，便宜）：上千个时系统/WebView2 可能直接拒收投放，
+  // 在遮罩上给出可执行的替代路径（2026-11-16 用户报障：3000 图 + 3000 txt 拖入时鼠标变禁止）。
+  const [dragCount, setDragCount] = useState(0);
   const [importing, setImporting] = useState(false);
   const [importPick, setImportPick] = useState<File[] | null>(null);
+  // 导入弹层：按层级展开的仓库树 + 当前选中的真实存放仓库
+  // （组是虚拟文件夹，文件必须落进某个真实仓库；选定后导完自动归组）。
+  const [pickTarget, setPickTarget] = useState("");
+  const [pickExpanded, setPickExpanded] = useState<Set<string>>(() => new Set());
+  // 同名不同内容的导入冲突：分批导入暂停在这里，等用户四选一
+  const [conflictAsk, setConflictAsk] = useState<{
+    names: string[];
+    resolve: (choice: ImportConflictChoice) => void;
+  } | null>(null);
+  const askConflictChoice = (names: string[]) => new Promise<ImportConflictChoice>((resolve) => {
+    setConflictAsk({ names, resolve });
+  });
+  const resolveConflict = (choice: ImportConflictChoice) => {
+    const pending = conflictAsk;
+    setConflictAsk(null);
+    pending?.resolve(choice);
+  };
 
-  const runImport = async (targetRepo: string, files: File[]) => {
+  const importChoices = useMemo<RepoChoice[]>(() => (
+    repoChoices && repoChoices.length > 0
+      ? repoChoices
+      : repoIds.map((id) => ({ id, name: repoNames?.[id] || id }))
+  ), [repoChoices, repoIds, repoNames]);
+  const importTree = useMemo(() => repoPickTree(importChoices), [importChoices]);
+  const importPickRows = useMemo(() => {
+    const rows: RepoPickNode[] = [];
+    const walk = (nodes: RepoPickNode[]) => {
+      for (const node of nodes) {
+        rows.push(node);
+        if (pickExpanded.has(node.id)) walk(node.children);
+      }
+    };
+    walk(importTree);
+    return rows;
+  }, [importTree, pickExpanded]);
+  const pickTargetLabel = useMemo(
+    () => repoPickPath(importChoices, pickTarget).join(" / "),
+    [importChoices, pickTarget],
+  );
+
+  // runImportCore 不切 importing：文件夹拖入要「整个投放期间保持 busy」（展开期间也不许再拖）。
+  // 归组目标可由 opts 覆盖——文件夹=组时导完归入新建的组，而不是当前组。
+  const runImportCore = async (
+    targetRepo: string, files: File[], opts?: { groupId?: string; groupName?: string },
+  ) => {
+    const destGroupId = opts?.groupId ?? groupId;
+    const destGroupName = opts?.groupName ?? groupName;
+    // 大批量（3000 图 + 3000 同名 txt）单请求会撞 10 分钟超时且全程无进度 ⇒ 按媒体数分批顺序传。
+    // 媒体与同名 txt 留在同一批（后端只在单请求内配对 txt，见 lib/importBatches）。
+    const media = files.filter((f) => IMPORT_MEDIA_EXT.test(f.name));
+    const sidecars = files.filter((f) => IMPORT_PROMPT_EXT.test(f.name));
+    const plan = planImportBatches(media, sidecars);
+    // 拖拽导入没有弹层遮住视线：先明确告知正在处理，大批量时不再像「什么都没发生」（2026-11-16 用户报障）。
+    showToast(plan.length > 1
+      ? `正在分批导入 ${files.length} 个文件（共 ${plan.length} 批）…`
+      : `正在导入 ${files.length} 个文件…`);
+    let ok = 0;
+    let duplicates = 0;
+    let revived = 0;
+    let conflictsSkipped = 0;
+    let failed = 0;
+    let firstError = "";
+    let promptSidecars = 0;
+    let sidecarMisses = 0;
+    let aborted = "";
+    let cancelled = false;
+    const newIds: string[] = [];
+    const applyBatch = (r: Awaited<ReturnType<typeof importAssets>>) => {
+      // 同字节已存在的文件不重复落盘：算「跳过」，不算这次导入了
+      ok += r.items.filter((it) => !it.duplicate).length;
+      duplicates += r.duplicates ?? r.items.filter((it) => it.duplicate).length;
+      // 原在回收站的记录被这次重导恢复：单独计数，提示里跟「已存在跳过」区分开
+      revived += r.revived ?? r.items.filter((it) => it.revived).length;
+      failed += r.errors.length;
+      if (!firstError && r.errors.length > 0) firstError = r.errors[0].error;
+      promptSidecars += r.promptSidecars || 0;
+      sidecarMisses += r.sidecarMisses || 0;
+      // 重复项也要进组（它们可能是别的组/未归组里的老图）
+      for (const entry of r.items) newIds.push(entry.item.id);
+    };
+    try {
+      for (let i = 0; i < plan.length; i += 1) {
+        if (i > 0) showToast(`正在导入第 ${i + 1}/${plan.length} 批（已导入 ${ok} 个）…`);
+        let r = await importAssets(
+          targetRepo, settings.outputDir || "", plan[i], destGroupId || "", "ask");
+        applyBatch(r);
+        if (r.conflicts && r.conflicts.length > 0) {
+          // 同名不同内容：暂停等用户四选一（内容相同的老图在前面已静默跳过，不会走到这里）
+          const names = r.conflicts.map((c) => c.name);
+          const choice = await askConflictChoice(names);
+          if (choice === "cancel") { cancelled = true; break; }
+          if (choice === "skip") { conflictsSkipped += names.length; continue; }
+          // 覆盖/另存副本：只重发这些冲突媒体 + 它们的同名 txt，其余文件不重复上传
+          const subset = pickConflictFiles(plan[i], names);
+          if (subset.length > 0) {
+            r = await importAssets(
+              targetRepo, settings.outputDir || "", subset, destGroupId || "", choice);
+            applyBatch(r);
+          }
+        }
+      }
+    } catch (e) {
+      // 中途断网/超时：已导完的批次照常入账，不回滚、不重传
+      aborted = (e as Error).message;
+    }
+    // 组是虚拟文件夹：文件照旧落进目标仓库，导完把这批新资产归入目标组
+    // （归组失败不丢图：留在仓库文件夹里，只是没进组）。
+    let grouped = 0;
+    let moveError = "";
+    if (newIds.length > 0 && destGroupId && onMoveToGroup) {
+      try { grouped = await onMoveToGroup(newIds, destGroupId); }
+      catch (e) { moveError = (e as Error).message; }
+    }
+    if (ok > 0 || duplicates > 0) refresh();
+    const groupLabel = destGroupName ? `「${destGroupName}」` : "当前组";
+    const groupNote = grouped > 0 ? `并归入${groupLabel}` : "";
+    const destLabel = repoPickPath(importChoices, targetRepo).join(" / ")
+      || repoNames?.[targetRepo] || targetRepo;
+    const destNote = (destGroupId || importChoices.length > 1) && destLabel ? `（存入 ${destLabel}）` : "";
+    const skippedDup = Math.max(0, duplicates - revived);
+    const dupNote = skippedDup ? `，跳过 ${skippedDup} 个已存在` : "";
+    const revivedNote = revived ? `，恢复 ${revived} 个原在回收站的文件` : "";
+    const conflictNote = conflictsSkipped ? `，${conflictsSkipped} 个同名冲突已跳过` : "";
+    const promptNote = promptSidecars ? `，${promptSidecars} 份同名提示词已写入` : "";
+    const missNote = sidecarMisses ? `；${sidecarMisses} 个 txt 没配到同名图，已忽略` : "";
+    if (cancelled) showToast(
+      `已取消剩余导入：已导入 ${ok} 个${dupNote}${revivedNote}${conflictNote}${groupNote}${destNote}`, "info");
+    else if (aborted) showToast(ok > 0
+      ? `已导入 ${ok} 个${revivedNote}后中断：${aborted}（后台可能仍在接收这一批，稍后刷新资产库核对）${destNote}`
+      : `导入失败：${aborted}`, "error");
+    else if (moveError) showToast(`已导入 ${ok} 个${revivedNote}${destNote}，但归入${groupLabel}失败：${moveError}`, "error");
+    else if (ok === 0 && failed > 0) showToast(`导入失败：${firstError}`, "error");
+    else if (ok === 0 && (duplicates > 0 || conflictsSkipped > 0)) showToast(
+      skippedDup > 0
+        ? `没有新文件：${skippedDup} 个与库里已存在的内容相同，已跳过${revivedNote}${conflictNote}${groupNote}${destNote}`
+        : `已恢复 ${revived} 个原在回收站的文件${conflictNote}${groupNote}${destNote}`, "info");
+    else if (failed > 0) showToast(`已导入 ${ok} 个${dupNote}${revivedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}，${failed} 个失败：${firstError}`, "info");
+    else showToast(`已导入 ${ok} 个文件${dupNote}${revivedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}`, "success");
+  };
+
+  const runImport = async (targetRepo: string, files: File[], opts?: { groupId?: string; groupName?: string }) => {
+    setImporting(true);
+    try { await runImportCore(targetRepo, files, opts); } finally { setImporting(false); }
+  };
+
+  // 拖拽投放的目标仓库：组视图＝组内成员仓库唯一则用它、否则最近使用的仓库；
+  // 根目录＝唯一仓库直达、多仓库走最近使用（投放不弹选择器，成败在最终 toast 里写明「存入 …」）。
+  const resolveDropRepo = (): string => {
+    const memberRepos = [...new Set(
+      items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
+    )];
+    if (groupId) {
+      const groupRepo = memberRepos.length === 1 ? memberRepos[0] : "";
+      if (groupRepo) return groupRepo;
+    } else if (repoIds.length === 1) {
+      return repoIds[0];
+    }
+    return defaultImportRepo(importChoices, memberRepos);
+  };
+
+  // 文件夹＝组（2026-11-16 用户定案）：拖入的每个文件夹在当前位置建同名组
+  // （组视图＝子组，根目录＝顶层组），文件落进真实仓库后归入该组；同层同名组直接复用
+  //（同一文件夹重拖/中断后续传不会堆出一串「文件夹 (2)」）。
+  const importFolderAsGroup = async (dir: FileSystemDirectoryEntry) => {
+    const name = (dir.name || "").trim() || "导入的文件夹";
+    showToast(`正在读取文件夹「${name}」…`);
+    const { files, capped } = await expandDroppedEntries([dir], dropKeep);
+    if (files.filter((f) => IMPORT_MEDIA_EXT.test(f.name)).length === 0) {
+      showToast(capped
+        ? `文件夹「${name}」太大或没有图片/视频文件（单次上限 ${DROP_MAX_FILES} 个）。`
+        : `文件夹「${name}」里没有图片/视频文件（同名 .txt 可作提示词一起收）。`, "error");
+      return;
+    }
+    if (capped) showToast(`文件夹「${name}」内容较多：本次先收前 ${files.length} 个文件（上限 ${DROP_MAX_FILES} 个）。`, "info");
+    const repo = resolveDropRepo();
+    if (!repo) { showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error"); return; }
+    if (!onCreateGroup) {
+      showToast(`当前页面不支持建组：文件夹「${name}」的内容直接导入，未建组。`, "info");
+      await runImportCore(repo, files);
+      return;
+    }
+    const parentId = groupId || "";
+    let target: AssetGroupSummary | null | undefined = assetGroups
+      ? findSiblingGroup(assetGroups, parentId, name)
+      : undefined;
+    if (!target) target = await onCreateGroup(name, parentId);
+    if (!target) { showToast(`没能建立组「${name}」：这批文件未导入（组名可能重复）。`, "error"); return; }
+    await runImportCore(repo, files, { groupId: target.id, groupName: target.name });
+  };
+
+  // 文件夹投放整段（展开 + 建组 + 分批导入）共用一个 busy 窗口：展开期间也不许再拖第二笔。
+  const dropBusyRef = useRef(false);
+  const folderDropRef = useRef<(entries: FileSystemEntry[]) => Promise<void>>(async () => {});
+  const handleEntriesDrop = async (entries: FileSystemEntry[]) => {
+    if (importing || dropBusyRef.current) {
+      showToast("上一批还在导入，完成后再拖入或稍等片刻。", "info");
+      return;
+    }
+    dropBusyRef.current = true;
     setImporting(true);
     try {
-      const r = await importAssets(targetRepo, settings.outputDir || "", files);
-      const ok = r.items.length;
-      const failed = r.errors.length;
-      if (ok > 0) refresh();
-      if (ok === 0 && failed > 0) showToast(`导入失败：${r.errors[0].error}`, "error");
-      else if (failed > 0) showToast(`已导入 ${ok} 个，${failed} 个失败：${r.errors[0].error}`, "info");
-      else showToast(`已导入 ${ok} 个文件，元信息已提取`, "success");
-    } catch (e) {
-      showToast(`导入失败：${(e as Error).message}`, "error");
+      const loose = entries.filter((entry) => !entry.isDirectory);
+      const dirs = entries.filter((entry): entry is FileSystemDirectoryEntry => entry.isDirectory);
+      if (loose.length > 0) {
+        // 混合投放里的散文件：照旧走拖拽直达（文件进当前组/作品，不建组）
+        showToast("正在读取拖入的文件…");
+        const { files, capped } = await expandDroppedEntries(loose, dropKeep);
+        if (files.length === 0) {
+          showToast("拖入的文件里没有图片/视频（同名 .txt 可作提示词一起收）。", "error");
+        } else {
+          if (capped) showToast(`内容较多：本次先收前 ${files.length} 个文件（上限 ${DROP_MAX_FILES} 个）。`, "info");
+          const repo = resolveDropRepo();
+          if (!repo) showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error");
+          else await runImportCore(repo, files);
+        }
+      }
+      for (const dir of dirs) await importFolderAsGroup(dir);
     } finally {
+      dropBusyRef.current = false;
       setImporting(false);
     }
   };
+  folderDropRef.current = handleEntriesDrop;
 
-  const startImport = (files: File[]) => {
-    const media = files.filter((f) => IMPORT_MEDIA_EXT.test(f.name));
-    if (media.length === 0) {
-      showToast("只支持图片（png/jpg/webp…）和视频（mp4/webm/mov…）文件。", "error");
-      return;
-    }
-    if (repoIds.length === 1) { void runImport(repoIds[0], media); return; }
-    setImportPick(media);
+  const openImportPick = (files: File[], target: string) => {
+    setImportPick(files);
+    setPickTarget(target);
+    // 默认选中项的小仓库祖先默认展开 ⇒ 一眼看到文件会存到哪
+    setPickExpanded(new Set(repoPickAncestors(importChoices, target)));
   };
 
-  const dragHasFiles = (e: React.DragEvent) =>
-    Array.from(e.dataTransfer?.types || []).includes("Files");
+  // viaDrop：文件是直接拖到当前页面上的 ⇒ 用户意图就是「放进我正看的这个地方」，
+  // 组视图里直接按默认目标仓库导入并归组，不再弹选择器（2026-11-16 用户报障）。
+  const startImport = (files: File[], viaDrop = false) => {
+    if (importing) {
+      showToast("上一批还在导入，完成后再拖入或稍等片刻。", "info");
+      return;
+    }
+    if (viaDrop) setImportPick(null);   // 拖拽投放＝重新给一批文件，旧的选择器不再适用
+    const media = files.filter((f) => IMPORT_MEDIA_EXT.test(f.name));
+    const sidecars = files.filter((f) => IMPORT_PROMPT_EXT.test(f.name));
+    if (media.length === 0) {
+      showToast(sidecars.length > 0
+        ? ".txt 只作同名图片/视频的提示词：请把它们和媒体文件一起选中。"
+        : "只支持图片（png/jpg/webp…）和视频（mp4/webm/mov…）文件。", "error");
+      return;
+    }
+    const batch = [...media, ...sidecars];
+    if (repoIds.length === 1) { void runImport(repoIds[0], batch); return; }
+    // 组是虚拟文件夹：媒体仍落进真实仓库。优先级：
+    // 组内已加载图所属仓库唯一 ⇒ 就是它；否则最近使用的仓库（拖拽直达也用它）。
+    const memberRepos = [...new Set(
+      items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
+    )];
+    const fallback = defaultImportRepo(importChoices, memberRepos);
+    if (groupId) {
+      const groupRepo = memberRepos.length === 1 ? memberRepos[0] : "";
+      if (groupRepo) { void runImport(groupRepo, batch); return; }
+      if (!fallback) { showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error"); return; }
+      if (viaDrop) { void runImport(fallback, batch); return; }
+      openImportPick(batch, fallback);
+      return;
+    }
+    if (!fallback) { showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error"); return; }
+    openImportPick(batch, fallback);
+  };
+
+  // 整页接收文件投放（2026-11-16）：此前只挂在图片网格容器上，拖到面包屑/文件夹卡区域
+  // 就落到浏览器默认行为（文件被当导航打开），导入永远不触发。资产库是独立页面，
+  // 监听挂 window、卸载即摘；非文件拖拽（选区/文字）一律不拦。
+  const startImportRef = useRef(startImport);
+  startImportRef.current = startImport;
+  useEffect(() => {
+    let depth = 0;
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth += 1;
+      setDragActive(true);
+      // items.length 只是计数，不碰 files/entry（那才贵）
+      setDragCount(e.dataTransfer?.items?.length || 0);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();   // 必须：不拦截的话浏览器会把文件当成页面导航
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) { setDragActive(false); setDragCount(0); }
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setDragActive(false);
+      setDragCount(0);
+      const dt = e.dataTransfer;
+      if (!dt) return;
+      // ⚠ webkitGetAsEntry 只在事件同步阶段有效：目录条目必须在监听器里先取出，
+      // 递归展开（可能上千文件）放异步做。拖目录时 files 里只有一个没有扩展名的
+      // 目录占位，不做展开会被媒体扩展名过滤整批丢掉（2026-11-16 用户报障）。
+      const entries = droppedFileEntries(dt);
+      if (!entries || !entries.some((entry) => entry.isDirectory)) {
+        startImportRef.current(Array.from(dt.files || []), true);
+        return;
+      }
+      // 文件夹＝组（2026-11-16 用户定案）：每个文件夹在当前位置建同名组再导入。
+      void folderDropRef.current(entries);
+    };
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [showToast]);
 
   // 加载下一页 / 直达第 N 页：用 **offset 区间取**（2026-10-19）。
   // 旧实现只走 keyset 游标 ⇒ 前端永远算不出总页数，也只能一页页顺序翻（用户实锤）。
@@ -569,13 +966,14 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     try {
       const scope: string | string[] = repoIds.length === 1 ? repoIds[0] : repoIds;
       const media = mediaFilter === "all" ? "" : mediaFilter;
+      const groupOpts = { groupId: groupId || "", ungrouped: ungroupedOnly === true };
       const batch: GenWithRepo[] = [];
       let loaded = items.length;
       let more = hasMore;
       let total = totalCount;
       while (loaded < target && more) {
         const take = Math.min(MAX_FETCH, target - loaded);
-        const r = await listGenerations(scope, embed, { limit: take, offset: loaded, mediaType: media });
+        const r = await listGenerations(scope, embed, { limit: take, offset: loaded, mediaType: media, ...groupOpts });
         const got = (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo));
         batch.push(...got);
         loaded += got.length;
@@ -786,7 +1184,7 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     window.addEventListener("laf-generation-saved", onSaved);
     return () => { cancel?.(); window.removeEventListener("laf-generation-saved", onSaved); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, embed, fullyLoaded]);
+  }, [key, embedKey, fullyLoaded]);
 
   // 自由文本/语义模式一旦启用，本组仓库升级全量加载（sticky：不清回分页，
   // 避免用户逐字输入时在全量/分页间抖动）。多仓库与嵌入画廊本就全量，无需升级。
@@ -821,6 +1219,8 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
       searchAssets(repoIds, embed, {
         q: structured.text, tags: structured.tags,
         mediaType: mediaFilter === "all" ? "" : mediaFilter, limit: 0,
+        // 文件夹/组视图内搜索：结果不得漏到视图外（组内搜「solo」不该出现组外的图）
+        groupId: groupId || "", ungrouped: ungroupedOnly === true,
       })
         .then((r) => {
           if (!alive) return;
@@ -1187,6 +1587,47 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     void runReverseBatch(targets, tagMode);
   };
 
+  // ── 批量转移到组（2026-11-16）────────────────────────────────────────
+  // 组是虚拟文件夹：移动而非复制（一张图只在一个组里）。目标组为空＝移出组，
+  // 图回到所属仓库文件夹。移动成功要刷新两处：本视图列表 + 上层文件夹摘要。
+  const groupNameOf = (id: string) => assetGroups?.find((g) => g.id === id)?.name || "组";
+  const runMove = async (targetGroupId: string) => {
+    if (!onMoveToGroup || selected.size === 0) return;
+    const ids = [...selected];
+    setMoveBusy(true);
+    try {
+      const moved = await onMoveToGroup(ids, targetGroupId);
+      setSelected(new Set());
+      setSelMode(false);
+      setMoveOpen(false);
+      refresh();
+      showToast(targetGroupId
+        ? `已把 ${moved} 张转移到组「${groupNameOf(targetGroupId)}」`
+        : `已把 ${moved} 张移出组（回到所属仓库文件夹）`, "success");
+    } catch (e) {
+      showToast(`转移失败：${(e as Error).message}`, "error");
+    } finally {
+      setMoveBusy(false);
+    }
+  };
+  const doMoveToGroup = async (targetGroupId: string) => {
+    if (moveBusy) return;
+    await runMove(targetGroupId);
+  };
+  const createGroupAndMove = async () => {
+    const name = newGroupName.trim();
+    if (!name || !onCreateGroup || moveBusy) return;
+    let created: AssetGroupSummary | null = null;
+    try {
+      created = await onCreateGroup(name);
+    } catch {
+      created = null;
+    }
+    if (!created) { showToast("新建组失败：组名可能重复或为空。", "error"); return; }
+    setNewGroupName("");
+    await runMove(created.id);
+  };
+
   // 切换标签版本快照：**乐观更新**——后端要重嵌入整条文档（实测 ≈1.6s），
   // 不能挡 UI；失败再回滚（2026-10-18 用户反馈「切个快照要 3.5s」）。
   const activateSnapshot = async (g: Generation, snapshotId: string) => {
@@ -1213,14 +1654,15 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
   };
 
   // 批量补视觉描述：提交给后端做后台任务（覆盖**当前视图的全部仓库**，不看已加载页）。
-  // 在「资产库」页点 ⇒ repoIds 是全部仓库 ⇒ 等价于全库补；在子仓库页点 ⇒ 只补该仓库。
+  // 在「资产库」首页点 ⇒ repoIds 是全部仓库 ⇒ 等价于全库补；在子仓库页点 ⇒ 只补该仓库；
+  // 在组视图点 ⇒ 作用区间收到当前组 + 全部子组（后端按组成员反查，不叠仓库范围）。
   const describeMissing = async () => {
     if (!vlmChat) { showToast(vlmGapMessage(settings), "error"); return; }
     try {
       const r = await describeMissingAssets(repoIds, {
         base_url: vlmChat.baseUrl, api_key: vlmChat.apiKey,
         model: vlmChat.modelName, proxy: vlmChat.proxyUrl || "",
-      }, embed);
+      }, embed, "", { groupId: groupId || "" });
       if (!r.total) { showToast("当前范围内所有资产已有视觉描述。", "success"); return; }
       setDescribeJobId(r.job_id);
       showToast(`已提交后台任务：为 ${r.total} 张资产补视觉描述（进度见左下「后台活动」）。`, "success");
@@ -1262,7 +1704,8 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     setVisualIndexing(true);
     try {
       // 一次传全部 repo_ids ⇒ 后端登记为一个后台任务，进度在「后台活动」面板显示 1/157
-      const result = await indexVisualGenerations(repoIds, embed);
+      // 组视图再带 groupId ⇒ 只索引当前组 + 全部子组的图
+      const result = await indexVisualGenerations(repoIds, embed, { groupId: groupId || "" });
       showToast(`视觉索引完成：${result.indexed} 张（只建搜索向量、不含描述；要描述请点「自动描述缺失资产」）。`, "success");
     } catch (error) {
       showToast(`视觉索引失败：${(error as Error).message}`, "error");
@@ -1308,6 +1751,12 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
     }
   };
 
+  // 语义检索走 Chroma hybrid：它不认识「组」也不认识「未归组」⇒ 进组/文件夹视图时
+  // 强制退回普通搜索（否则开关还亮着，结果却混进视图外的图，比没有更糟）。
+  useEffect(() => {
+    if (groupId || ungroupedOnly) setSemanticMode(false);
+  }, [groupId, ungroupedOnly]);
+
   useEffect(() => {
     if (!semanticMode || !tagQuery.trim()) { setSemanticItems([]); return; }
     let alive = true;
@@ -1322,7 +1771,7 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
         .catch((error) => { if (alive) showToast(`语义搜索失败：${(error as Error).message}`, "error"); });
     }, 250);
     return () => { alive = false; clearTimeout(timer); };
-  }, [semanticMode, tagQuery, key, embed]);
+  }, [semanticMode, tagQuery, key, embedKey]);
 
   // 标签/提示词搜索：多关键词（空格/逗号/分号分隔），全部命中才显示（AND）。纯前端过滤。
   // 资产库模式额外支持按仓库名搜索：命中仓库名则显示该仓库全部图。
@@ -1455,31 +1904,8 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
   ].filter(Boolean);
 
   return (
-    <div style={{ marginTop: hideTitle ? 0 : 28 }}
-      onDragEnter={(e) => {
-        if (!dragHasFiles(e)) return;
-        e.preventDefault();
-        dragDepthRef.current += 1;
-        setDragActive(true);
-      }}
-      onDragOver={(e) => {
-        if (!dragHasFiles(e)) return;
-        e.preventDefault();   // 必须：不拦截 dragover 浏览器不会把这里当投放区
-        e.dataTransfer.dropEffect = "copy";
-      }}
-      onDragLeave={(e) => {
-        if (!dragHasFiles(e)) return;
-        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-        if (dragDepthRef.current === 0) setDragActive(false);
-      }}
-      onDrop={(e) => {
-        if (!dragHasFiles(e)) return;
-        e.preventDefault();
-        dragDepthRef.current = 0;
-        setDragActive(false);
-        startImport(Array.from(e.dataTransfer.files || []));
-      }}>
-      <input ref={importInputRef} type="file" multiple accept="image/*,video/*"
+    <div style={{ marginTop: hideTitle ? 0 : 28 }}>
+      <input ref={importInputRef} type="file" multiple accept="image/*,video/*,.txt,text/plain"
         style={{ display: "none" }}
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
@@ -1548,6 +1974,10 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
                 ))}
               </div>
               <button className={`btn ${semanticMode ? "primary" : ""}`} aria-pressed={semanticMode}
+                disabled={!!groupId || ungroupedOnly}
+                title={groupId || ungroupedOnly
+                  ? "语义搜索走向量库、不认识组/文件夹范围 ⇒ 在文件夹/组视图里请用标签与关键词搜索"
+                  : "按画面语义检索（向量库）"}
                 onClick={() => { setSemanticMode((value) => !value); setPage(1); }}>
                 {semanticMode ? "语义搜索：开" : "语义搜索"}
               </button>
@@ -1556,7 +1986,9 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
             <div className="asset-toolbar-row asset-toolbar-manage">
               <button className="btn" disabled={importing}
                 onClick={() => importInputRef.current?.click()}
-                title="导入本地图片/视频：也可以直接把文件拖进本页。文件会存进所选作品的 pictures/videos 文件夹，并尝试读取其中的提示词、模型与生成参数">
+                title={groupId
+                  ? "导入本地图片/视频到所选作品，导入后自动归入当前组；可与同名 .txt 一起选中，txt 内容作该图的提示词"
+                  : "导入本地图片/视频：也可以直接把文件拖进本页。可与同名 .txt 一起选中（txt 内容作该图的提示词）；文件会存进所选作品的 pictures/videos 文件夹，并尝试读取其中的提示词、模型与生成参数"}>
                 <Upload size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />
                 {importing ? "导入中…" : "导入"}
               </button>
@@ -1581,6 +2013,56 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
                     title={`按当前反推模式（${tagModeLabel(tagMode)}）反推选中的图片；并发 3，进度显示在右下「后台活动」`}>
                     <Tag size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />反推所选（{selected.size}）
                   </button>
+                  {/* 2026-11-16 转移到组：组是虚拟文件夹（移动而非复制），移出即回所属仓库 */}
+                  {onMoveToGroup && (
+                    <div className="asset-move" ref={moveRef}>
+                      <button className="btn" disabled={selected.size === 0 || moveBusy}
+                        aria-haspopup="menu" aria-expanded={moveOpen}
+                        onClick={() => setMoveOpen((v) => !v)}
+                        title="把选中的图转移到资产库的组（虚拟文件夹）。图不复制、文件位置不变；移出组就回到所属仓库文件夹">
+                        <Folder size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                        {moveBusy ? "转移中…" : `转移到组（${selected.size}）`}
+                      </button>
+                      {moveOpen && (
+                        <div className="asset-move-menu" role="menu" aria-label="转移到组">
+                          {groupId && (
+                            <button role="menuitem" disabled={moveBusy}
+                              onClick={() => void doMoveToGroup("")}>
+                              <RotateCcw size={13} />移出组（回所属仓库文件夹）
+                            </button>
+                          )}
+                          {(assetGroups || []).filter((g) => g.id !== groupId).map((g) => (
+                            <button key={g.id} role="menuitem" disabled={moveBusy}
+                              onClick={() => void doMoveToGroup(g.id)}>
+                              <Folder size={13} />
+                              {/* 组中组：菜单显示祖先路径（A / B / C），重名子组不会认错 */}
+                              <span className="asset-move-name">
+                                {groupAncestorPath(assetGroups || [], g.id).map((n) => n.name).join(" / ") || g.name}
+                              </span>
+                              <span className="asset-move-count">{g.count}</span>
+                            </button>
+                          ))}
+                          {(assetGroups || []).length === 0 && !groupId && (
+                            <div className="asset-move-hint">还没有组，直接在下面建一个。</div>
+                          )}
+                          {onCreateGroup && (
+                            <div className="asset-move-new">
+                              <input
+                                value={newGroupName}
+                                placeholder="新建组并转移…"
+                                onChange={(e) => setNewGroupName(e.target.value)}
+                                onKeyDown={(e) => { if (e.key === "Enter") void createGroupAndMove(); }}
+                              />
+                              <button className="btn" disabled={!newGroupName.trim() || moveBusy}
+                                onClick={() => void createGroupAndMove()}>
+                                新建
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <button className="btn" onClick={() => setSelected(new Set(shown.map((g) => g.id)))}>选本页</button>
                   <button className="btn" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>清除</button>
                 </>
@@ -1623,12 +2105,12 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
                     </button>
                     <button role="menuitem" disabled={describeJobId !== ""}
                       onClick={() => { setMaintOpen(false); void describeMissing(); }}
-                      title="用视觉模型并发描述【当前视图的全部仓库】内缺描述的图片——不看已加载页、后端跑、切页也不中断。在「资产库」总页点＝补全库；在子仓库页点＝只补该仓库">
+                      title="用视觉模型并发描述【当前视图】内缺描述的图片——不看已加载页、后端跑、切页也不中断。首页＝全库；子仓库页＝该仓库；组视图＝当前组（含子组）">
                       {describeJobId ? "自动描述缺失资产（进行中）" : "自动描述缺失资产"}
                     </button>
                     <button role="menuitem" disabled={visualIndexing}
                       onClick={() => { setMaintOpen(false); buildVisualIndex(); }}
-                      title="把图片画面编码成向量，供「语义搜索按图匹配」用——不生成描述文字。要生成描述请点「自动描述缺失资产」">
+                      title="把图片画面编码成向量，供「语义搜索按图匹配」用——不生成描述文字。组视图只索引当前组（含子组）的图。要生成描述请点「自动描述缺失资产」">
                       {visualIndexing ? "构建视觉索引（进行中）" : "构建视觉索引"}
                     </button>
                     <button role="menuitem" disabled={thumbnailing}
@@ -1677,7 +2159,7 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
       {trashMode && !trashLoading && trashItems.length === 0 && (
         <div style={{ color: "var(--text-muted)", fontSize: 13, margin: "10px 0" }}>回收站是空的。</div>
       )}
-      {loading ? (
+      {loading && loadedSig !== viewSig ? (
         <div className="gallery-grid">
           {Array.from({ length: 8 }).map((_, i) => (
             <div key={i} className="gallery-cell skeleton" style={{ aspectRatio: "1 / 1" }} />
@@ -1688,13 +2170,18 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
           <Images size={32} strokeWidth={1.4} style={{ opacity: 0.5 }} />
           <p style={{ margin: 0 }}>
             {mediaFilter === "all"
-              ? "还没有生成记录。出图后会自动出现在这里。"
+              ? (groupId
+                ? "这个组里还没有图片：进仓库文件夹勾选图片，用批量选择里的「转移到组」收进来。"
+                : ungroupedOnly
+                  ? "这个文件夹里还没有直属图片。子仓库的图要点进上面的子文件夹看；已转移到组的图也不在这里。"
+                  : "还没有生成记录。出图后会自动出现在这里。")
               : `${MEDIA_KIND_LABEL[mediaFilter]}还没有资产。用上方「全部／图片」切换查看其它内容。`}
           </p>
           {/* 空态自带「同步体检」：离线同步过来的仓库最容易撞到这里——文件已在磁盘、索引里没有。
               2026-10-26 手机端实锤时工具栏还挂在 items.length > 0 上，这里是唯一出口；
-              2026-10-29 工具栏改常驻后仍保留，省得让用户去右上角菜单里找。 */}
-          {enhanced && (
+              2026-10-29 工具栏改常驻后仍保留，省得让用户去右上角菜单里找。
+              组视图不显示：组是分类，跟「索引没跟上」无关。 */}
+          {enhanced && !groupId && (
             <>
               <p style={{ margin: 0, fontSize: 12.5 }}>资产已在文件夹里、这里却为空＝索引没跟上，可对账补录。</p>
               <button className="btn" onClick={() => setShowSync(true)}
@@ -2259,35 +2746,106 @@ export function RepoGallery({ repoIds, embed, repoNames, hideTitle, enhanced, on
       {dragActive && (
         <div className="asset-drop-overlay" aria-hidden>
           <Upload size={30} />
-          <div>松开即可导入到{repoIds.length === 1
-            ? (repoNames?.[repoIds[0]] || "本作品")
-            : "所选作品"}</div>
+          <div>{groupId
+            ? `松开即导入：文件归入${groupName ? `「${groupName}」` : "当前组"}；文件夹会在组内建同名子组`
+            : repoIds.length === 1
+              ? `松开即导入：文件存入${repoNames?.[repoIds[0]] || "本作品"}；文件夹会建同名组`
+              : "松开即导入：文件夹会建同名组；散文件下一步选存放作品"}</div>
           <div style={{ fontSize: 12.5, opacity: 0.8 }}>
-            图片 / 视频；会尝试读取文件里的提示词与生成参数
+            图片 / 视频，也可直接拖文件夹；可带同名 .txt（作提示词）；会尝试读取文件里的提示词与生成参数
           </div>
+          {dragCount > 800 && (
+            <div style={{ fontSize: 12.5, color: "#ffd166" }}>
+              检测到 {dragCount} 个文件：这么大的拖放可能被系统直接拒收（鼠标显示禁止）。
+              请改拖它们所在的文件夹，或点「导入」用文件选择器。
+            </div>
+          )}
         </div>
       )}
       {importPick && (
         <div className="modal-mask" onClick={() => setImportPick(null)}>
-          <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>导入到哪个作品？</h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 320, overflowY: "auto" }}>
-              {repoIds.map((id) => (
-                <button key={id} className="btn" style={{ justifyContent: "flex-start" }}
-                  onClick={() => {
-                    const files = importPick;
-                    setImportPick(null);
-                    void runImport(id, files);
-                  }}>
-                  {repoNames?.[id] || id}
-                </button>
-              ))}
+          <div className="modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>
+              {groupId ? `导入到${groupName ? `「${groupName}」` : "当前组"}` : "导入到哪个作品？"}
+            </h3>
+            <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 10 }}>
+              点仓库展开小仓库，再点收起；文件存进所选仓库的真实文件夹
+              {groupId ? "，导入后自动归入当前组" : ""}。
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 320, overflowY: "auto" }}>
+              {importPickRows.map((node) => {
+                const expanded = pickExpanded.has(node.id);
+                return (
+                  <button key={node.id} className={`btn ${pickTarget === node.id ? "primary" : ""}`}
+                    style={{ justifyContent: "flex-start", paddingLeft: 10 + node.depth * 18 }}
+                    aria-expanded={node.children.length > 0 ? expanded : undefined}
+                    title={repoPickPath(importChoices, node.id).join(" / ")}
+                    onClick={() => {
+                      setPickTarget(node.id);
+                      if (node.children.length === 0) return;
+                      setPickExpanded((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(node.id)) next.delete(node.id); else next.add(node.id);
+                        return next;
+                      });
+                    }}>
+                    <span style={{ width: 16, display: "inline-flex", justifyContent: "center", flex: "none" }}>
+                      {node.children.length > 0 && (
+                        <ChevronDown size={14}
+                          style={{ transform: expanded ? "none" : "rotate(-90deg)", transition: "transform .12s" }} />
+                      )}
+                    </span>
+                    <Folder size={14} style={{ marginRight: 6, flex: "none" }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {node.name}
+                    </span>
+                    {node.depth > 0 && (
+                      <span style={{ marginLeft: 6, fontSize: 11, opacity: 0.7 }}>小仓库</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, color: "var(--text-muted)", flex: "1 1 200px", minWidth: 0 }}>
                 共 {importPick.length} 个文件
+                {pickTargetLabel ? ` · 存入 ${pickTargetLabel}` : ""}
+                {groupId ? ` → 归入${groupName ? `「${groupName}」` : "当前组"}` : ""}
               </span>
-              <button className="btn" style={{ marginLeft: "auto" }} onClick={() => setImportPick(null)}>取消</button>
+              <button className="btn" onClick={() => setImportPick(null)}>取消</button>
+              <button className="btn primary" disabled={!pickTarget || importing}
+                onClick={() => {
+                  const files = importPick;
+                  setImportPick(null);
+                  void runImport(pickTarget, files);
+                }}>
+                {importing ? "导入中…" : groupId ? "导入当前组" : "导入"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {conflictAsk && (
+        <div className="modal-mask">
+          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>有 {conflictAsk.names.length} 个同名文件内容不同</h3>
+            <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+              这些文件在库里已有同名文件，但内容不一样。你想怎么处理？
+              <div style={{ marginTop: 6, maxHeight: 130, overflowY: "auto", wordBreak: "break-all", fontSize: 11.5 }}>
+                {conflictAsk.names.slice(0, 10).map((n) => <div key={n}>{n}</div>)}
+                {conflictAsk.names.length > 10 && <div>…等 {conflictAsk.names.length} 个</div>}
+              </div>
+            </div>
+            <div className="modal-actions" style={{ flexWrap: "wrap" }}>
+              <button className="btn" onClick={() => resolveConflict("cancel")}>取消导入</button>
+              <button className="btn" onClick={() => resolveConflict("rename")}>另存副本（_2）</button>
+              <button className="btn" onClick={() => resolveConflict("overwrite")}>覆盖</button>
+              <button className="btn primary" onClick={() => resolveConflict("skip")}>跳过</button>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 8 }}>
+              覆盖＝用这次拖入的文件替换库里的同名文件（提示词与向量一起刷新）；
+              跳过＝保留库里已有文件；另存副本＝新文件改名 _2/_3 另存一份；
+              取消＝已导入的保留，剩余批次不再导入。
             </div>
           </div>
         </div>

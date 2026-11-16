@@ -124,22 +124,53 @@ export interface Generation {
   };
 }
 
-/** 资产库导入：把用户拖入/选中的图片·视频落盘到作品目录并提取内嵌元信息。 */
+/** 资产库导入：把用户拖入/选中的图片·视频落盘到作品目录并提取内嵌元信息。
+ *  同名 .txt 只在本批内配对（见后端 `/rag/assets/import`）：promptSidecars＝配到图的份数，
+ *  sidecarMisses＝没找到同名图的 txt 份数。
+ *  导入只做复制+记录，语义索引由后端后台队列补写；`duplicate`＝同名同字节文件已存在（复用原记录）。 */
 export interface ImportAssetResult {
   item: Generation;
-  embedded: boolean;      // 语义索引是否写入成功（失败不影响记录可见）
-  embedError?: string;
+  duplicate: boolean;
+  /** 原记录在回收站，这次重导把它恢复了可见 */
+  revived?: boolean;
+  promptFromSidecar?: boolean;
 }
 
-export function importAssets(repoId: string, outputDir: string, files: File[]) {
+/** 同名（内容不同）冲突策略：ask＝交前端弹窗；overwrite＝原位覆盖；rename＝追加 _2/_3。
+ *  同名同内容的文件永远静默跳过（按 sha1 去重），不走这里；异名同字节照常导入。 */
+export type ImportConflictPolicy = "ask" | "overwrite" | "rename";
+
+export interface ImportConflict {
+  name: string;
+  existingName: string;
+}
+
+export function importAssets(
+  repoId: string, outputDir: string, files: File[], groupId = "",
+  onConflict: ImportConflictPolicy = "rename",
+) {
   const form = new FormData();
   form.append("repo_id", repoId);
   form.append("output_dir", outputDir);
+  // 非空 ⇒ 服务端入库即归组：客户端超时/断开也不会留下「文件在、没进组」的半状态。
+  form.append("group_id", groupId);
+  form.append("on_conflict", onConflict);
   for (const file of files) form.append("files", file, file.name);
-  // 视频可能数百 MB：给足 10 分钟，别让默认超时把在传的大文件掐断
-  return apiUpload<{ items: ImportAssetResult[]; errors: { name: string; error: string }[] }>(
-    "/rag/assets/import", form, 10 * 60 * 1000,
-  );
+  // 视频可能数百 MB：给足 30 分钟。导入不再同步等嵌入，正常一批 100 张只需秒级。
+  // 2026-11-16 真机：旧链路 10 分钟上限被 138 张的批跑穿（逐张嵌入），前端超时放弃
+  // 而服务端照旧写完 ⇒ 那批漏归组。配合 importBatches 的 100/批。
+  return apiUpload<{
+    items: ImportAssetResult[];
+    errors: { name: string; error: string }[];
+    promptSidecars?: number;
+    sidecarMisses?: number;
+    duplicates?: number;
+    /** 其中原在回收站、这次被显式恢复的条数（也计入 duplicates） */
+    revived?: number;
+    grouped?: number;
+    /** 同名不同内容、策略=ask 时**没有导入**的文件（等前端弹窗决定） */
+    conflicts?: ImportConflict[];
+  }>("/rag/assets/import", form, 30 * 60 * 1000);
 }
 
 /**
@@ -154,7 +185,13 @@ export const WEB_MATERIALS_REPO_ID = "web-materials";
 export function listGenerations(
   repoId: string | string[],
   embed: Embed,
-  opts: { limit?: number; beforeTs?: number; offset?: number; mediaType?: string } = {},
+  opts: {
+    limit?: number; beforeTs?: number; offset?: number; mediaType?: string;
+    /** 资产库组视图（2026-11-16）：非空 ⇒ 只看该组（后端不叠仓库范围） */
+    groupId?: string;
+    /** 仓库文件夹视图：只列未归组的图（与文件夹角标同口径） */
+    ungrouped?: boolean;
+  } = {},
 ) {
   // P0-1 分页：limit>0 时后端按 created_at 倒序截断并回 has_more + total。
   // - beforeTs：上一页末条 created_at（keyset，新增图不打乱已有页）
@@ -168,7 +205,72 @@ export function listGenerations(
     before_ts: opts.beforeTs ?? 0,
     offset: opts.offset ?? 0,
     media_type: opts.mediaType ?? "",
+    group_id: opts.groupId ?? "",
+    ungrouped: opts.ungrouped === true,
     ...ragEmbed(embed),
+  });
+}
+
+// ── 资产库文件夹 / 组（2026-11-16）──────────────────────────────────────
+// 默认树形：仓库 → 小仓库 → 图；组是用户自建的虚拟文件夹（转移，不是复制）。
+// 两种摘要同形（count + latest），文件夹卡片与组卡片共用一套渲染。
+
+/** 文件夹/组卡片的封面与张数。latest 为空＝里面还没有可当封面的图。 */
+export interface AssetFolderLatest {
+  url: string;
+  thumbUrl: string;
+  mediaType: string;
+  created_at: number;
+}
+export interface AssetFolderSummary {
+  count: number;
+  /** 已转移到组的张数（文件夹里看不到它们；0 张时用来提示「图在组里」） */
+  grouped?: number;
+  latest: AssetFolderLatest | null;
+}
+export interface AssetGroupSummary extends AssetFolderSummary {
+  id: string;
+  name: string;
+  /** 空＝顶层组；非空＝组中组（父组 id，任意层） */
+  parent_id: string;
+  created_at: number;
+}
+
+/** 每仓库摘要（未归组张数 + 最新封面）。repoIds 来自前端仓库注册表（唯一真源）。 */
+export function listAssetFolders(repoIds: string[]) {
+  return apiPost<{ items: Record<string, AssetFolderSummary> }>("/rag/asset-folders", {
+    repo_ids: repoIds,
+  });
+}
+
+export function listAssetGroups() {
+  return apiPost<{ items: AssetGroupSummary[] }>("/rag/asset-groups/list", {});
+}
+
+/** 新建组；parentId 非空＝建在该组内（组中组，任意层）。 */
+export function createAssetGroup(name: string, parentId = "") {
+  return apiPost<{ group: AssetGroupSummary }>("/rag/asset-groups/create", {
+    name, parent_id: parentId,
+  });
+}
+
+export function renameAssetGroup(groupId: string, name: string) {
+  return apiPost<{ ok: boolean; group_id: string; name: string }>("/rag/asset-groups/rename", {
+    group_id: groupId, name,
+  });
+}
+
+/** 删组只删分组关系：图回到所属仓库文件夹（不删文件、不删资产记录）；子组上升到父级。 */
+export function deleteAssetGroup(groupId: string) {
+  return apiPost<{ ok: boolean; released: number; reparented: number }>(
+    "/rag/asset-groups/delete", { group_id: groupId },
+  );
+}
+
+/** 批量转移：groupId 空＝移出组（回所属仓库文件夹）。一张图只属于一个组。 */
+export function moveAssetsToGroup(assetIds: string[], groupId: string) {
+  return apiPost<{ ok: boolean; moved: number; group_id: string }>("/rag/asset-groups/move", {
+    asset_ids: assetIds, group_id: groupId,
   });
 }
 
@@ -328,22 +430,29 @@ export function setGenerationDescription(
   });
 }
 
-export function indexVisualGenerations(repoIds: string | string[], embed: Embed) {
+export function indexVisualGenerations(
+  repoIds: string | string[], embed: Embed, opts: { groupId?: string } = {},
+) {
   // 2026-10-18：支持多仓库一次跑（repo_ids），后端登记为一个后台任务、面板显示 1/157 进度
+  // groupId 非空 ⇒ 作用区间收到当前组 + 全部子组（组可跨仓库，后端按组成员反查仓库）
   return apiPost<{ ok: boolean; indexed: number; skipped: number; job_id: string }>(
     "/rag/index-visual-generations", {
-      repo_ids: Array.isArray(repoIds) ? repoIds : [repoIds], ...ragEmbed(embed),
+      repo_ids: Array.isArray(repoIds) ? repoIds : [repoIds],
+      group_id: opts.groupId ?? "",
+      ...ragEmbed(embed),
     },
   );
 }
 
 export function describeMissingAssets(
   repoIds: string[], vlm: VlmWire, embed: Embed, hint = "",
+  opts: { groupId?: string } = {},
 ) {
   // 2026-10-18：批量补视觉描述搬到后端做后台任务——原浏览器端实现只覆盖「已加载条目」、
   // 切页/刷新即断、且没有持久化进度。这里一次传全部 repo_ids ⇒ 面板显示 1/318 进度条。
+  // groupId 非空 ⇒ 作用区间收到当前组 + 全部子组（用户定案：维护跟着所在组走）。
   return apiPost<{ ok: boolean; job_id: string; total: number }>("/rag/describe-missing", {
-    repo_ids: repoIds, vlm, hint, ...ragEmbed(embed),
+    repo_ids: repoIds, group_id: opts.groupId ?? "", vlm, hint, ...ragEmbed(embed),
   });
 }
 
@@ -393,7 +502,12 @@ export function repoSyncFix(outputDir: string, embed: Embed) {
 export function searchAssets(
   repoIds: string[],
   embed: Embed,
-  opts: { q?: string; tags?: string[]; mediaType?: string; limit?: number; beforeTs?: number } = {},
+  opts: {
+    q?: string; tags?: string[]; mediaType?: string; limit?: number; beforeTs?: number;
+    /** 组视图内搜索（2026-11-16）：不叠仓库范围，结果不得漏到组外 */
+    groupId?: string;
+    ungrouped?: boolean;
+  } = {},
 ) {
   return apiPost<{ items: Generation[]; has_more?: boolean }>("/rag/search-assets", {
     repo_ids: repoIds,
@@ -402,6 +516,8 @@ export function searchAssets(
     media_type: opts.mediaType ?? "",
     limit: opts.limit ?? 0,
     before_ts: opts.beforeTs ?? 0,
+    group_id: opts.groupId ?? "",
+    ungrouped: opts.ungrouped === true,
     ...ragEmbed(embed),
   });
 }

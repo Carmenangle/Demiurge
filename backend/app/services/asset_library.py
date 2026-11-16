@@ -8,15 +8,24 @@ ValueError→400、RuntimeError→500/503（按端点），由路由映射。
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
+import time
+import uuid
 
 from app.services import asset_store, gbc_tagger, rag_store
 from app.services.rag_backend import EmbedConfig
 
+_log = logging.getLogger("uvicorn.error")
+
 
 class AssetMissing(LookupError):
     """资产条目不存在（路由映射 404）。"""
+
+
+class GroupMissing(LookupError):
+    """资产库组不存在（路由映射 404）。2026-11-16。"""
 
 
 class TaggerUnavailable(RuntimeError):
@@ -139,31 +148,44 @@ def _fallback_search_chroma(repo_ids: list[str], *, cfg: EmbedConfig, q: str,
 
 def list_generations_page(repo_id: str, repo_ids: list[str], *, cfg: EmbedConfig,
                           limit: int, before_ts: int, offset: int,
-                          media_type: str) -> dict[str, object]:
+                          media_type: str, group_id: str = "",
+                          ungrouped: bool = False) -> dict[str, object]:
     """列出生成记录（P1-1 读路径）：主表已回填走 SQLite（repo 范围+分页+媒体类型单查询），
     未回填回退向量库旧行为。limit>0 时分页（created_at 倒序）：响应带 has_more 与
     **total**（keyset=before_ts / offset 两种游标）；total 与 items 同口径（都按
     media_type 过滤后的计数）；向量库路径不计数 ⇒ 0＝未知，前端退回「虚拟下一页」。
     limit=0 时全量返回、has_more=False，行为与改造前一致。
+
+    group_id/ungrouped（2026-11-16）：资产库文件夹/组视图。
+    - group_id 非空 ⇒ **不叠仓库范围**（组可跨仓库；仓库删了组里的图也不该消失）；
+    - ungrouped ⇒ 仓库文件夹视图，只列未归组的图（与文件夹角标同口径）。
     """
     fetch = limit + 1 if limit > 0 else 0
     media = media_type if media_type in ("image", "video", "audio") else ""
+    # 组作用域是独立范围：组视图里 repo_ids 只用于别的维护动作，不参与过滤
+    scope: list[str] | None = None if group_id else (repo_ids or [repo_id])
     items: list[dict] | None = None
     total = 0
     if not asset_db_empty():
         if before_ts > 0:
             items = asset_store.list_assets(
-                repo_ids or [repo_id], limit=fetch, before_ts=before_ts, media_type=media)
+                scope, limit=fetch, before_ts=before_ts, media_type=media,
+                group_id=group_id, ungrouped=ungrouped)
         else:
             items = asset_store.list_assets(
-                repo_ids or [repo_id], limit=fetch, offset=offset, media_type=media)
+                scope, limit=fetch, offset=offset, media_type=media,
+                group_id=group_id, ungrouped=ungrouped)
         try:
-            total = asset_store.count_assets(repo_ids or [repo_id], deleted=False, media_type=media)
+            total = asset_store.count_assets(
+                scope, deleted=False, media_type=media, group_id=group_id, ungrouped=ungrouped)
         except Exception:  # noqa: BLE001 [EXC-保留] 计数失败不该让列表 500（total=0 ⇒ 前端退回虚拟页）
             total = 0
     if items is None:
-        # 回退（主表尚未回填）：沿用向量库路径，行为与改造前一致
-        if repo_ids:
+        # 回退（主表尚未回填）：沿用向量库路径，行为与改造前一致。
+        # 组数据只存在主表（组成员关系不在 Chroma）⇒ 组视图此时只能空；ungrouped 无组可排，按原样。
+        if group_id:
+            items = []
+        elif repo_ids:
             items = rag_store.list_generations_multi(
                 repo_ids, cfg, limit=fetch, before_ts=before_ts)
         else:
@@ -178,21 +200,25 @@ def list_generations_page(repo_id: str, repo_ids: list[str], *, cfg: EmbedConfig
 
 def search_assets_page(repo_id: str, repo_ids: list[str], *, cfg: EmbedConfig, q: str,
                        tags: list[str], media_type: str, limit: int,
-                       before_ts: int) -> dict[str, object]:
+                       before_ts: int, group_id: str = "",
+                       ungrouped: bool = False) -> dict[str, object]:
     """结构化搜索：FTS5 全文 + asset_tags 精确 AND + LIKE 兜底（中文子串）。
 
     与 Chroma hybrid 语义检索（/search-generations）**并存**，不是二选一：
     标签/chips/关键词走这里，语义开关走那里。主表未回填时走内存兜底。
+    group_id/ungrouped：文件夹/组视图内搜索不得漏到视图外（2026-11-16）。
     """
-    scope = repo_ids or [repo_id]
+    scope: list[str] | None = None if group_id else (repo_ids or [repo_id])
     fetch = limit + 1 if limit > 0 else 0
     if asset_db_empty():
         items = _fallback_search_chroma(
-            scope, cfg=cfg, q=q, tags=tags, media_type=media_type, before_ts=before_ts)
+            scope or [], cfg=cfg, q=q, tags=tags, media_type=media_type, before_ts=before_ts)
+        if group_id:
+            items = []   # 组只存在主表；主表未回填时组一定为空
     else:
         items = asset_store.search_assets(
             scope, q=q, tags=tags, media_type=media_type,
-            limit=fetch, before_ts=before_ts,
+            limit=fetch, before_ts=before_ts, group_id=group_id, ungrouped=ungrouped,
         )
     has_more = limit > 0 and len(items) > limit
     if has_more:
@@ -475,22 +501,36 @@ def save_tag_text(asset_id: str, repo_id: str, *, text: str, model: str, label: 
 
 
 def index_visual_generations(repo_id: str, repo_ids: list[str],
-                             cfg: EmbedConfig) -> dict[str, object]:
+                             cfg: EmbedConfig, group_id: str = "") -> dict[str, object]:
     """为仓库图片建立独立视觉向量索引。
 
     登记为**后台任务**（jobs），前端「后台活动」面板轮询 /jobs 显示 X/N 进度条；
     支持 repo_ids 多仓库一次跑（聚合出一个 1/157 的总进度）；分块编码、可协作式取消。
+    group_id 非空 ⇒ **组视图作用域**：组内 + 全部子组的图（不叠仓库范围，仓库从
+    组成员反查——组可跨仓库，前端仓库注册表里未必有它）。
     """
     from app.services import jobs, visual_asset_index
 
-    repo_ids = repo_ids or [repo_id]
+    group_ids = asset_store.group_subtree_ids(group_id) if group_id else []
+    if group_ids:
+        repo_ids = asset_store.repo_ids_of_groups(group_ids)
+        title = "视觉索引（当前组）"
+    else:
+        repo_ids = repo_ids or [repo_id]
+        title = f"视觉索引（{len(repo_ids)} 仓库）"
     try:
         per_repo_items = {rid: rag_store.list_generations(rid, cfg) for rid in repo_ids}
+        if group_ids:
+            per_repo_items = {
+                rid: [it for it in items
+                      if str(it.get("id") or "") in asset_store.asset_ids_in_groups(group_ids, rid)]
+                for rid, items in per_repo_items.items()
+            }
         total = sum(visual_asset_index.count_indexable(items) for items in per_repo_items.values())
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"视觉索引不可用：{exc}") from exc
 
-    job = jobs.create("visual_index", f"视觉索引（{len(repo_ids)} 仓库）", total)
+    job = jobs.create("visual_index", title, total)
     try:
         indexed = skipped = 0
         for rid, items in per_repo_items.items():
@@ -509,26 +549,106 @@ def index_visual_generations(repo_id: str, repo_ids: list[str],
 
 
 def describe_missing_assets(repo_ids: list[str], vlm: dict, hint: str, concurrency: int,
-                            cfg: EmbedConfig) -> dict[str, object]:
+                            cfg: EmbedConfig, group_id: str = "") -> dict[str, object]:
     """批量补视觉描述（后台任务，立即返回 job_id）。
 
     图片从本机磁盘直读（不绕后端代理 URL → dataURI 那一圈）；GET /jobs 轮询可得 X/N，
     「后台活动」面板显示进度条，可取消。线程内异常落 job failed，不静默吞掉。
+    group_id 非空 ⇒ 作用区间＝当前组 + 全部子组（用户定案：维护批处理跟着所在组走）。
     """
     from app.services import jobs, vlm_batch
 
+    group_ids = asset_store.group_subtree_ids(group_id) if group_id else []
     try:
-        total = len(vlm_batch.missing_description_assets(repo_ids))
+        total = len(vlm_batch.missing_description_assets(repo_ids, group_ids or None))
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"资产库不可用：{exc}") from exc
 
-    job = jobs.create("vlm_describe", f"视觉描述（{len(repo_ids)} 仓库）", total)
+    title = "视觉描述（当前组）" if group_ids else f"视觉描述（{len(repo_ids)} 仓库）"
+    job = jobs.create("vlm_describe", title, total)
 
     def _run() -> None:
         try:
-            vlm_batch.run_describe_missing(job.id, repo_ids, cfg, vlm, hint, concurrency)
+            vlm_batch.run_describe_missing(
+                job.id, repo_ids, cfg, vlm, hint, concurrency, group_ids=group_ids or None)
         except Exception as exc:  # noqa: BLE001 [EXC-保留] 后台线程兜底：线程内异常不能静默吞掉
             jobs.finish(job.id, "failed", str(exc))
 
     threading.Thread(target=_run, daemon=True).start()
     return {"ok": True, "job_id": job.id, "total": total}
+
+
+# ───────────────────── 资产库文件夹 / 组（2026-11-16） ─────────────────────
+#
+# 资产库的组织形态：默认「仓库 → 小仓库 → 图」（文件夹式导航），另加用户自建「组」。
+# 组是虚拟文件夹：只记成员关系，不落盘、不改 image_url、不进仓库注册表；
+# 一张图最多一个组 ⇒「转移到组」是移动（图从仓库文件夹里移走），「移出组」回仓库。
+# 前端拿到的两份摘要形状一致（count + latest），文件夹卡片与组卡片共用一套渲染。
+
+_GROUP_NAME_MAX = 40
+
+
+def list_folders(repo_ids: list[str]) -> dict[str, object]:
+    """每仓库摘要（未归组张数 + 最新封面）。repo_ids 由前端仓库注册表给（唯一真源）。"""
+    return {"items": asset_store.folder_summaries(repo_ids)}
+
+
+def list_groups() -> dict[str, object]:
+    return {"items": asset_store.list_groups()}
+
+
+def create_group(name: str, parent_id: str = "") -> dict[str, object]:
+    """新建组（parent_id 非空＝建在组内，组中组任意层）。"""
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("组名不能为空")
+    if len(clean) > _GROUP_NAME_MAX:
+        raise ValueError(f"组名最多 {_GROUP_NAME_MAX} 个字符")
+    parent_id = (parent_id or "").strip()
+    if parent_id and not any(g["id"] == parent_id for g in asset_store.list_groups()):
+        raise GroupMissing("父组不存在或已被删除")
+    if asset_store.group_name_taken(clean, parent_id=parent_id):
+        raise ValueError(f"已存在同名组「{clean}」")
+    group_id = f"grp-{uuid.uuid4().hex[:12]}"
+    asset_store.insert_group(group_id, clean, int(time.time() * 1000), parent_id=parent_id)
+    return {"group": {"id": group_id, "name": clean, "parent_id": parent_id,
+                      "count": 0, "latest": None}}
+
+
+def rename_group(group_id: str, name: str) -> dict[str, object]:
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("组名不能为空")
+    if len(clean) > _GROUP_NAME_MAX:
+        raise ValueError(f"组名最多 {_GROUP_NAME_MAX} 个字符")
+    target = next((g for g in asset_store.list_groups() if g["id"] == group_id), None)
+    if target is None:
+        raise GroupMissing("组不存在或已被删除")
+    if asset_store.group_name_taken(
+            clean, parent_id=str(target.get("parent_id") or ""), exclude_id=group_id):
+        raise ValueError(f"已存在同名组「{clean}」")
+    if not asset_store.rename_group(group_id, clean):
+        raise GroupMissing("组不存在或已被删除")
+    return {"ok": True, "group_id": group_id, "name": clean}
+
+
+def delete_group(group_id: str) -> dict[str, object]:
+    """删组只删成员关系：图回到所属仓库文件夹；子组上升到被删组的父级（不删子组）。"""
+    if not group_id or not any(g["id"] == group_id for g in asset_store.list_groups()):
+        raise GroupMissing("组不存在或已被删除")
+    result = asset_store.delete_group(group_id)
+    return {"ok": True, "released": result["released"], "reparented": result["reparented"]}
+
+
+def ensure_group(group_id: str) -> None:
+    """目标组必须存在（导入/转移前先验：别把文件导进来才发现组没了）。"""
+    if not group_id or not any(g["id"] == group_id for g in asset_store.list_groups()):
+        raise GroupMissing("目标组不存在或已被删除")
+
+
+def move_assets(asset_ids: list[str], group_id: str) -> dict[str, object]:
+    """批量转移到组 / 移出组（group_id 空＝移出，回所属仓库文件夹）。"""
+    if group_id:
+        ensure_group(group_id)
+    moved = asset_store.move_assets(asset_ids, group_id)
+    return {"ok": True, "moved": moved, "group_id": group_id}

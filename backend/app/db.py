@@ -403,6 +403,23 @@ def _create_schema() -> None:
                 engine_json text not null default '{}',
                 created_at integer not null default 0
             );
+            -- 资产库「组」（2026-11-16）：用户在资产库里自建的虚拟文件夹。
+            -- 不是仓库：不落盘、不改 image_url、不进仓库注册表；只记成员关系。
+            -- asset_group_items.asset_id 是主键 ⇒ 一张图最多在一个组里（「转移」语义，
+            -- 不是多集合标签）。组删掉只删成员关系，图回到所属仓库文件夹。
+            create table if not exists asset_groups (
+                id text primary key,
+                name text not null,
+                parent_id text not null default '',
+                created_at integer not null default 0
+            );
+            create table if not exists asset_group_items (
+                asset_id text primary key,
+                group_id text not null,
+                added_at integer not null default 0
+            );
+            create index if not exists idx_asset_group_items_group
+                on asset_group_items(group_id, added_at);
             -- FTS5 外部内容表（正文留在 assets，触发器同步索引；unicode61 对英文标签够用，
             -- 中文子串检索由 SQL 侧 LIKE 兜底）。⚠ 列名必须与 assets 列名逐一对应
             -- （外部内容表契约），故用 tags_json 而非 tags。
@@ -435,6 +452,15 @@ def _create_schema() -> None:
         if "moss_layout_json" not in gbc_columns:
             connection.execute(
                 "alter table asset_gbc add column moss_layout_json text not null default '{}'"
+            )
+        # 组中组（2026-11-16）：parent_id 空＝顶层组。**加列不升 _DB_VERSION**——
+        # 旧版进程看到 version > current 会走破坏性重建（备份后清库），加列必须走 alter。
+        group_columns = {
+            row["name"] for row in connection.execute("pragma table_info(asset_groups)")
+        }
+        if "parent_id" not in group_columns:
+            connection.execute(
+                "alter table asset_groups add column parent_id text not null default ''"
             )
         _stamp_schema_version(connection)
         connection.commit()

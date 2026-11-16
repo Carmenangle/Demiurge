@@ -124,13 +124,25 @@ def test_remote_embedding_bounds_each_text_and_splits_large_batches(monkeypatch)
             return Response(texts)
 
     monkeypatch.setattr(rag_backend.httpx, "Client", Client)
-    embedding = rag_backend._RemoteEmbeddings(rag_backend.EmbedConfig(
-        base_url="http://localhost:11434/v1", embed_model="qwen3-embedding:latest",
-    ))
+
+    def build(base_url: str):
+        payloads.clear()
+        return rag_backend._RemoteEmbeddings(rag_backend.EmbedConfig(
+            base_url=base_url, embed_model="qwen3-embedding:latest",
+        ))
+
     texts = ["x" * 10_000, *["y" * 3_000 for _ in range(9)]]
 
-    vectors = embedding.embed_documents(texts)
+    # 本机 Ollama：整批一次发（64 条 / 32k 字符上限），单条文本仍截到 2k 防超限
+    vectors = build("http://localhost:11434/v1").embed_documents(texts)
+    assert len(vectors) == len(texts)
+    assert len(payloads) == 1
+    assert all(len(text) <= 2_000 for batch in payloads for text in batch)
+    assert all(len(batch) <= 64 for batch in payloads)
+    assert all(sum(map(len, batch)) <= 32_000 for batch in payloads)
 
+    # 远程供应商：保守逐条发（不同厂商对批量的支持/计费不一致）
+    vectors = build("https://api.example.com/v1").embed_documents(texts)
     assert len(vectors) == len(texts)
     assert len(payloads) > 1
     assert all(len(text) <= 2_000 for batch in payloads for text in batch)

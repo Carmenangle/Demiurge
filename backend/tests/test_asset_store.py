@@ -460,3 +460,260 @@ def test_index_generation_reentry_with_new_prompt_updates(db, fake_store):
     doc_id = rag_store.generation_doc_id("r1", url)
     rag_store.index_generation("r1", None, prompt="new", image_url=url)
     assert asset_store.get_row(doc_id)["prompt"] == "new"
+
+
+# ===== 资产库文件夹 / 组（2026-11-16）=====
+#
+# 口径：组是「转移」不是「复制」——归组的图不再出现在仓库文件夹里，
+# 文件夹角标（folder_summaries.count）必须等于点进去看到的张数。
+
+def test_group_scope_overrides_repo_and_ungrouped_filters(db):
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.upsert_asset(_mk("a2", "r2", 2000))
+    asset_store.upsert_asset(_mk("a3", "r1", 3000))
+    asset_store.insert_group("grp-1", "喜欢", 10)
+    assert asset_store.move_assets(["a1", "a2"], "grp-1") == 2
+
+    # 仓库文件夹只列未归组（a3 仍在 r1；a1 被转走）
+    assert [i["id"] for i in asset_store.list_assets(["r1"], ungrouped=True)] == ["a3"]
+    assert asset_store.count_assets(["r1"], deleted=False, ungrouped=True) == 1
+    # 组视图不叠仓库范围：跨仓库的 a1/a2 都在，且按 created_at 倒序
+    assert [i["id"] for i in asset_store.list_assets(None, group_id="grp-1")] == ["a2", "a1"]
+    assert asset_store.count_assets(None, deleted=False, group_id="grp-1") == 2
+    # 不传组参数时列表照旧（全部资产）
+    assert asset_store.count_assets(["r1"]) == 2
+
+
+def test_move_to_other_group_is_one_step_and_unknown_ids_ignored(db):
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.insert_group("grp-1", "A", 1)
+    asset_store.insert_group("grp-2", "B", 2)
+    assert asset_store.move_assets(["a1"], "grp-1") == 1
+    assert asset_store.move_assets(["a1", "missing"], "grp-2") == 1   # 不存在的不计
+    assert [i["id"] for i in asset_store.list_assets(None, group_id="grp-1")] == []
+    assert [i["id"] for i in asset_store.list_assets(None, group_id="grp-2")] == ["a1"]
+    # 移出组 ⇒ 回仓库文件夹
+    assert asset_store.move_assets(["a1"], "") == 1
+    assert [i["id"] for i in asset_store.list_assets(["r1"], ungrouped=True)] == ["a1"]
+
+
+def test_folder_summaries_count_ungrouped_and_latest_cover(db):
+    asset_store.upsert_asset(_mk("a1", "r1", 1000, thumb_url="thumb://a1"))
+    asset_store.upsert_asset(_mk("a2", "r1", 2000, thumb_url="thumb://a2"))
+    # 音频当不了封面（渲染不出）⇒ 回退上一张有图的
+    asset_store.upsert_asset(_mk("a3", "r1", 3000, media_type="audio",
+                                 image_url="audio://a3", thumb_url=""))
+    asset_store.upsert_asset(_mk("b1", "r2", 500))
+    asset_store.insert_group("grp-1", "组", 1)
+    asset_store.move_assets(["a2"], "grp-1")
+
+    summary = asset_store.folder_summaries(["r1", "r2", "empty"])
+    assert summary["r1"]["count"] == 2                    # a1 + a3（a2 已归组）
+    assert summary["r1"]["grouped"] == 1                  # a2 在组里（文件夹不显示，但要报数）
+    assert summary["r1"]["latest"]["url"] == "image://a1"  # a3 音频不可当封面
+    # 缩略图是派生层：盘上文件不存在的一律丢弃（`_fresh_thumb_url` 口径），这里验协议键在
+    assert summary["r1"]["latest"]["thumbUrl"] == ""
+    assert summary["r2"]["count"] == 1
+    assert summary["empty"] == {"count": 0, "grouped": 0, "latest": None}
+
+
+def test_group_list_counts_and_delete_releases_members(db):
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.upsert_asset(_mk("a2", "r1", 2000))
+    asset_store.insert_group("grp-1", "喜欢", 1)
+    asset_store.move_assets(["a1", "a2"], "grp-1")
+
+    groups = asset_store.list_groups()
+    assert [g["id"] for g in groups] == ["grp-1"]
+    assert groups[0]["count"] == 2
+    assert groups[0]["parent_id"] == ""
+    assert groups[0]["latest"]["url"] == "image://a2"     # 最新一张当封面
+
+    assert asset_store.delete_group("grp-1") == {"released": 2, "reparented": 0}
+    assert asset_store.list_groups() == []
+    # 图本身还在，且回到仓库文件夹
+    assert asset_store.count_assets(["r1"], deleted=False, ungrouped=True) == 2
+
+
+def test_nested_groups_persist_parent_and_delete_reparents_children(db):
+    """组中组：parent_id 落库；删中间层只释放自己的成员，子组上升到祖父级。"""
+    asset_store.insert_group("top", "顶层", 1)
+    asset_store.insert_group("mid", "中层", 2, parent_id="top")
+    asset_store.insert_group("leaf", "叶层", 3, parent_id="mid")
+    by_id = {g["id"]: g for g in asset_store.list_groups()}
+    assert by_id["mid"]["parent_id"] == "top"
+    assert by_id["leaf"]["parent_id"] == "mid"
+
+    asset_store.insert_group("other", "别的顶层", 4)
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.upsert_asset(_mk("a2", "r1", 2000))
+    asset_store.move_assets(["a1"], "mid")
+    asset_store.move_assets(["a2"], "leaf")
+
+    # 子树展开：自身 + 后代
+    assert asset_store.group_subtree_ids("top") == ["top", "mid", "leaf"]
+    assert asset_store.group_subtree_ids("leaf") == ["leaf"]
+    assert asset_store.asset_ids_in_groups(asset_store.group_subtree_ids("top")) == {"a1", "a2"}
+    assert asset_store.asset_ids_in_groups(["mid"], repo_id="r1") == {"a1"}
+    assert asset_store.asset_ids_in_groups(["mid"], repo_id="r2") == set()
+    assert asset_store.repo_ids_of_groups(["top", "mid", "leaf"]) == ["r1"]
+
+    # 删中层：叶层上升到顶层（留在顶层组里），a1 释放回仓库
+    assert asset_store.delete_group("mid") == {"released": 1, "reparented": 1}
+    by_id = {g["id"]: g for g in asset_store.list_groups()}
+    assert by_id["leaf"]["parent_id"] == "top"
+    assert asset_store.count_assets(["r1"], deleted=False, ungrouped=True) == 1
+
+
+def test_group_names_unique_per_sibling_only(db):
+    """同名约束只看兄弟层：A/喜欢 与 B/喜欢 可共存；父组缺失要报 GroupMissing。"""
+    from app.services import asset_library
+
+    top_a = asset_library.create_group("A")["group"]["id"]
+    top_b = asset_library.create_group("B")["group"]["id"]
+    child_a = asset_library.create_group("喜欢", top_a)["group"]["id"]
+    child_b = asset_library.create_group("喜欢", top_b)["group"]["id"]
+    assert child_a != child_b
+    assert asset_library.create_group("喜欢")["group"]["parent_id"] == ""   # 顶层也能叫「喜欢」
+    with pytest.raises(ValueError):
+        asset_library.create_group("喜欢", top_a)            # 同一父组下重名
+    with pytest.raises(asset_library.GroupMissing):
+        asset_library.create_group("孤儿", "grp-missing")
+    asset_library.create_group("收藏", top_a)
+    with pytest.raises(ValueError):
+        asset_library.rename_group(child_a, "收藏")           # 兄弟层已有同名
+
+
+def test_group_scope_maintenance_targets_subtree(db):
+    """维护批处理的作用区间：当前组 + 全部子组；不叠仓库范围（组可跨仓库）。"""
+    from app.services import vlm_batch
+
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))                      # 缺描述
+    asset_store.upsert_asset(_mk("a2", "r2", 2000))                      # 缺描述（子组、跨仓库）
+    asset_store.upsert_asset(_mk("a3", "r1", 3000))                      # 组外，不进作用域
+    asset_store.upsert_asset(_mk("a4", "r1", 4000, description="已有"))   # 有描述，不重复处理
+    asset_store.insert_group("grp-1", "组", 1)
+    asset_store.insert_group("grp-2", "子组", 2, parent_id="grp-1")
+    asset_store.move_assets(["a1", "a4"], "grp-1")
+    asset_store.move_assets(["a2"], "grp-2")
+
+    group_ids = asset_store.group_subtree_ids("grp-1")
+    got = vlm_batch.missing_description_assets(["r1"], group_ids)
+    assert {g["id"] for g in got} == {"a1", "a2"}          # r2 的 a2 也在（组不叠仓库）
+    # 只给仓库（旧口径）时仍是全仓库
+    assert {g["id"] for g in vlm_batch.missing_description_assets(["r1"])} == {"a1", "a3"}
+
+
+def test_db_migration_adds_group_parent_id(tmp_path, monkeypatch):
+    """老库（asset_groups 没有 parent_id）升级要补列——加列不升档，绝不触发重建。"""
+    import sqlite3
+
+    from app import db as dbmod
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """create table asset_groups (
+               id text primary key,
+               name text not null,
+               created_at integer not null default 0)""")
+    conn.execute("insert into asset_groups (id, name) values ('grp-old', '旧组')")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(dbmod, "DB_PATH", path)
+    dbmod._wal_ready = False
+    dbmod.init_db()
+    conn = sqlite3.connect(path)
+    try:
+        columns = {r[1] for r in conn.execute("pragma table_info(asset_groups)")}
+        old = conn.execute(
+            "select parent_id from asset_groups where id='grp-old'").fetchone()
+    finally:
+        conn.close()
+    assert "parent_id" in columns
+    assert old == ("",)
+
+
+def test_purge_and_clear_trash_clean_group_members(db):
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.upsert_asset(_mk("a2", "r1", 2000))
+    asset_store.insert_group("grp-1", "组", 1)
+    asset_store.move_assets(["a1", "a2"], "grp-1")
+    asset_store.soft_delete("a1")
+    asset_store.purge("a1")
+    assert asset_store.list_groups()[0]["count"] == 1     # 悬空成员已清
+    asset_store.soft_delete("a2")
+    asset_store.clear_trash([])
+    assert asset_store.list_groups()[0]["count"] == 0
+
+
+def test_route_asset_groups_crud_and_move(db):
+    from fastapi import HTTPException
+
+    from app.routers import rag as rag_router
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+
+    created = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(name="  喜欢  "))
+    group_id = created["group"]["id"]
+    assert created["group"]["name"] == "喜欢"
+    assert created["group"]["parent_id"] == ""
+    with pytest.raises(HTTPException) as ei:
+        rag_router.create_asset_group(rag_router.AssetGroupNameRequest(name="喜欢"))
+    assert ei.value.status_code == 400
+    # 组中组：同名的子组建在别的父组下合法；父组不存在 404
+    child = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+        name="喜欢", parent_id=group_id))
+    child_id = child["group"]["id"]
+    assert child["group"]["parent_id"] == group_id
+    with pytest.raises(HTTPException) as ei:
+        rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+            name="孤儿", parent_id="grp-missing"))
+    assert ei.value.status_code == 404
+
+    moved = rag_router.move_assets_to_group(rag_router.AssetGroupMoveRequest(
+        asset_ids=["a1"], group_id=group_id))
+    assert moved["moved"] == 1
+    folders = rag_router.asset_folders(rag_router.AssetFoldersRequest(repo_ids=["r1"]))
+    assert folders["items"]["r1"]["count"] == 0           # 已移出仓库文件夹
+    listed = {g["id"]: g for g in rag_router.asset_groups()["items"]}
+    assert listed[group_id]["count"] == 1
+    assert listed[child_id]["parent_id"] == group_id
+
+    renamed = rag_router.rename_asset_group(rag_router.AssetGroupNameRequest(
+        group_id=group_id, name="最爱"))
+    assert renamed["name"] == "最爱"
+    deleted = rag_router.delete_asset_group(rag_router.AssetGroupIdRequest(group_id=group_id))
+    assert deleted["released"] == 1
+    assert deleted["reparented"] == 1                     # 子组上升为顶层，不陪葬
+    assert {g["id"]: g["parent_id"] for g in rag_router.asset_groups()["items"]}[child_id] == ""
+    with pytest.raises(HTTPException) as ei:
+        rag_router.rename_asset_group(rag_router.AssetGroupNameRequest(
+            group_id=group_id, name="复活"))
+    assert ei.value.status_code == 404
+
+
+def test_route_generations_and_search_respect_group_scope(db):
+    from app.routers import rag as rag_router
+    asset_store.upsert_asset(_mk("a1", "r1", 1000, tags=["solo"]))
+    asset_store.upsert_asset(_mk("a2", "r1", 2000, tags=["solo"]))
+    asset_store.insert_group("grp-1", "组", 1)
+    asset_store.move_assets(["a1"], "grp-1")
+
+    # 仓库文件夹视图（ungrouped）
+    page = rag_router.list_generations(rag_router.GenerationsRequest(
+        repo_id="r1", repo_ids=["r1"], limit=32, ungrouped=True))
+    assert [i["id"] for i in page["items"]] == ["a2"]
+    assert page["total"] == 1
+    # 组视图：repo_ids 照传但不参与过滤
+    page = rag_router.list_generations(rag_router.GenerationsRequest(
+        repo_id="r1", repo_ids=["r1"], limit=32, group_id="grp-1"))
+    assert [i["id"] for i in page["items"]] == ["a1"]
+    assert page["total"] == 1
+    # 搜索同样守在组内
+    res = rag_router.search_assets(rag_router.SearchAssetsRequest(
+        repo_ids=["r1"], tags=["solo"], limit=0, group_id="grp-1"))
+    assert [i["id"] for i in res["items"]] == ["a1"]
+    res = rag_router.search_assets(rag_router.SearchAssetsRequest(
+        repo_ids=["r1"], tags=["solo"], limit=0, ungrouped=True))
+    assert [i["id"] for i in res["items"]] == ["a2"]
