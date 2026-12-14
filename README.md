@@ -220,6 +220,7 @@ git clone https://github.com/Carmenangle/Demiurge.git
 cd Demiurge
 
 py -3.13 -m venv backend\.venv
+backend\.venv\Scripts\python.exe scripts\prepare_chromadb_wheel.py
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
 
 cd frontend

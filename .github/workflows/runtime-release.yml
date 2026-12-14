@@ -57,6 +57,7 @@ jobs:
             backend/requirements-dev.txt
       - name: 后端门禁
         run: |
+          python ../scripts/prepare_chromadb_wheel.py
           python -m pip install -r requirements.txt -r requirements-dev.txt
           ruff check app tests
           lint-imports

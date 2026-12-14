@@ -1,3 +1,4 @@
+--find-links ./.dependency-wheels
 fastapi
 uvicorn[standard]
 pydantic
@@ -9,9 +10,10 @@ pillow
 langchain
 langchain-openai
 langchain-chroma  # 知识库 RAG 向量存储（代码 import langchain_chroma，此前漏写导致后端起不来）
-chromadb          # Chroma 本地持久化后端
-langgraph                      # 对话智能体编排（代码 import langgraph）
-langgraph-checkpoint-sqlite    # 多轮对话记忆落盘（SqliteSaver）
+chromadb==1.5.9+demiurge1       # 先运行 scripts/prepare_chromadb_wheel.py，修复 orjson 依赖
+langgraph>=1.3.2                # SDK 从 0.4.16 起使用 meteorjson
+langgraph-checkpoint-sqlite>=3.2.0    # 多轮对话记忆落盘（SqliteSaver）
+langsmith>=0.16.12              # 保证已有 venv 更新到采用 meteorjson 的版本
 langchain-mcp-adapters         # 接入 MCP 服务器工具（转成 langchain 工具给智能体调用）
 mcp<2  # adapters 0.3.x 只兼容 mcp 1.x（2.0 迁走 RequestContext，import 即炸）；不钉会漂移断整条 MCP 链（2026-11-17 实锤）
 aiosqlite                      # langgraph sqlite checkpoint 异步依赖

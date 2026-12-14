@@ -21,6 +21,7 @@ docs/memory/
 
 # === 依赖与构建产物（独立重建，不入库）===
 backend/.venv/
+backend/.dependency-wheels/
 .venv/
 venv/
 node_modules/

@@ -191,6 +191,7 @@ def installed_distribution_snapshot(path: Path | None = None) -> list[str]:
 def base_id(root: Path, target: RuntimeTarget) -> str:
     tracked = [
         root / "backend" / "requirements.txt",
+        root / "scripts" / "prepare_chromadb_wheel.py",
         root / "scripts" / "runtime_entry.py",
         root / "release" / "runtime-layered.spec",
     ]
@@ -394,6 +395,7 @@ def _host_matches(target: RuntimeTarget) -> bool:
 
 def install_build_dependencies(root: Path, target: RuntimeTarget) -> None:
     index_args = pip_index_args()
+    _run([sys.executable, str(root / "scripts" / "prepare_chromadb_wheel.py"), *index_args], root)
     _run([
         sys.executable, "-m", "pip", "install", *index_args,
         "-r", str(root / "backend" / "requirements.txt"),

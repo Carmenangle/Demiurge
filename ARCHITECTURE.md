@@ -2892,6 +2892,7 @@ M5 只解决"进程起来没"。用户真正要的是**登录拿到账号**，�
    vendor 加固：`containsEmbeddedScript` 改显式栈迭代（50k 层嵌套数组原会 `RangeError`），
    `parseVec3`/`parseVec2` 要求各分量全部 `Number.isFinite`（`Infinity` 原会经 `parseFloat` 变成图层
    `w/h`，整帧空白）。
+   桌面运行依赖使用经 SHA-256 校验的 Chroma 1.5.9 wheel，重打包后由 `meteorjson` 提供 JSON 接口。原生绑定和索引格式沿用上游。安装与定时审计使用同一份依赖清单，审计覆盖完整解析结果，Chroma 公告按上游版本查询。
    **回归**：`test_security_audit_allowlist.py` 13 例（到期 / 匹配 / 可清理 / 跨工具 / 字段校验 / 真实表可解析 /
    扫描失败必红且不输出绿色措辞 / pip 去重 / 四解析器）；`decodeScenePackage.test.ts` 新增 5 例
    （深嵌套 / 超大数组 / 非有限数 / 未知算子 / 重复 id 与父子环），场景目录 122 例全绿。

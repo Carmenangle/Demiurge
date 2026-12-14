@@ -190,9 +190,10 @@ def test_build_dependency_installs_override_insecure_machine_pip_config(
 
     runtime_release.install_build_dependencies(ROOT, target)
 
-    assert len(commands) == 2
+    assert len(commands) == 3
     assert all(command[command.index("--index-url") + 1].startswith("https://") for command in commands)
-    assert any("pyinstaller==" in part for part in commands[1])
+    assert str(ROOT / "scripts" / "prepare_chromadb_wheel.py") in commands[0]
+    assert any("pyinstaller==" in part for part in commands[2])
 
 
 def test_runtime_build_rejects_insecure_pypi_override(monkeypatch):

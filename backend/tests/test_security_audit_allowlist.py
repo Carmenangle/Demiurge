@@ -13,6 +13,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "security_audit.py"
 ALLOWLIST = REPO / "scripts" / "security-audit-allowlist.json"
@@ -28,6 +30,43 @@ def _load():
 
 
 audit = _load()
+
+
+def test_pip_resolver_audits_the_upstream_chroma_version_and_all_dependencies():
+    source = "file:///C:/repo/backend/.dependency-wheels/chromadb.whl"
+    assert audit.pip_audit_pins({"install": [
+        {"metadata": {"name": "chromadb", "version": "1.5.9+demiurge1"},
+         "download_info": {"url": source}},
+        {"metadata": {"name": "MeteorJSON", "version": "3.13.0"}},
+    ]}) == {"chromadb": "1.5.9", "meteorjson": "3.13.0"}
+
+
+def test_pip_resolver_rejects_the_vulnerable_distribution():
+    with pytest.raises(ValueError, match="orjson 3.13.0"):
+        audit.pip_audit_pins({"install": [
+            {"metadata": {"name": "orjson", "version": "3.13.0"}},
+        ]})
+
+
+def test_pip_audit_rejects_missing_transitive_package(monkeypatch, tmp_path):
+    source = tmp_path / "requirements.txt"
+    source.write_text("requests\n", encoding="utf-8")
+
+    def run_json(command, *, cwd):
+        if command[2] == "pip":
+            return {"install": [
+                {"metadata": {"name": "requests", "version": "2.34.2"}},
+                {"metadata": {"name": "urllib3", "version": "2.7.0"}},
+            ]}
+        inventory = Path(command[command.index("-r") + 1])
+        assert inventory.read_text(encoding="utf-8").splitlines() == [
+            "requests==2.34.2", "urllib3==2.7.0",
+        ]
+        return {"dependencies": [{"name": "requests", "version": "2.34.2", "vulns": []}]}
+
+    monkeypatch.setattr(audit, "_run_json", run_json)
+    with pytest.raises(ValueError, match="漏扫：urllib3"):
+        audit.run_pip_audit(source)
 
 
 def _entry(**overrides):

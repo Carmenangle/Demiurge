@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ALLOWLIST = Path(__file__).resolve().with_name("security-audit-allowlist.json")
@@ -319,17 +320,45 @@ def _run_json(command: list[str], *, cwd: Path) -> object:
         raise RuntimeError(f"{Path(executable).name} 输出 JSON 解析失败：{error}") from error
 
 
-def run_tool(tool: str, args: argparse.Namespace) -> tuple[list[Finding], str]:
-    """跑真实扫描器，返回（公告列表, 覆盖范围描述）。"""
-    if tool == "pip-audit":
-        requirements = Path(args.requirements or REPO_ROOT / "backend" / "requirements.txt").resolve()
+def pip_audit_pins(report: object) -> dict[str, str]:
+    """Use the resolver's full closure and audit Chroma against its upstream release."""
+    if not isinstance(report, dict) or not isinstance(report.get("install"), list) or not report["install"]:
+        raise ValueError("pip 安装报告缺少依赖列表")
+    pins: dict[str, str] = {}
+    for record in report["install"]:
+        metadata = record["metadata"]
+        name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
+        version = metadata["version"]
+        if name == "orjson":
+            raise ValueError(f"依赖解析仍选用了 orjson {version}")
+        if name == "chromadb":
+            version, _, patch = version.partition("+")
+            source = record["download_info"]["url"]
+            if patch != "demiurge1" or not source.startswith("file:") or "/.dependency-wheels/" not in source:
+                raise ValueError("Chroma 依赖未使用本地修复 wheel")
+        pins[name] = version
+    return pins
+
+
+def run_pip_audit(requirements: Path) -> list[Finding]:
+    report = _run_json([
+        sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed",
+        "--quiet", "--report", "-", "-r", str(requirements),
+    ], cwd=REPO_ROOT)
+    pins = pip_audit_pins(report)
+    with TemporaryDirectory() as directory:
+        inventory = Path(directory) / "resolved.txt"
+        inventory.write_text("".join(f"{name}=={version}\n" for name, version in sorted(pins.items())),
+                             encoding="utf-8")
         raw = _run_json(
             [
                 sys.executable,
                 "-m",
                 "pip_audit",
                 "-r",
-                str(requirements),
+                str(inventory),
+                "--no-deps",
+                "--disable-pip",
                 "--format",
                 "json",
                 "--progress-spinner",
@@ -340,7 +369,21 @@ def run_tool(tool: str, args: argparse.Namespace) -> tuple[list[Finding], str]:
             ],
             cwd=REPO_ROOT,
         )
-        return parse_pip_audit_output(raw), f"{requirements}（含传递依赖，由 pip-audit 解析）"
+    findings = parse_pip_audit_output(raw)
+    scanned = {
+        re.sub(r"[-_.]+", "-", item["name"]).lower(): item["version"]
+        for item in raw["dependencies"] if "version" in item and "skip_reason" not in item
+    }
+    if missing := {name for name, version in pins.items() if scanned.get(name) != version}:
+        raise ValueError(f"依赖审计漏扫：{', '.join(sorted(missing))}")
+    return findings
+
+
+def run_tool(tool: str, args: argparse.Namespace) -> tuple[list[Finding], str]:
+    """跑真实扫描器，返回（公告列表, 覆盖范围描述）。"""
+    if tool == "pip-audit":
+        requirements = Path(args.requirements or REPO_ROOT / "backend" / "requirements.txt").resolve()
+        return run_pip_audit(requirements), f"{requirements}（含传递依赖，Chroma 公告按上游版本查询）"
     if tool == "npm":
         cwd = Path(args.cwd or REPO_ROOT / "frontend").resolve()
         raw = _run_json(["npm", "audit", "--omit=dev", "--json"], cwd=cwd)
