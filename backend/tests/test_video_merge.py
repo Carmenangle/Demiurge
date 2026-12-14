@@ -132,6 +132,7 @@ def test_merge_videos_is_idempotent_without_force(monkeypatch, tmp_path):
 
 
 def test_merge_videos_rejects_remote_and_missing_ffmpeg(monkeypatch, tmp_path):
+    monkeypatch.setattr(video_merge, "find_ffmpeg", lambda: "ffmpeg")
     result = video_merge.merge_videos(
         ["https://example.com/a.mp4"], output_dir=str(tmp_path), repo_id="r1",
         sequence_id="seq4",

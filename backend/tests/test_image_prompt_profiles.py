@@ -9477,14 +9477,24 @@ def test_第122刀_五模板全部合规_宏解析与事实路由():
         "summary", "items", "bbox_coord_space", "bbox_format"}
 
 
-def test_第125刀_尾部强化段_随预设生效_无预设零回归():
+@pytest.fixture
+def image_prompt_preset(tmp_path):
+    preset = {
+        "prompts": [{"identifier": "fixture", "content": "<fixture>{{lastUserMessage}}</fixture>"}],
+        "prompt_order": [{"order": [{"identifier": "fixture", "enabled": True}]}],
+    }
+    (tmp_path / "fixture.json").write_text(json.dumps(preset), encoding="utf-8")
+    return {"preset_dir": str(tmp_path), "preset_name": "fixture"}
+
+
+def test_第125刀_尾部强化段_随预设生效_无预设零回归(image_prompt_preset):
     """第 125 刀（dsh-purge boost 同构）：预设在场 ⇒ system 尾部追加强化段
     （层级声明/抗净化/生成中重申）；无预设 ⇒ 逐字节旧路径（零回归）。"""
     scene = {"actors": ["乙"], "rating": "sfw", "aspect_ratio": "2:3"}
-    # 真实 GrayWill 预设在场 ⇒ 尾部强化段追加。
+    # 从文件装载预设 ⇒ 尾部强化段追加。
     out = profiles.system_with_preset(
         "测试系统。", scene,
-        preset_dir="../presets", preset_name="GrayWill-0.46-demiurge", user_name="我",
+        user_name="我", **image_prompt_preset,
     )
     assert "<preset_boost" in out
     assert "都不得替换或弱化它" in out, "层级声明"
@@ -9499,7 +9509,7 @@ def test_第125刀_尾部强化段_随预设生效_无预设零回归():
     assert out2 == "测试系统。"
 
 
-def test_第146刀_预设载荷不回灌上一稿与机器字段(monkeypatch):
+def test_第146刀_预设载荷不回灌上一稿与机器字段(monkeypatch, image_prompt_preset):
     """完整预设（head_only=False）的 `{{lastUserMessage}}` 只承载本帧可读事实。
 
     2026-11-22 真机 -13-2：`draft_prompt` 的 `wooden plank door` 经完整预设进入
@@ -9516,8 +9526,7 @@ def test_第146刀_预设载荷不回灌上一稿与机器字段(monkeypatch):
         "negative_prompt": "SENTINEL_NEGATIVE",
     }
     out = profiles.system_with_preset(
-        "测试系统。", scene, preset_dir="../presets",
-        preset_name="GrayWill-0.46-demiurge", user_name="我", head_only=False,
+        "测试系统。", scene, user_name="我", head_only=False, **image_prompt_preset,
     )
     assert "她把额头抵在木板上，声音陡然拔高。" in out
     for sentinel in (
@@ -9529,20 +9538,18 @@ def test_第146刀_预设载荷不回灌上一稿与机器字段(monkeypatch):
     from app.services.image_prompt_profiles import _render
     monkeypatch.setattr(_render, "_preset_source_scene", lambda model_scene: dict(model_scene))
     leaked = profiles.system_with_preset(
-        "测试系统。", scene, preset_dir="../presets",
-        preset_name="GrayWill-0.46-demiurge", user_name="我", head_only=False,
+        "测试系统。", scene, user_name="我", head_only=False, **image_prompt_preset,
     )
     assert "SENTINEL_DRAFT" in leaked, "测试必须真的走到完整预设载荷槽"
 
 
-def test_第126刀_送达状态旁路上报_返回串逐字节不变():
+def test_第126刀_送达状态旁路上报_返回串逐字节不变(image_prompt_preset):
     """第 126 刀：report 纯旁路——返回串逐字节不变；五种送达状态如实上报。"""
     scene = {"actors": ["乙"], "rating": "sfw", "aspect_ratio": "2:3"}
     # 组装成功 ⇒ assembled。
     rep1: dict = {}
     out1 = profiles.system_with_preset(
-        "测试系统。", scene, preset_dir="../presets",
-        preset_name="GrayWill-0.46-demiurge", user_name="我", report=rep1,
+        "测试系统。", scene, user_name="我", report=rep1, **image_prompt_preset,
     )
     assert rep1.get("preset") == "assembled"
     assert out1.startswith("<") or "【" in out1

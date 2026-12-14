@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -213,14 +214,35 @@ def test_negative_prompt_blocks_black_dress_and_bystanders():
         assert token in flow.NEGATIVE_SHOT.lower(), token
 
 
-def test_state_base_image_is_the_white_gown_full_body_still():
-    """预设定妆照是黑礼服；状态底图必须是同批次白婚纱全身像（真机验收修正）。"""
-    assert flow.STATE_BASE_IMAGE.is_file()
-    assert flow.STATE_BASE_IMAGE.name == "shot_01.png"
-    assert Image.open(flow.STATE_BASE_IMAGE).size == (flow.BOARD_W, flow.BOARD_H)
-    assert "黑色礼服" in flow.STATE_BASE_REASON
-    assert "cfg=1" in flow.STATE_BASE_REASON
-    assert flow.STATE_BASE_NAME == "腓特烈"
+@pytest.mark.parametrize("has_override", [True, False])
+def test_stage_characters_prefers_available_state_base(tmp_path, monkeypatch, has_override):
+    chat = tmp_path / "chat.json"
+    chat.write_text(json.dumps([{"id": flow.MESSAGE_ID, "text": "场景测试"}]), encoding="utf-8")
+    review = tmp_path / "review.json"
+    review.write_text(json.dumps({"shots": [{}, {"image_prompt": "full-body portrait"}]}), encoding="utf-8")
+    override = tmp_path / flow.STATE_BASE_IMAGE.name
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGB", (flow.BOARD_W, flow.BOARD_H)).save(portrait)
+    if has_override:
+        Image.new("RGB", (flow.BOARD_W, flow.BOARD_H)).save(override)
+
+    monkeypatch.setattr(flow, "ROOT", tmp_path)
+    monkeypatch.setattr(flow, "OUT", tmp_path / "out")
+    monkeypatch.setattr(flow, "CHAT", chat)
+    monkeypatch.setattr(flow, "REVIEW", review)
+    monkeypatch.setattr(flow, "STATE_BASE_IMAGE", override)
+    monkeypatch.setattr(flow.repo_meta, "output_dir_from_state", lambda: str(tmp_path))
+    monkeypatch.setattr(flow.repo_meta, "load_user_state", lambda: {
+        "settings": {"mediaInsert": {flow.REPO_ID: {"characterLoras": {
+            flow.STATE_BASE_NAME: {"baseImage": str(portrait)},
+        }}}},
+    })
+    monkeypatch.setattr(flow.character_state_card, "extract_state_card", lambda **kwargs: kwargs)
+    monkeypatch.setattr(flow.character_state_card, "state_hash", lambda _card: "fixture")
+
+    outcome = flow.stage_characters(url="http://127.0.0.1", force=False, dry_run=True)
+    assert outcome["status"] == "dry-run"
+    assert [card["base_image"] for card in outcome["cards"]] == [str(override if has_override else portrait)]
 
 
 def test_stage_order_and_template_contract():
