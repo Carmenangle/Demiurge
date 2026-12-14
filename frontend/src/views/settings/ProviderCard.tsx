@@ -24,6 +24,8 @@ import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 
 import { KIND_LABELS, type ModelKind } from "../../lib/modelKind";
 import { kindTag, type ProviderGroup, type ProviderGroupModel } from "../../lib/providerGroups";
+import { replaceLoopbackHost } from "../../lib/loopbackUrl";
+import { ChatModelCatalog } from "./ChatModelCatalog";
 
 /** 模型存放位置的中文名（不是类别 —— 类别看 `KindBadge`）。
  *
@@ -99,6 +101,7 @@ export function ProviderCard({
   const [open, setOpen] = useState(true);
   //: 当前展开编辑的模型 id（同时只展开一个，避免卡片变得很长）。
   const [editingId, setEditingId] = useState<string | null>(null);
+  const lanUrl = lanIp ? replaceLoopbackHost(group.baseUrl, lanIp) : group.baseUrl;
 
   return (
     <div style={{
@@ -174,16 +177,14 @@ export function ProviderCard({
             </label>
           </div>
 
-          {lanIp && group.baseUrl.includes("127.0.0.1") && (
+          {lanIp && lanUrl !== group.baseUrl && (
             <p className="field-hint" style={{ marginTop: 6 }}>
-              这是回环地址，手机端访问不到。
+              用手机本机服务时可换成 {lanUrl}。
               <button
                 type="button"
                 className="btn"
                 style={{ marginLeft: 6 }}
-                onClick={() => onPatchProvider({
-                  baseUrl: group.baseUrl.replace("127.0.0.1", lanIp),
-                })}
+                onClick={() => onPatchProvider({ baseUrl: lanUrl })}
               >换成 {lanIp}</button>
             </p>
           )}
@@ -306,6 +307,20 @@ export function ProviderCard({
                         aria-label="模型名"
                       />
                     </label>
+                    {model.slot === "chat" && (
+                      <label>
+                        Provider Profile
+                        <select value={model.providerProfile || "openai_compatible"}
+                          onChange={(event) => onPatchModel(model, { providerProfile: event.target.value })}>
+                          <option value="openai_compatible">OpenAI 兼容</option>
+                          <option value="claude_compatible">Claude 兼容</option>
+                        </select>
+                      </label>
+                    )}
+                    {model.slot === "chat" && (
+                      <ChatModelCatalog models={model.models} modelName={model.modelName}
+                        onChange={(patch) => onPatchModel(model, patch)} />
+                    )}
                     <label style={{ display: "grid", gap: 3, fontSize: 12 }}>
                       <span style={{ color: "var(--text-muted)" }}>显示名（留空则用模型名）</span>
                       <input

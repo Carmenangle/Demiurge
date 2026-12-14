@@ -50,6 +50,7 @@ async function mount(
     onAddProvider?: (provider: { id: string; base_url: string; plugin_id: string; plugin_label: string; default_model: string; auth: string }) => void;
     onAdoptProviderModels?: (provider: { id: string; base_url: string; plugin_id: string; plugin_label: string; default_model: string; auth: string }, models: string[]) => void;
     existingChatModels?: { baseUrl?: string; apiKey?: string }[];
+    expandDemo?: boolean;
   } = {},
 ) {
   vi.resetModules();
@@ -171,6 +172,10 @@ async function mount(
     );
   });
   await flush();
+  const demo = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (demo && options.expandDemo !== false) {
+    await act(async () => { demo.click(); });
+  }
   return { calls, fetchSpy };
 }
 
@@ -185,6 +190,14 @@ afterEach(() => {
 });
 
 describe("PluginsPanel（v0.3 M0）", () => {
+  it("内置示例默认收起，需要时可以展开", async () => {
+    await mount([ENABLED], [], { expandDemo: false });
+    expect(text()).not.toContain(ENABLED.label);
+    const toggle = container!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => { toggle.click(); });
+    expect(text()).toContain(ENABLED.label);
+  });
+
   it("列出插件并显示四态、贡献点与权限", async () => {
     await mount();
     expect(text()).toContain("示例网关接入插件");
@@ -227,7 +240,7 @@ describe("PluginsPanel（v0.3 M0）", () => {
 
   it("面板不提供任何配置表单（没有输入框，按钮只做启停/重扫/加卡）", async () => {
     await mount();
-    expect(container?.querySelectorAll("input").length).toBe(0);
+    expect(container?.querySelectorAll('input:not([type="checkbox"]), textarea, select').length).toBe(0);
     const labels = Array.from(container?.querySelectorAll("button") ?? [])
       .map((b) => (b.textContent ?? "").trim());
     // M2 加了「添加到对话模型 / 检测连接 / 探测模型」：它们仍然只是**动作**

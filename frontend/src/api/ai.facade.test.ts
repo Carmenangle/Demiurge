@@ -82,7 +82,7 @@ const EXPECTED: Record<string, string[]> = {
     // 2026-11-19 维护「补语义索引」：只唤醒文本向量补齐（与 indexVisualGenerations 是两条链）
     "reindexAssets",
     "pruneGenerations", "pruneOrphanRepos", "RepoSyncRepo", "RepoSyncReport", "repoSyncReport",
-    "repoSyncFix", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
+    "repoSyncFix", "repairMediaPaths", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
     "clearTrash", "TagStat", "tagStats", "setTags", "deleteDoc", "updateDoc",
     "GbcMossItem", "GbcMoss", "GbcOutline", "GbcTagResult", "SavedGbc",
     "gbcTagAsset", "getGbcGraph",
@@ -97,7 +97,7 @@ const EXPECTED: Record<string, string[]> = {
   "webMaterials.ts": [
     "WebMaterial", "listWebMaterials", "WebMaterialSearchItem", "searchWebMaterials", "PixivUser",
     "pixivFollowing", "pixivPages", "favoriteWebMaterial", "marketImageProxyUrl",
-    "saveWebMaterial", "saveWebSeries", "deleteWebMaterial", "InspirationCardImage",
+    "saveWebMaterial", "saveWebSeries", "deleteWebMaterial", "openWebMaterialFolder", "InspirationCardImage",
     "InspirationCardAsset", "saveInspirationCard", "listInspirationCards", "getInspirationCard",
     "updateInspirationCard", "deleteInspirationCard", "ReferenceImage", "listReferenceImages",
     "ensureWebMaterialIndex",

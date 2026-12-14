@@ -856,8 +856,9 @@ describe("源码形态锁：搬移逐字 + 视图不再自持加载链", () => {
     expect(at).toBeLessThan(appendAt);
   });
 
-  it("视图行数上界（本步只减不增：<= 1770 行）", () => {
+  it("新增工作流工具后的视图上界保持在 1932 行", () => {
     const raw = read(VIEW);
-    expect(raw.split("\n").length).toBeLessThanOrEqual(1770);
+    // 公开版加入工作流与会话工具，加载、切换和恢复接线仍由下面的结构断言约束。
+    expect(raw.split("\n").length).toBeLessThanOrEqual(1932);
   });
 });

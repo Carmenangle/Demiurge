@@ -31,6 +31,7 @@
  */
 
 import type { ModelKind } from "./modelKind";
+import type { ChatModel } from "../stores/settings";
 import { detectModelKind, KIND_ALIASES, KIND_LABELS } from "./modelKind";
 
 /** 任意一类模型配置的公共字段。 */
@@ -43,6 +44,8 @@ export type ProviderModelRef = {
   displayName?: string;
   baseUrl: string;
   apiKey: string;
+  models?: ChatModel["models"];
+  providerProfile?: ChatModel["providerProfile"];
   /** 用户在设置里显式指定的类别（有则优先）。 */
   kind?: string;
 };

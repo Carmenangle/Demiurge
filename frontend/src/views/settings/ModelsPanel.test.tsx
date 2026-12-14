@@ -81,15 +81,14 @@ describe("ModelsPanel · 模型存档（多个配置选一个为主）", () => {
 });
 
 describe("ModelsPanel · 来源三分（云端 API / 本机 Ollama / 本地模型）", () => {
-  it("对话模型提供三个独立新增入口，卡片带来源徽标", () => {
+  it("API 模型从服务商添加，Ollama 与 GGUF 从本地模型添加", () => {
     mount();
     const addGroup = container!.querySelector(".model-add-group");
 
-    expect(buttonIn(addGroup, "API")).toBeTruthy();
     expect(buttonIn(addGroup, "Ollama")).toBeTruthy();
-    expect(buttonIn(addGroup, "本地模型")).toBeTruthy();
+    expect(buttonIn(addGroup, "本地 GGUF")).toBeTruthy();
 
-    click(buttonIn(addGroup, "本地模型"));
+    click(buttonIn(addGroup, "本地 GGUF"));
     const chip = container!.querySelector(".model-source-chip.local");
     expect(chip?.textContent).toBe("本地 GGUF");
     expect(text()).toContain("本地对话模型文件（GGUF）");
@@ -99,8 +98,11 @@ describe("ModelsPanel · 来源三分（云端 API / 本机 Ollama / 本地模�
     expect(container!.querySelectorAll(".model-source-chip.ollama")).toHaveLength(1);
     expect(text()).toContain("读取本机模型");
 
-    click(buttonIn(container!.querySelector(".model-add-group"), "API"));
-    expect(container!.querySelectorAll(".model-source-chip.api")).toHaveLength(1);
+    const count = container!.querySelectorAll('[aria-label="服务商 API URL"]').length;
+    click(buttonIn(container, "添加服务商"));
+    expect(container!.querySelectorAll('[aria-label="服务商 API URL"]')).toHaveLength(count + 1);
+    const editors = container!.querySelectorAll<HTMLElement>('[title="展开编辑这个模型"]');
+    click(editors[editors.length - 1]);
     expect(text()).toContain("Provider Profile");
   });
 
@@ -159,8 +161,13 @@ describe("ModelsPanel · 对话模型的卡内模型目录", () => {
     ],
   };
 
-  it("一张卡把同渠道的多个模型都渲染成目录项", () => {
+  function openCatalog() {
     mount({ chatModels: [CHANNEL] });
+    click(container?.querySelector<HTMLElement>('[title="展开编辑这个模型"]') ?? undefined);
+  }
+
+  it("一张卡把同渠道的多个模型都渲染成目录项", () => {
+    openCatalog();
     expect(text()).toContain("buddy:deepseek-v4.1-flash");
     expect(text()).toContain("hy4flash-free");
     expect(text()).toContain("glm-5.4");
@@ -174,18 +181,24 @@ describe("ModelsPanel · 对话模型的卡内模型目录", () => {
   });
 
   it("点目录里的另一个模型即切换当前模型", () => {
-    mount({ chatModels: [CHANNEL] });
+    openCatalog();
     const entry = Array.from(container?.querySelectorAll("button") ?? [])
       .find((b) => (b.textContent ?? "").trim() === "hy4flash-free");
     click(entry);
-    const input = container?.querySelector("input[placeholder='gpt-4o']") as HTMLInputElement | null;
+    const input = container?.querySelector<HTMLInputElement>('input[aria-label="模型名"]');
     expect(input?.value).toBe("hy4flash-free");
   });
 
   it("从目录移除模型后该条消失", () => {
-    mount({ chatModels: [CHANNEL] });
+    openCatalog();
     const remove = container?.querySelector('[aria-label="从目录移除 glm-5.4"]') as HTMLElement | null;
     click(remove ?? undefined);
     expect(text()).not.toContain("glm-5.4");
+  });
+
+  it("移除当前模型后自动选择剩余目录项", () => {
+    openCatalog();
+    click(container?.querySelector<HTMLElement>('[aria-label="从目录移除 buddy:deepseek-v4.1-flash"]') ?? undefined);
+    expect(container?.querySelector<HTMLInputElement>('input[aria-label="模型名"]')?.value).toBe("hy4flash-free");
   });
 });

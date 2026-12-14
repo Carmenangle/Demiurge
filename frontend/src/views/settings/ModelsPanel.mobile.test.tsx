@@ -40,6 +40,9 @@ async function mount(opts: { active?: boolean; lanIp?: string } = {}) {
     chatModels: [{
       id: "c1", displayName: "手机上的服务", apiKey: "", modelName: "m",
       baseUrl: "http://127.0.0.1:11434/v1", source: "api", proxyMode: "off",
+    }, {
+      id: "c2", apiKey: "", modelName: "other",
+      baseUrl: "http://127.0.0.1:11434/v1", source: "api", proxyMode: "off",
     }],
   }));
   function Harness() {
@@ -78,23 +81,25 @@ describe("ModelsPanel · 联机手机", () => {
     await mount();
 
     expect(text()).toContain("联机中：这里的模型设置只存手机");
-    const fix = button("用这个地址");
+    const fix = button("换成 192.168.1.7");
     expect(fix).toBeTruthy();
     expect(text()).toContain("http://192.168.1.7:11434/v1");
 
     act(() => { fix!.click(); });
-    expect(current!.chatModels[0].baseUrl).toBe("http://192.168.1.7:11434/v1");
+    expect(current!.chatModels.map((model) => model.baseUrl)).toEqual([
+      "http://192.168.1.7:11434/v1", "http://192.168.1.7:11434/v1",
+    ]);
   });
 
   it("没联机时不显示提示与替换按钮", async () => {
     await mount({ active: false });
     expect(text()).not.toContain("联机中：这里的模型设置只存手机");
-    expect(button("用这个地址")).toBeUndefined();
+    expect(button("换成 192.168.1.7")).toBeUndefined();
   });
 
   it("取不到手机局域网地址时只警示、不提供替换", async () => {
     await mount({ lanIp: "" });
     expect(text()).toContain("联机中：这里的模型设置只存手机");
-    expect(button("用这个地址")).toBeUndefined();
+    expect(container?.textContent).not.toContain("换成 ");
   });
 });

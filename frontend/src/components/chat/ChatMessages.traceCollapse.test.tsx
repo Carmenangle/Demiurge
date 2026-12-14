@@ -89,8 +89,8 @@ describe("执行过程面板折叠", () => {
           msg={{
             id: "m2", role: "assistant", text: "",
             agentTrace: [
-              { text: "调用工具", detail: "file.read_text" },
-              { text: "调用工具", detail: "workflow.submit_batch" },
+              { text: "🔧 调用工具：file.read_text", detail: "读取文件" },
+              { text: "🔧 调用工具：workflow.submit_batch", detail: "提交本批任务" },
             ],
           } as never}
           streaming

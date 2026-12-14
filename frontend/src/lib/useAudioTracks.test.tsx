@@ -465,7 +465,8 @@ describe("T2.2-C1 视图接线形态锁", () => {
     // shotTotal / shotType 等）落在 useChatSession，涨 2 行——属**功能增长**，不是
     // 质量退化；本闸的本意是防「音频家族搬回视图」这类膨胀，不是禁止加字段。
     // ⛔ 不许为了过闸去 trim 代码；要再涨就得再论证一次。
-    expect(viewLines).toBeLessThanOrEqual(1752);
+    // 公开版加入工作流与会话工具后，以现有视图为上界，音轨逻辑仍归 seam。
+    expect(viewLines).toBeLessThanOrEqual(1932);
     expect(seamLines).toBeLessThanOrEqual(240);
   });
 

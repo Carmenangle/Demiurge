@@ -860,6 +860,10 @@ generation 资产检索与剧情 `retrieve` 物理隔离：展示 prompt 永远�
 验收基线（**2026-08-11 当时快照，数字已过期，勿当当前基线引用**；当前口径见本文「测试」节与 `docs/tech-manual/G-contracts-release/17-regression-playbook.md`）：Ruff 通过；17/17 import-linter 合同保持；mypy 39 个契约文件通过；硬编码与 wire 门禁通过；后端 1212 项、前端 338 项、Playwright 3 项全通过；生产构建通过。
 **当前基线（2026-11-08 收尾实测复核，以本行为准；上一版 2026-10-29 的 4702/0/0/0、181 文件/2061 例、279 文件全部作废）**：ruff `All checks passed!`（`check app tests`）；`lint-imports` = `Contracts: 18 kept, 0 broken`；mypy `Success: no issues found in 284 source files`（`backend/mypy_files.txt`）；后端 pytest **5449 passed / 0 failed / 0 error / 0 skipped**（293 个 `tests/test_*.py`，`NO_PROXY=`＋`CODEBUDDY_SAFE_DELETE_ENABLED=0`，全量不带 `-x`，junit `time=758.9s`；判绿只认 `--junitxml` 的 `tests/failures/errors/skipped` 四数）；前端 vitest **201 文件 / 2338 例 / 0 failed / 0 error / 0 skipped**；`check:wire` 与 `check:manifest` exit 0；`tsc --noEmit` 与 `vite build` 通过；专名闸 `scripts/release_preflight.py` 在 1761 个可选文件上 **0 命中**（闸的覆盖面＝Git 跟踪面，含代码注释；见 `MEMORY.md` §5 隐私红线）。OpenCC 字典仍形成约 516 KiB gzip 的按需 chunk，但不进入首屏，只有打开快捷/完整文本工具才加载，因此记录为可观察的非阻断性能边界，不为消除 warning 改变繁简转换语义。
 
+### 模型设置
+
+服务商卡按地址和密钥聚合底层的模型配置。改服务商地址时，同一组内每个模型在一次状态更新中同步。API 对话模型的请求协议和目录在对应模型的编辑区管理。切换目录项写入 `modelName`，移除当前项时选择第一条剩余配置。
+
 ### Theme Runtime Seam
 
 `styles.css` 的 production theme runtime Interface 统一拥有按钮九宫格尺寸、输入区和拖动手柄几何、模态内容层级、装饰指针隔离、进度节点定位、头像尺寸和着陆页几何。bright/night/eye-care/green/gray 主题块只提供视觉差异和素材 URL；新增素材型主题先接入共享 Interface（把 `[data-theme="<theme>"]` 加进这些 `:is(...)` 结构选择器列表），再补 `frontend/public` 对应素材，不得复制整段结构选择器。`liquid-glass` 是**无素材独立主题**：不接入素材 Interface、不写公共规则，玻璃/侧栏/内容面/壁纸全部由 `--lg-*` 变量驱动并收在 `html[data-theme="liquid-glass"]` 作用域；`.app-backdrop` 在其他主题下必须 `display:none`（设置页预览与运行态共用 `LiquidGlassBackdrop`）。当前**没有** `themeRuntime.test.ts`（该测试随旧管线移除）；Seam 的回归由 `scripts/release_preflight.py` 的 `missing_css_assets` + 前端 `npm run build`（无 unresolved-asset warning）共同承担。

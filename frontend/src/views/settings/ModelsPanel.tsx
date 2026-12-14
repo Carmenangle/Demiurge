@@ -11,7 +11,7 @@ import {
   selectEmbedPreset, selectVlmPreset, vlmPresetName, withEmbedPatch, withVlmPatch,
   type AudioModel, type ChatModel, type ChatModelSource, type ImageModel, type VideoModel, type EmbedModel, type VlmModel,
 } from "../../stores/settings";
-import { groupCatalogEntries } from "../../lib/pluginChannelGroups";
+import { ChatModelCatalog } from "./ChatModelCatalog";
 import { discoverProviderModels } from "../../api/aiProviders";
 import { filterModelNames } from "../../lib/modelSearch";
 import { probeModel, type ModelProbeKind, type ModelProbeResult } from "../../api/modelProbe";
@@ -185,13 +185,6 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
     const entries = [...(model.models || []), entry];
     onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: modelId }));
   };
-  const removeCatalogEntry = (modelId: string) => {
-    const entries = (model.models || []).filter((entry) => entry.id !== modelId);
-    // 删掉的是当前模型 ⇒ 落到目录里剩下的第一个（可能为空，此时 modelName 也清空）。
-    const nextName = modelId === model.modelName ? (entries[0]?.id || "") : model.modelName;
-    onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: nextName }));
-  };
-
   const test = async () => {
     setProbe({ testing: true });
     try {
@@ -303,50 +296,8 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
               {/* 渠道卡（2026-11-29 用户定案 A）：一个 key+url 下可挂多个模型。选中即「加入目录并切为当前」，
                   不覆盖上一个——XD Pool 这类池子同渠道十几个模型，覆盖会逼用户一遍遍重拉。
                   带 channel 的条目按渠道分组显示（M3 第二段）：同模型不同渠道时分组才明确。 */}
-              {(model.models?.length ?? 0) > 0 && (
-                <div className="model-catalog" style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
-                  {groupCatalogEntries(model.models || []).map((segment) => (
-                    <div key={segment.key} style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                      {segment.key && (
-                        <span className="field-hint" style={{ opacity: 0.75, minWidth: 96 }}>{segment.key}：</span>
-                      )}
-                      {segment.entries.map((entry) => {
-                        const active = entry.id === model.modelName;
-                        return (
-                          <span
-                            key={entry.id}
-                            style={{
-                              display: "inline-flex", alignItems: "center", gap: 2,
-                              border: "1px solid var(--line, #3a3a44)", borderRadius: 6,
-                              padding: "1px 4px", opacity: active ? 1 : 0.72,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "0 4px", border: "none", background: "transparent", fontWeight: active ? 700 : 400 }}
-                              onClick={() => onChange({ modelName: entry.id })}
-                              title={active ? "当前使用" : `切换到这个模型${entry.channel ? `（${entry.channel}）` : ""}`}
-                            >
-                              {entry.label || entry.id}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "0 2px", border: "none", background: "transparent" }}
-                              onClick={() => removeCatalogEntry(entry.id)}
-                              title="从目录移除"
-                              aria-label={`从目录移除 ${entry.id}`}
-                            >
-                              <X size={12} />
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-              )}
+              <ChatModelCatalog models={model.models} modelName={model.modelName}
+                onChange={(patch) => onChange(normalizeChatModelCatalog({ ...model, ...patch }))} />
               {err && <p className="field-hint" style={{ color: "#d23b3b" }}>{err}</p>}
               {models.length > 0 && (
                 <div className="model-list-picker">
@@ -694,10 +645,10 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
       for (const item of patches) {
         const apply = (list: { id?: string }[] | undefined) =>
           (list || []).map((m) => (m.id === item.id ? { ...m, ...item.patch } : m));
-        if (item.slot === "chat") next.chatModels = apply(d.chatModels) as ChatModel[];
-        else if (item.slot === "image") next.imageModels = apply(d.imageModels) as ImageModel[];
-        else if (item.slot === "video") next.videoModels = apply(d.videoModels) as VideoModel[];
-        else next.audioModels = apply(d.audioModels) as AudioModel[];
+        if (item.slot === "chat") next.chatModels = apply(next.chatModels) as ChatModel[];
+        else if (item.slot === "image") next.imageModels = apply(next.imageModels) as ImageModel[];
+        else if (item.slot === "video") next.videoModels = apply(next.videoModels) as VideoModel[];
+        else next.audioModels = apply(next.audioModels) as AudioModel[];
       }
       return next;
     });
@@ -778,7 +729,10 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
     setDraft((d) => {
       const apply = (list: { id?: string }[] | undefined) =>
         (list || []).map((one) => (one.id === model.id ? { ...one, ...patch } : one));
-      if (model.slot === "chat") return { ...d, chatModels: apply(d.chatModels) as ChatModel[] };
+      if (model.slot === "chat") {
+        return { ...d, chatModels: d.chatModels.map((one) =>
+          one.id === model.id ? normalizeChatModelCatalog({ ...one, ...patch }) : one) };
+      }
       if (model.slot === "image") return { ...d, imageModels: apply(d.imageModels) as ImageModel[] };
       if (model.slot === "video") return { ...d, videoModels: apply(d.videoModels) as VideoModel[] };
       return { ...d, audioModels: apply(d.audioModels) as AudioModel[] };
