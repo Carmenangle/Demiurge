@@ -224,6 +224,113 @@ def test_renew_救活过期租约_续期后可授权可执行():
         capability_sandbox.renew(lease["id"], now=lambda: _T_EXPIRED)
 
 
+def test_审批卡参数脱敏覆盖camelCase密钥键():
+    """P3-4 同款缺口（2026-11-29 审计 R4）：审批卡旧表只认 snake_case。
+
+    `apiKey`/`hfToken` 这类 camelCase 会在**用户眼前的审批卡上明文显示**——与 trace
+    落盘漏脱敏同一类问题，但更直接：用户看到的就是明文。判定口径必须与 `run_trace`
+    一致（同一归一化函数），否则「落盘盖住了、屏幕没盖住」这种半脱敏最难察觉。
+    """
+    from app.services import agent_fabric
+
+    params = {
+        "path": "D:/a.png",
+        "apiKey": "secret-camel",
+        "api_key": "secret-snake",
+        "hfToken": "secret-hf",
+        "authToken": "secret-unregistered",  # 未登记的新字段，靠词尾通配兜住
+        "command": "ls",                     # 命令类必须完整可见（审批要能看全）
+        "tokenBudget": 100,                  # 词中命中，不该误伤
+    }
+    preview = agent_fabric._approval_param_preview(params)
+
+    for key in ("apiKey", "api_key", "hfToken", "authToken"):
+        assert "secret-" not in str(preview[key]), key
+        assert preview[key] == "***（密钥已隐藏）", key
+    assert preview["command"] == "ls"
+    assert preview["tokenBudget"] == 100
+    # 只改展示：原 params 不得被脱敏（指纹仍按原值算）
+    assert params["apiKey"] == "secret-camel"
+
+
+# ── O-1 审批词收窄（2026-11-29 审计 R4，用户定案：方案 1+2 组合）─────────────
+# 方案 1：词表删软词 ok/好。方案 2：必须存在待批对象才走直通车。
+# 这两条一起才成立——只删词仍有「确认」歧义，只加闸仍会让「好」在有卡时误批。
+
+def test_approval_word_o1_收窄_软词不再命中():
+    """方案 1：`ok`/`好` 是中文对话最常用应答词，不得再被当成批准。"""
+    from app.services import agent_graph_plan as agp
+
+    for soft in ("好", "ok", "OK", "Ok", " 好 ", "\tOK\n"):
+        assert agp._pc_approval_word(soft) is None, f"软词 {soft!r} 仍被当成审批词"
+
+    # 明确的批准动词保留（2026-09-02 的原始修复依赖「批准」）
+    for hard in ("批准", "同意", "执行", "确认", "approve", "取消", "撤销", "cancel"):
+        assert agp._pc_approval_word(hard) == hard.lower(), hard
+
+    # 近似负例不得命中（整句精确匹配语义不变）
+    for near in ("大概批准", "批准一下", "好的", "好呀", "同 意", "批准。", "执行! "):
+        assert agp._pc_approval_word(near) is None, near
+
+
+def test_approval_word_reply_o1_无待批时不算审批(tmp_path, monkeypatch):
+    """方案 2 核心：没有任何待批对象时，审批词必须交回正常对话（return None）。
+
+    这是「误批」的真正入口——旧实现在无待批时回「当前没有待审批的计划。」并吞掉这句
+    话；现在它变成一条普通消息。两条待批来源（计划任务 / 自由循环 checkpoint）都空。
+    """
+    from app.services import agent_graph_plan as agp
+
+    work = tmp_path / "作品"
+    work.mkdir()
+    monkeypatch.setattr(plan_tasks, "list_tasks", lambda **_: [])
+    monkeypatch.setattr(fabric_checkpoint, "pending", lambda **_: [])
+
+    ctx = {"output_dir": str(work), "repo_id": "work", "thread_id": "work"}
+    for word in ("批准", "同意", "确认"):
+        assert agp._pc_approval_word_reply(ctx, word, str(work), []) is None, word
+
+
+def test_approval_word_reply_o1_有待批时仍直通车(tmp_path, monkeypatch):
+    """回归 2026-09-02 原始修复：存在待批计划时发「批准」必须直接审批，不再编译新计划。
+
+    收窄不能把这条能力一起砍掉——O-1 的意图是「别误批」，不是「别批」。
+    """
+    from app.services import agent_graph_plan as agp
+
+    work = tmp_path / "作品"
+    work.mkdir()
+    approved: list[str] = []
+    pending_row = {"id": "t-1", "status": "awaiting_approval", "intent": "整理合集卡"}
+    monkeypatch.setattr(plan_tasks, "list_tasks", lambda **_: [pending_row])
+    monkeypatch.setattr(plan_tasks, "approve_task", lambda tid: approved.append(tid))
+    monkeypatch.setattr(fabric_checkpoint, "pending", lambda **_: [])
+
+    ctx = {"output_dir": str(work), "repo_id": "work", "thread_id": "work"}
+    out = agp._pc_approval_word_reply(ctx, "批准", str(work), [])
+    assert out is not None and "已批准计划" in out["result_text"]
+    assert approved == ["t-1"], "有待批时「批准」必须真的批准"
+
+
+def test_approval_word_reply_o1_软词即便有待批也不算批准(tmp_path, monkeypatch):
+    """方案 1 与 2 的交叉点：哪怕真有待批计划，「好」也不该把它批掉。"""
+    from app.services import agent_graph_plan as agp
+
+    work = tmp_path / "作品"
+    work.mkdir()
+    approved: list[str] = []
+    pending_row = {"id": "t-1", "status": "awaiting_approval", "intent": "整理合集卡"}
+    monkeypatch.setattr(plan_tasks, "list_tasks", lambda **_: [pending_row])
+    monkeypatch.setattr(plan_tasks, "approve_task", lambda tid: approved.append(tid))
+    monkeypatch.setattr(fabric_checkpoint, "pending", lambda **_: [])
+
+    ctx = {"output_dir": str(work), "repo_id": "work", "thread_id": "work"}
+    # 「好」不是审批词 ⇒ 直接返回 None，连待批列表都不该查
+    assert agp._pc_approval_word_reply(ctx, "好", str(work), []) is None
+    assert agp._pc_approval_word_reply(ctx, "ok", str(work), []) is None
+    assert approved == [], "软词不得批准任何计划"
+
+
 def test_批准过期租约自动续期续跑_断点不删进度保留(tmp_path, monkeypatch):
     """实盘场景：断点停 43h > TTL 24h → 租约过期。批准必须续期救活租约并
     接续完成，而不是续跑即再拦（死循环）或删断点丢已完成步骤。"""

@@ -11,8 +11,8 @@ from pathlib import Path
 import httpx
 
 from app.services import (
-    chat_memory, chat_snapshot, embed_resolution, image_store, local_auth, rag_store,
-    repo_meta, run_trace, view_urls,
+    asset_index_queue, asset_store, chat_memory, chat_snapshot, embed_resolution,
+    generation_index_queue, image_store, local_auth, rag_store, repo_meta, run_trace, view_urls,
 )
 from app.services.rag_backend import EmbedConfig
 from app.services.pathnames import safe_seg
@@ -137,7 +137,8 @@ def _index_with_retry(repo_id: str, cfg: EmbedConfig | None, prompt: str,
                       tags: str = "", image_url: str = "",
                       template_name: str = "", model_name: str = "",
                       lora_names: str = "", media_type: str = "image",
-                      derived_from: list | None = None) -> bool:
+                      derived_from: list | None = None,
+                      replace: bool = False) -> bool:
     if cfg is None:
         return False  # 没有可用嵌入配置（请求与执行器都没配完）：跳过，不打空转
     for attempt in range(3):
@@ -147,7 +148,8 @@ def _index_with_retry(repo_id: str, cfg: EmbedConfig | None, prompt: str,
                                        model_name=model_name,
                                        lora_names=lora_names,
                                        media_type=media_type,
-                                       derived_from=derived_from)
+                                       derived_from=derived_from,
+                                       replace=replace)
             return True
         except Exception as exc:  # noqa: BLE001
             _LOG.warning("index_generation 失败(第%d次) repo=%s img=%s: %s",
@@ -221,17 +223,21 @@ def _save_remote_video(url: str, output_dir: str, repo_id: str = "home",
 
 
 def persist_video(thread_id: str, repo_id: str, prompt: str, video_url: str,
-                  output_dir: str, vid_proxy: str = "") -> dict:
+                  output_dir: str, vid_proxy: str = "",
+                  write_snapshot: bool = True) -> dict:
     """Agent 视频：容错留存后追加快照，返回前后端共用身份 {id,url}。
 
     vid_proxy：视频模型代理，透传给 CDN 结果视频下载。
+    write_snapshot=False：只落盘，不写 chat 快照——供「原位回填已认领的媒体槽」的
+    调用方使用（与 persist_image 同名开关同义）。默认 True ＝ 既有调用行为逐字不变。
     """
     shown = _save_remote_video(video_url, output_dir, repo_id, proxy=vid_proxy)
     mid = str(uuid.uuid4())
-    try:
-        chat_snapshot.upsert(thread_id, chat_snapshot.assistant_message(mid, "", video=shown))
-    except Exception as exc:  # noqa: BLE001
-        _LOG.warning("persist_video 写快照失败 thread=%s mid=%s: %s", thread_id, mid, exc)
+    if write_snapshot:
+        try:
+            chat_snapshot.upsert(thread_id, chat_snapshot.assistant_message(mid, "", video=shown))
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("persist_video 写快照失败 thread=%s mid=%s: %s", thread_id, mid, exc)
     return {"id": mid, "url": shown}
 
 
@@ -262,6 +268,44 @@ def _extract_tags(prompt: str, base_url: str, api_key: str, model: str) -> str:
     except Exception as exc:
         _LOG.debug("标签反推失败，返回空串: %s", exc)
         return ""
+
+
+def _record_generation_asset(repo_id: str, prompt: str, image_url: str, *,
+                             tags: str = "", template_name: str = "",
+                             model_name: str = "", lora_names: str = "",
+                             media_type: str = "image",
+                             derived_from: list | None = None) -> bool:
+    payload = rag_store.generation_payload(
+        repo_id, prompt=prompt, tags=tags, image_url=image_url,
+        template_name=template_name, model_name=model_name,
+        lora_names=lora_names, media_type=media_type, derived_from=derived_from,
+    )
+    if payload is None:
+        return False
+    doc_id, _, metadata = payload
+    asset_store.upsert_from_generation(repo_id, metadata, doc_id)
+    asset_store.mark_unindexed([doc_id])
+    return True
+
+
+def _index_generation_batch(repo_id: str, cfg: EmbedConfig | None, prompt: str,
+                            chat_config: tuple[str, str, str], needs_tags: bool,
+                            items: list[dict]) -> bool:
+    tags = (_extract_tags(prompt, *chat_config) if needs_tags else "")
+    if cfg is None and tags:
+        for item in items:
+            _record_generation_asset(repo_id, prompt, item["image_url"],
+                                     tags=tags, **item["metadata"])
+    ok = True
+    for item in items:
+        written = _index_with_retry(
+            repo_id, cfg, prompt, tags, item["image_url"],
+            replace=True, **item["metadata"],
+        )
+        ok = written and ok
+    if not ok:
+        asset_index_queue.notify()
+    return ok
 
 
 def _audio_slot_meta(thread_id: str, message_id: str, slot_id: str) -> dict:
@@ -389,11 +433,9 @@ def finalize_workflow_batch(
 
     durable = repo_id != "home"
     cfg = embed_resolution.resolve(EmbedConfig(embed_base, embed_key, embed_model))
-    # 标签提取仅服务图片/纯文字批次的入库检索；纯音频批次（自动配音）无图可索引，
-    # 跳过以免同步 LLM 调用（超时可达 200s）阻塞 finalize，让音频槽位迟迟不填充。
     needs_tags = bool(images) or (not images and not videos and not audios and bool(prompt.strip()))
-    tags = (_extract_tags(prompt, *embed_resolution.resolve_chat(chat_base, chat_key, chat_model))
-            if durable and needs_tags else "")
+    chat_config = embed_resolution.resolve_chat(chat_base, chat_key, chat_model)
+    pending_index: list[dict] = []
     messages: list[dict] = []
     results: list[dict] = []
     inline_target = bool(target_message_id and target_slot_id)
@@ -405,10 +447,11 @@ def finalize_workflow_batch(
     if regeneration and isinstance(regeneration, dict):
         character_actor = str(regeneration.get("characterLoraActor") or "")
 
+    metadata: dict
     for index, image in enumerate(images):
         key = _workflow_key(thread_id, prompt_id, image)
         mid = _message_id(key)
-        persisted = indexed = snapshotted = False
+        persisted = indexed = snapshotted = index_pending = False
         errors: list[str] = []
         shown = ""
         if durable:
@@ -457,12 +500,19 @@ def finalize_workflow_batch(
         if not inline_target:
             messages.append(message)
         if durable:
-            indexed = _index_with_retry(repo_id, cfg, prompt, tags, shown,
-                                       template_name=template_name,
-                                       model_name=model_name,
-                                       lora_names=lora_names)
-            if not indexed:
-                errors.append("index")
+            metadata = {"template_name": template_name, "model_name": model_name,
+                        "lora_names": lora_names, "media_type": "image"}
+            try:
+                if not _record_generation_asset(repo_id, prompt, shown, **metadata):
+                    errors.append("asset")
+                else:
+                    pending_index.append({"image_url": shown, "metadata": metadata})
+                    index_pending = True
+            except Exception as exc:
+                _LOG.warning("生成资产主表写入失败 key=%s: %s", key, exc)
+                errors.append("asset")
+                pending_index.append({"image_url": shown, "metadata": metadata})
+                index_pending = True
             if inline_target and target is None:
                 try:
                     snapshotted = chat_snapshot.resolve_media_slot(
@@ -486,14 +536,14 @@ def finalize_workflow_batch(
                       "media_type": "image", "url": shown}
         results.append({
             "key": key, "message_id": mid, "display_url": shown,
-            "persisted": persisted, "indexed": indexed,
+            "persisted": persisted, "indexed": indexed, "index_pending": index_pending,
             "snapshotted": snapshotted, "errors": errors,
         })
 
     for index, video in enumerate(videos):
         key = _workflow_key(thread_id, prompt_id, video)
         mid = _message_id(key)
-        persisted = indexed = snapshotted = False
+        persisted = indexed = snapshotted = index_pending = False
         errors = []  # 同函数复位不重声明
         shown = ""
         if durable:
@@ -530,13 +580,20 @@ def finalize_workflow_batch(
                                    "slot_id": str(base_slot_ref.get("slot_id", ""))},
                 "kind": "video_base_image",
             }] if base_slot_ref else None
-            indexed = _index_with_retry(repo_id, cfg, prompt, "", shown,
-                                        template_name=template_name,
-                                        model_name=model_name,
-                                        lora_names=lora_names,
-                                        media_type="video", derived_from=derived)
-            if not indexed:
-                errors.append("index")
+            metadata = {"template_name": template_name, "model_name": model_name,
+                        "lora_names": lora_names, "media_type": "video",
+                        "derived_from": derived}
+            try:
+                if not _record_generation_asset(repo_id, prompt, shown, **metadata):
+                    errors.append("asset")
+                else:
+                    pending_index.append({"image_url": shown, "metadata": metadata})
+                    index_pending = True
+            except Exception as exc:
+                _LOG.warning("生成资产主表写入失败 key=%s: %s", key, exc)
+                errors.append("asset")
+                pending_index.append({"image_url": shown, "metadata": metadata})
+                index_pending = True
             if inline_target and target is None:
                 try:
                     snapshotted = chat_snapshot.resolve_media_slot(
@@ -561,7 +618,7 @@ def finalize_workflow_batch(
                       "media_type": "video", "url": shown}
         results.append({
             "key": key, "message_id": mid, "display_url": shown,
-            "persisted": persisted, "indexed": indexed,
+            "persisted": persisted, "indexed": indexed, "index_pending": index_pending,
             "snapshotted": snapshotted, "errors": errors,
         })
 
@@ -637,7 +694,7 @@ def finalize_workflow_batch(
                       "media_type": "audio", "url": shown}
         results.append({
             "key": key, "message_id": mid, "display_url": shown,
-            "persisted": persisted, "indexed": False,
+            "persisted": persisted, "indexed": False, "index_pending": False,
             "snapshotted": snapshotted, "errors": errors,
         })
 
@@ -645,15 +702,22 @@ def finalize_workflow_batch(
         mid = _message_id(_workflow_key(thread_id, prompt_id))
         message = chat_snapshot.assistant_message(mid, prompt)
         messages.append(message)
-        indexed = snapshotted = False
+        indexed = snapshotted = index_pending = False
         errors = []  # 同上：复位不重声明
         if durable:
-            indexed = _index_with_retry(repo_id, cfg, prompt, tags,
-                                       template_name=template_name,
-                                       model_name=model_name,
-                                       lora_names=lora_names)
-            if not indexed:
-                errors.append("index")
+            metadata = {"template_name": template_name, "model_name": model_name,
+                        "lora_names": lora_names, "media_type": "image"}
+            try:
+                if not _record_generation_asset(repo_id, prompt, "", **metadata):
+                    errors.append("asset")
+                else:
+                    pending_index.append({"image_url": "", "metadata": metadata})
+                    index_pending = True
+            except Exception as exc:
+                _LOG.warning("生成资产主表写入失败 key=%s: %s", _workflow_key(thread_id, prompt_id), exc)
+                errors.append("asset")
+                pending_index.append({"image_url": "", "metadata": metadata})
+                index_pending = True
             try:
                 chat_snapshot.upsert(thread_id, message)
                 snapshotted = True
@@ -663,8 +727,15 @@ def finalize_workflow_batch(
         results.append({
             "key": _workflow_key(thread_id, prompt_id), "message_id": mid,
             "display_url": "", "persisted": False, "indexed": indexed,
-            "snapshotted": snapshotted, "errors": errors,
+            "index_pending": index_pending, "snapshotted": snapshotted, "errors": errors,
         })
+
+    if durable and pending_index:
+        generation_index_queue.submit(
+            f"生成语义索引（{len(pending_index)} 条）",
+            lambda: _index_generation_batch(
+                repo_id, cfg, prompt, chat_config, needs_tags, pending_index),
+        )
 
     if durable and not inline_target:
         memory_key = _workflow_key(thread_id, prompt_id)
@@ -821,21 +892,29 @@ def claim_illustration_submission(*, thread_id: str, message_id: str, slot_id: s
 def persist_illustration_failure(
     *, thread_id: str, repo_id: str, message_id: str, slot_id: str,
     stage: str, error: str, prompt_id: str = "",
+    retry_args: Any | None = None,
 ) -> bool:
-    """记录自动插画失败并清除快照槽；失败信息不得进入对话正文。"""
-    removed = False
+    """记录自动插画失败并把快照槽落定为 failed（释放认领）；失败信息不得进入对话正文。
+
+    第 137 刀：不再删槽——前端把失败槽保留为 failed + 错误 + 重试参数快照，
+    服务端删槽会让两端布局口径相反。返回「服务端是否真落定了这条槽」。
+    retry_args 随失败上报一起落进槽位，防止前端防抖快照晚到/丢失后按钮失效。
+    """
+    marked = False
     try:
-        removed = chat_snapshot.remove_media_slot(thread_id, message_id, slot_id)
+        marked = chat_snapshot.mark_media_slot_failed(
+            thread_id, message_id, slot_id, stage=stage, error=error,
+            retry_args=retry_args)
     except Exception as exc:  # noqa: BLE001
-        _LOG.warning("自动插画失败槽清理失败 thread=%s mid=%s slot=%s: %s",
+        _LOG.warning("自动插画失败槽落定失败 thread=%s mid=%s slot=%s: %s",
                      thread_id, message_id, slot_id, exc)
     run_trace.emit(
         {"thread_id": thread_id, "repo_id": repo_id},
         "illustration.failed",
         message_id=message_id, slot_id=slot_id, stage=stage, error=error,
-        prompt_id=prompt_id, slot_removed=removed,
+        prompt_id=prompt_id, slot_marked=marked,
     )
-    return removed
+    return marked
 
 
 def persist_prompt_approval(thread_id: str, approval: dict) -> None:

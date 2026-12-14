@@ -3,7 +3,8 @@
 // running-threads；排队消息读后端持久化队列。两者都跨页面/刷新存活。
 import {
   fetchRunningChatThreads, listChatQueueTasks, cancelChatQueueTask,
-  type ChatQueueTask,
+  fetchRunningWorkflowPlans,
+  type ChatQueueTask, type RunningWorkflowPlan,
 } from "../api/ai";
 import type { Repo } from "../stores/repos";
 import { addUnread } from "./chatRoomUnread";
@@ -16,6 +17,11 @@ export interface ChatBackgroundActivity {
   label: string;       // 仓库显示名（找不到则用 threadId）
   need: string;        // 队列项的消息预览；运行态为空
   taskId?: string;     // 队列项 id（运行态无）
+  /**
+   * 条目来源：chat=对话生成（默认）；plan=工作流输入口编排。
+   * 2026-11-29：编排改成后端后台任务后必须也进这个面板，否则用户看不到「编排中」。
+   */
+  activity?: "chat" | "plan";
 }
 
 const listeners = new Set<(items: ChatBackgroundActivity[]) => void>();
@@ -76,17 +82,26 @@ function repoLabel(threadId: string): string {
 
 function publish() { listeners.forEach((listener) => listener(snapshot)); }
 
-// 合并「正在跑的 thread」与「排队消息」为活动列表（纯函数，便于单测）：
+// 合并「正在跑的 thread」「排队消息」「编排任务」为活动列表（纯函数，便于单测）：
 // 首页(home)是临时草稿区不纳入；running 运行态由 running-threads 覆盖，队列里的 running 项去重不重复列。
 export function mergeChatActivities(
   runningThreads: string[],
   queueTasks: ChatQueueTask[],
   label: (threadId: string) => string,
+  planTasks: RunningWorkflowPlan[] = [],
 ): ChatBackgroundActivity[] {
   const items: ChatBackgroundActivity[] = [];
   for (const threadId of runningThreads) {
     if (threadId === "home") continue;
     items.push({ kind: "running", threadId, label: label(threadId), need: "" });
+  }
+  // 编排任务：与对话生成并列显示（同一 thread 可能同时有生成和编排，两条都要在）。
+  for (const task of planTasks) {
+    if (!task.thread_id || task.thread_id === "home") continue;
+    items.push({
+      kind: "running", threadId: task.thread_id, label: label(task.thread_id),
+      need: "", taskId: task.task_id, activity: "plan",
+    });
   }
   for (const task of queueTasks) {
     if (task.status !== "queued") continue;  // running 已由 running-threads 覆盖
@@ -101,9 +116,15 @@ export function mergeChatActivities(
 
 async function refresh() {
   try {
-    const [running, queue] = await Promise.all([
+    // 编排查询是**后加的、可选的**：老后端没这个端点、或它慢/挂，都绝不能影响
+    // 既有的「对话生成 / 排队消息」两条主线——那才是面板的本职（2026-11-29 复核）。
+    // 因此单独兜底：失败与超时都退化成空列表，不参与对外抛错。
+    const plansPromise = fetchRunningWorkflowPlans()
+      .catch(() => ({ items: [] as RunningWorkflowPlan[] }));
+    const [running, queue, plans] = await Promise.all([
       fetchRunningChatThreads(),
       listChatQueueTasks(),
+      plansPromise,
     ]);
     const finished = finishedBackgroundThreads(
       previousRunning, running.threads,
@@ -146,7 +167,7 @@ async function refresh() {
       }
     }
     previousRunning = currentRunning;
-    snapshot = mergeChatActivities(running.threads, queue.tasks, repoLabel);
+    snapshot = mergeChatActivities(running.threads, queue.tasks, repoLabel, plans.items);
     publish();
   } catch { /* 后端未启动时保持已有快照 */ }
 }

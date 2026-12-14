@@ -97,8 +97,24 @@ export function replaceWorkflowNodeExposure(
   current: readonly ExposedField[],
   node: ParsedNode,
 ): ExposedField[] {
+  // 第 139 刀：semantic/binding 是**用户的绑定决定**（AI 辅助生成或语义下拉写入），
+  // 不是节点定义的派生物——重选节点/画布重载只刷新 label/control/default，
+  // 语义保留；否则「选了提示词字段」在下次进入画布后被静默重置（用户实锤）。
+  const prior = new Map(
+    current.filter((field) => field.node_id === node.id)
+      .map((field) => [field.field, field]),
+  );
   return [
     ...current.filter((field) => field.node_id !== node.id),
-    ...exposeWorkflowNodeFields(node),
+    ...exposeWorkflowNodeFields(node).map((field) => {
+      const old = prior.get(field.field);
+      if (!old) return field;
+      return {
+        ...field,
+        semantic: old.semantic ?? field.semantic,
+        binding: old.binding ?? field.binding,
+        label: old.label ?? field.label,
+      };
+    }),
   ];
 }

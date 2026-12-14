@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildTraceSummary, type TraceLine } from "./traceTree";
+import { buildTraceSummary, opLabel, type TraceLine } from "./traceTree";
 
 describe("traceSummary 思考/工具分离解析", () => {
   it("思考行与工具调用分离收集，结果回填对应调用，噪声行不展示", () => {
@@ -18,9 +18,9 @@ describe("traceSummary 思考/工具分离解析", () => {
     expect(s.plains).toEqual([{ text: "🧭 主管分派 → 智能编造计划" }]);
     expect(s.thinks).toEqual([{ text: "先拿候选名单，再切素材。" }, { text: "再列目录。" }]);
     expect(s.calls).toEqual([
-      { op: "knowledge.load_doc", args: '{"doc":"a.md"}', result: '{"ok":true}', ok: true },
+      { op: "knowledge.load_doc", label: "已加载技能文档", args: '{"doc":"a.md"}', result: '{"ok":true}', ok: true },
       // 无结果 detail 只回填状态
-      { op: "file.list_dir", args: '{"path":"backend"}', ok: false },
+      { op: "file.list_dir", label: "已浏览目录", args: '{"path":"backend"}', ok: false },
     ]);
   });
 
@@ -31,7 +31,7 @@ describe("traceSummary 思考/工具分离解析", () => {
     ];
     const s = buildTraceSummary(lines);
     expect(s.thinks).toEqual([{ text: "查目录" }]);
-    expect(s.calls).toEqual([{ op: "file.list_dir", args: '{"path":"."}' }]);
+    expect(s.calls).toEqual([{ op: "file.list_dir", label: "已浏览目录", args: '{"path":"."}' }]);
   });
 
   it("同 op 多次调用按顺序逐条回填各自结果", () => {
@@ -43,8 +43,8 @@ describe("traceSummary 思考/工具分离解析", () => {
     ];
     const s = buildTraceSummary(lines);
     expect(s.calls).toEqual([
-      { op: "file.list_dir", args: '{"path":"a"}', result: "r1", ok: true },
-      { op: "file.list_dir", args: '{"path":"b"}', result: "r2", ok: true },
+      { op: "file.list_dir", label: "已浏览目录", args: '{"path":"a"}', result: "r1", ok: true },
+      { op: "file.list_dir", label: "已浏览目录", args: '{"path":"b"}', result: "r2", ok: true },
     ]);
   });
 
@@ -94,5 +94,16 @@ describe("traceSummary 思考/工具分离解析", () => {
     expect(s.plains).toEqual([{ text: "🎭 剧情扮演中…" }]); // 引用行不落平铺
     expect(s.thinks).toEqual([]);
     expect(s.calls).toEqual([]);
+  });
+});
+
+describe("opLabel 工具中文标签（框内过程展示）", () => {
+  it("常见 operation 映射为中文短标签", () => {
+    expect(opLabel("file.read_text")).toBe("已读取文件");
+    expect(opLabel("workflow.submit_batch")).toBe("已批量提交任务");
+    expect(opLabel("project.search_code")).toBe("已搜索代码并读取文件");
+  });
+  it("未登记 operation 回退为调用工具，不露裸英文", () => {
+    expect(opLabel("weird.unknown.op")).toBe("调用工具");
   });
 });

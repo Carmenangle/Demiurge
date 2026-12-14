@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import logging
 import os
 import threading
@@ -13,16 +14,19 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from starlette.types import Scope
 
+from app import plugin_gateway_host, plugin_runtime
 from app.asyncio_quiet import install_connection_reset_filter
 from app.db import init_db
 from app.services import comfy_hosts, comfy_launcher, repo_meta
 from app.services import comfy_watchdog
 from app.services import local_auth, remote_gate
+from app.services import mcp_capability
 from app.services import request_guard
 from app.services.workflow_build_tasks import start_worker as start_workflow_build_worker
 from app.services.chat_agent_queue import start_worker as start_chat_agent_queue_worker
 from app.services.plan_tasks import start_worker as start_plan_task_worker
-from app.routers import ai, ai_providers, agents, artifacts, assets, attachments, characters, comfyui, docs, gif_sprite, gguf_importer, image_resize, jobs, loras, mcp, models, narrative, node_manager, palette, plans, preset, procedures, rag, regex, runs, scenario, skills, state, table, user_state, visual_ci, workflows, worldbook, activity, transfer, config_transfer
+from app.services.asset_index_queue import start_worker as start_asset_index_worker
+from app.routers import ai, ai_providers, agents, artifacts, assets, attachments, characters, comfyui, docs, gif_sprite, gguf_importer, image_collage, image_resize, jobs, loras, mcp, models, narrative, node_manager, palette, plans, plugins, preset, procedures, rag, regex, runs, scenario, skills, state, table, translate, user_state, visual_ci, workflows, worldbook, activity, transfer, config_transfer
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -48,6 +52,89 @@ def _autostart_comfyui() -> None:
     comfy_watchdog.note_autostart_failed(reason)
 
 
+def _autostart_plugin_gateways() -> None:
+    """把已启用插件声明的网关进程拉起来（2026-12-01）。
+
+    ## 为什么需要
+
+    用户要求「号池自动出现在对话模型里」。整条链路的第一环是
+    **网关得在线** —— 否则前端探测模型必然失败，用户还是得手动点「启动网关」。
+
+    ## 边界
+
+    - 只拉起**声明了 `command`** 的网关（外部静态网关没有进程要起）；
+    - 已经在跑的不重复起（`plugin_gateway_host.start` 内部幂等）；
+    - **任何一个失败都不挡别的**，也不挡核心启动；
+    - 整个过程在后台线程里，不阻塞 lifespan。
+
+    日志只在有动作时打，避免每次启动刷一屏。
+    """
+    import logging
+
+    log = logging.getLogger("demiurge.plugin_gateway")
+    started = 0
+    for provider in plugin_runtime.plugin_providers():
+        if not str(provider.get("command") or "").strip():
+            continue
+        provider_id = str(provider.get("id") or "")
+        try:
+            outcome = plugin_gateway_host.ensure_running(provider_id)
+            if outcome.get("ok"):
+                started += 1
+            else:
+                log.warning("插件网关 %s 拉起失败：%s", provider_id, outcome.get("reason"))
+        except Exception as exc:  # noqa: BLE001 单个插件坏掉不拖垮其余
+            log.warning("插件网关 %s 拉起异常：%s", provider_id, exc)
+    if started:
+        log.warning("已自动拉起 %d 个插件网关（供对话模型自动同步）", started)
+
+
+def _install_plugin_renderers() -> int:
+    """把**内置插件**声明的 `media_renderer` 真注册进插画渲染表（M4 第一段）。
+
+    为什么装配点在 main 而不在 `services/`：装载器（`app.plugin_runtime`）与业务 service
+    平面是**双向禁依赖**的两条 import-linter 合同；只有 main 两边都能 import。
+
+    🔴 **只注册 `source=builtin` 的**：渲染器是可执行函数，外部插件代码不执行是 M0 起立的红线。
+    外部插件的同类声明仍然可见（`plugin_renderers()` 默认返回全部并标 `executable=False`），
+    但不会进 `scene_illustration.available_formats()`——出图时按"未注册"降级，**不会静默假成功**。
+
+    单个渲染器导入/注册失败只记日志并继续：一个插件坏掉不得让所有出图格式陪葬。
+    返回成功注册的数量（日志/自检用）。
+
+    ⚠ **前置：必须先 `plugin_runtime.load_all()`**——它读的是运行时视图（`_PLUGINS`），
+    只调 `load_builtins()` 时视图是空的，本函数会安静地注册 0 个（2026-11-29 测试踩到）。
+    """
+    from app.services import scene_illustration
+
+    registered = 0
+    for item in plugin_runtime.plugin_renderers(executable_only=True):
+        fmt = str(item.get("format") or "").strip()
+        ref = str(item.get("factory_ref") or "").strip()
+        if not fmt or not ref:
+            continue
+        try:
+            factory = _import_ref(ref)
+            renderer = factory() if callable(factory) else None
+            if not callable(renderer):
+                raise TypeError(f"{ref} 没有返回可调用渲染器")
+            scene_illustration.register_renderer(fmt, renderer)
+            registered += 1
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 单插件渲染器失败不得拖垮其它格式
+            _LOG.warning("插件 %s 的渲染器 %s 注册失败：%s", item.get("plugin_id"), fmt, exc)
+    if registered:
+        _LOG.info("已注册 %d 个插件渲染器：%s", registered,
+                  ", ".join(sorted(scene_illustration.available_formats())))
+    return registered
+
+
+def _import_ref(ref: str):
+    """`模块:函数` → 可调用对象。只对内置插件使用（外部插件永不走到这里）。"""
+    module_name, _, attr = ref.partition(":")
+    module = importlib.import_module(module_name)
+    return getattr(module, attr)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """运行期唯一装配点（2026-10-24 卫生刀）：持久队列 worker 与看护设施只在 uvicorn
@@ -55,8 +142,11 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     - 建库/结构迁移（2026-11-07 E 项）：**启动首步**显式执行，失败让启动直接失败；
       不跑 lifespan 的端点测试/脚本由 `db.get_connection()` 懒补建兜底。
-    - 三个队列 worker 无停止 API，测试进程由 tests/conftest.py 的「app.main 测试导入闸」
+    - 四个队列 worker 无停止 API，测试进程由 tests/conftest.py 的「app.main 测试导入闸」
       把 start_worker 换成 no-op；lifespan 在测试里即使被触发也拉不起真 worker。
+    - 资产语义索引自愈（2026-11-17）：待补状态在主表 `assets.indexed_at`，worker 启动先
+      把历史标签版本从向量库搬回主表、再对账「向量其实已在库」的行，然后按游标补齐。
+      导入不再把待补批次只放内存（重启即蒸发 ⇒ 真机 961 张图打标报「资产不存在」）。
     - ComfyUI 看门狗：托管进程死亡后按已存配置自动重启（防重启风暴 + 面板留痕）；
       未配置/外部实例时全程 no-op。
     - ComfyUI 主机簿播种（2026-10-27）：把 `data/comfy_hosts.json` 里保存过的主机重新
@@ -74,14 +164,48 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _LOG.info("ComfyUI 白名单已播种 %d 台主机：%s", len(seeded), ", ".join(seeded))
     # 用户态拆档（2026-11-02 P1）：作品索引从设置档搬进 repos.json（产物档）。幂等，细节自带日志。
     repo_meta.migrate_user_state_layout()
+    # MCP 受控能力化（2026-11-17；2026-11-18 装配点从 routers/mcp.py 导入期移入 lifespan）：
+    # 启用的 MCP 服务器工具进注册表运行时视图（fabric/机械计划同链受控执行）。
+    mcp_capability.install()
+    # v0.3 插件运行时（2026-11-29 M0）：装载内置清单 + 扫 DATA_DIR/plugins 并建四态视图。
+    # 单插件失败只记 failed，**不得**挡住核心启动；本调用幂等（POST /api/plugins/reload 同源）。
+    plugin_runtime.load_all()
+    # M4 第一段：内置插件声明的渲染器进插画渲染表（外部插件只声明、不注册）。
+    _install_plugin_renderers()
+    # 自动拉起已启用插件的网关进程（2026-12-01 用户要求「号池自动出现在对话模型里」）。
+    #
+    # 🔴 这是自动同步的**前提**：网关没起来 → 探测模型必然失败 →
+    # 前端看不到任何模型，用户还是得手动点「启动网关」。
+    #
+    # 放后台线程：拉起要等进程就绪（插件 `ready_url` 可能要几秒），
+    # 不能让核心启动被一个慢插件拖住。失败只记日志，不挡启动。
+    threading.Thread(target=_autostart_plugin_gateways,
+                     name="plugin-gateway-autostart", daemon=True).start()
     start_workflow_build_worker()
     start_chat_agent_queue_worker()
     start_plan_task_worker()
+    start_asset_index_worker()
     if _COMFY_AUTOSTART:
         threading.Thread(target=_autostart_comfyui, name="comfy-autostart", daemon=True).start()
     comfy_watchdog.start_watchdog()
     install_connection_reset_filter(asyncio.get_running_loop())
     yield
+    # 退出路径：把我们拉起的插件网关都关掉，不留孤儿进程（M5）。
+    plugin_gateway_host.stop_all()
+    # 关闭 ComfyUI（2026-11-30 用户实锤「关闭项目 comfyui 怎么没有一起关闭」）。
+    #
+    # 🔴 顺序不能反：**先停看门狗**，再停 ComfyUI。
+    #   stop() 之后 is_managed() 变为假、端口变空，而看门狗 `_owned` 仍为真 ⇒
+    #   它会在 15 秒内判定「托管进程死亡」并重新拉起 ComfyUI。先置 _shutdown
+    #   把这条路堵住，再停进程，才不会关掉又被点火。
+    # 只停「我们托管过的」实例：外部整合包不该被本程序关掉（与看门狗的边界一致）。
+    try:
+        comfy_watchdog.stop_watchdog()
+        if comfy_launcher.is_managed():
+            result = comfy_launcher.stop()
+            _LOG.info("退出：已关闭托管 ComfyUI —— %s", result.get("message"))
+    except Exception as exc:  # noqa: BLE001 - 关闭失败不得阻止后端退出
+        _LOG.warning("退出：关闭 ComfyUI 失败（已忽略，不阻断退出）: %s", exc)
 
 
 app = FastAPI(title="Local AI ComfyUI Frontend API", lifespan=_lifespan)
@@ -103,6 +227,9 @@ async def _loopback_only(request: Request, call_next):
         origin=request.headers.get("origin", ""),
         host_header=request.headers.get("host", ""),
         allow_remote=_ALLOW_REMOTE,
+        path=request.url.path,
+        sec_fetch_site=request.headers.get("sec-fetch-site", ""),
+        sec_fetch_mode=request.headers.get("sec-fetch-mode", ""),
     )
     if verdict is not None:
         return JSONResponse(status_code=403, content={"detail": verdict})
@@ -169,11 +296,14 @@ async def _csp_document_header(request: Request, call_next):
 # 发射侧已由 view_urls 收口成新形态，这里只兜旧数据。
 # 只碰 application/json：`text/event-stream` 由 sse.sse_response 逐帧归一（流式响应在此
 # 整体读回会把增量下发缓冲成一次性），图片/文件流没有 JSON 体可改。
+# 流式改写（2026-11-29 审计 P3）：旧实现把整个 JSON 体缓冲重建——资产列表/回合快照这类
+# 大 JSON 双倍内存且 TTFB 变差。现逐块透传改写（view_urls 回拖窗口处理跨块匹配），
+# 内存 O(窗口+单块)；content-length 由分块传输省略，背景任务手工带过去。
 @app.middleware("http")
 async def _normalize_media_urls(request: Request, call_next):
     # 本地 import：顶部 import 块会被并行改动整块重写（2026-10-24 实锤：加在顶部的
     # `view_urls`/`Response` 两行被冲掉，中间件运行期 NameError，连带打落下游闸测试）。
-    from fastapi.responses import Response
+    from fastapi.responses import StreamingResponse
 
     from app.services import view_urls
 
@@ -181,14 +311,12 @@ async def _normalize_media_urls(request: Request, call_next):
     content_type = response.headers.get("content-type") or ""
     if "application/json" not in content_type:
         return response
-    body = b"".join([chunk async for chunk in response.body_iterator])
-    normalized = view_urls.normalize_wire_bytes(body)
-    # 一律重建响应：call_next 给的是 _StreamingResponse，body_iterator 只支持 async 迭代，
-    # 原地塞回同步迭代器会让下发炸在 'async for' 上。content-length 交给 Response 重算
-    # （字节数会变），背景任务手工带过去。
+    # 一律重建响应：call_next 给的是 _StreamingResponse，body_iterator 只支持 async 迭代。
     headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
-    out = Response(content=normalized, status_code=response.status_code,
-                   headers=headers, media_type=content_type)
+    out = StreamingResponse(
+        view_urls.arewrite_stream(response.body_iterator),
+        status_code=response.status_code,
+        headers=headers, media_type=content_type)
     out.background = response.background
     return out
 
@@ -206,6 +334,7 @@ app.include_router(runs.router, prefix="/api/runs", tags=["runs"])
 app.include_router(plans.router, prefix="/api/plans", tags=["plans"])
 app.include_router(ai.router, prefix="/api/ai", tags=["ai"])
 app.include_router(ai_providers.router, prefix="/api/ai/providers", tags=["ai-providers"])
+app.include_router(plugins.router, prefix="/api/plugins", tags=["plugins"])
 app.include_router(rag.router, prefix="/api/rag", tags=["rag"])
 app.include_router(jobs.router, prefix="/api/jobs", tags=["jobs"])
 app.include_router(activity.router, prefix="/api/activity", tags=["activity"])
@@ -221,6 +350,8 @@ app.include_router(loras.router, prefix="/api/loras", tags=["loras"])
 app.include_router(gif_sprite.router, prefix="/api/gif-sprite", tags=["gif-sprite"])
 app.include_router(palette.router, prefix="/api/palette", tags=["palette"])
 app.include_router(image_resize.router, prefix="/api/image-resize", tags=["image-resize"])
+app.include_router(image_collage.router, prefix="/api/image-collage", tags=["image-collage"])
+app.include_router(translate.router, prefix="/api/translate", tags=["translate"])
 app.include_router(comfyui.router, prefix="/api/comfyui", tags=["comfyui"])
 app.include_router(models.router, prefix="/api/models", tags=["models"])
 app.include_router(node_manager.router, prefix="/api/node-manager", tags=["node-manager"])

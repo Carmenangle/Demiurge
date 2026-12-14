@@ -6,6 +6,7 @@ import {
   visualCiVerdictLabel,
   visualCiStatusLabel,
 } from "../../api/visualCi";
+import { uiLocale } from "../../lib/i18n";
 
 /** Verdict 徽章颜色对应的 SVG 图标（小巧内联 SVG）。 */
 function VerdictDot({ verdict }: { verdict: VisualCiDiagnostic["verdict"] }) {
@@ -278,7 +279,7 @@ export function VisualCiBadge({
           {/* 时间戳 */}
           {diag.created_at && (
             <div style={{ fontSize: 11, color: "#475569", textAlign: "right", marginTop: 4 }}>
-              {new Date(diag.created_at).toLocaleString("zh-CN", { hour12: false })}
+              {new Date(diag.created_at).toLocaleString(uiLocale(), { hour12: false })}
             </div>
           )}
         </div>

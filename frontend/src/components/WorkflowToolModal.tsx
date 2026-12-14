@@ -66,7 +66,6 @@ export function WorkflowToolModal({ node: nodeProp, repoId, settings, onClose, o
   const wfRunningRef = useRef(false);
   const [wfProgress, setWfProgress] = useState<number | null>(null);   // 弹窗内实时进度（0-100）
   const [wfNode, setWfNode] = useState<string | undefined>(undefined); // 当前执行节点 id
-  const [refreshKey, setRefreshKey] = useState(0);  // 强制重渲 WorkflowCard（onDone 触发）
   const scrollRef = useRef<HTMLDivElement | null>(null);
   // 选择完毕 → LoRA 弹窗后 → 第二级弹窗：运转/更改/关闭
   const [postConfirm, setPostConfirm] = useState(false);
@@ -297,8 +296,7 @@ export function WorkflowToolModal({ node: nodeProp, repoId, settings, onClose, o
 
         {/* 双栏 */}
         <div style={{ flex: 1, display: "flex", gap: 0, overflow: "hidden" }}>
-          {/* 左栏：复用 WorkflowCard（key 强制重渲以响应 wfDraft/wfCaptured/wfConfirmed 变化）。
-              plain：只放实际节点与操作，去掉对话消息形态（头像/标题/引导/AI编排按钮——右栏即 AI 编排）。
+          {/* 左栏：复用 WorkflowCard（plain：只放实际节点与操作）。
               宽度固定 2/3 语义（minWidth 520 保证节点参数可读）。 */}
           <div style={{
             flex: "2 1 0", minWidth: 520, display: "flex", flexDirection: "column",
@@ -319,7 +317,7 @@ export function WorkflowToolModal({ node: nodeProp, repoId, settings, onClose, o
               </div>
             )}
             <WorkflowCard
-              key={`${node.id}:${node.wfDraft ? "d" : "-"}:${node.wfCaptured ? "c" : "-"}:${node.wfConfirmed ? "ok" : "-"}:${refreshKey}`}
+              key={node.id}
               msg={pseudoMsg}
               comfyUrl={settings.comfyuiUrl || ""}
               chatModel={{

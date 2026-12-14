@@ -4,18 +4,21 @@
 前端只拿 file_id 元信息（{file_id, name, mime, size}），不持有原始字节；
 agent 链路经 `file_reference_block` 把附件转「文件参考」段落进上下文。
 
-布局：<DATA_DIR>/attachments/<thread_id>/<file_id>-<name>
-- file_id = uuid4().hex（32 位十六进制，路径寻址真源）
+布局：<DATA_DIR>/attachments/<safe(thread_id)>__<sha1_8>/<file_id>-<name>
+- file_id = uuid4().hex（32 位十六进制，路径寻址真源）；目录段带 raw id 短哈希，
+  防「不同 thread_id 折成同段」共享目录导致跨会话误删（2026-11-29 审计 P3-4）
 - 删除会话/快照清理时调用 `delete_thread` 连带删（B1 合同）
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from pathlib import Path
 from xml.sax.saxutils import unescape
 
 from app.config import DATA_DIR
+from app.services.upload_guard import oversize_detail
 
 ATTACH_ROOT = DATA_DIR / "attachments"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024   # 单文件 50MB 上限（会话级附件，非生图资产）
@@ -51,14 +54,22 @@ def _safe_segment(value: str, *, limit: int = 80) -> str:
     return cleaned[:limit] or "unnamed"
 
 
+def _thread_hash(thread_id: str) -> str:
+    """raw thread_id 的 8 位 sha1 前缀：目录唯一按 raw id 定，不依赖安全段折叠。"""
+    return hashlib.sha1((thread_id or "").encode("utf-8", "replace")).hexdigest()[:8]
+
+
 def _thread_dir(thread_id: str) -> Path:
-    return ATTACH_ROOT / _safe_segment(thread_id)
+    # 目录段＝安全段＋__＋raw id 短哈希（2026-11-29 审计 P3-4）：旧布局只按
+    # `_safe_segment` 折叠，不同 raw id 折成同一段会共享目录，`delete_thread`
+    # 一删就是跨会话误删。哈希后即便折叠撞段也互不共享（撞 8 位 hex 前缀可忽略）。
+    return ATTACH_ROOT / f"{_safe_segment(thread_id)}__{_thread_hash(thread_id)}"
 
 
 def save_upload(thread_id: str, filename: str, mime: str, data: bytes) -> dict:
     """落盘附件，返回 {file_id, name, mime, size}（前端与 agent 唯一持有关键）。"""
     if len(data) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"文件过大（{len(data) / 1024 / 1024:.1f}MB），上限 50MB")
+        raise ValueError(oversize_detail(len(data), limit=MAX_UPLOAD_BYTES))
     file_id = uuid.uuid4().hex
     safe_name = _safe_segment(filename, limit=120)
     folder = _thread_dir(thread_id)
@@ -95,19 +106,27 @@ def resolve(file_id: str) -> Path | None:
 
 
 def delete_thread(thread_id: str) -> int:
-    """删除某会话全部附件（B1 连带）。返回删除的文件数。"""
-    folder = _thread_dir(thread_id)
-    if not folder.is_dir():
-        return 0
+    """删除某会话全部附件（B1 连带）。返回删除的文件数。
+
+    目录按 raw id 哈希定位；旧布局目录（纯安全段，哈希前落盘）保留兼容清理——
+    多 id 撞同段的存量目录仍会连删（旧数据无法区分归属），随删除自然消亡。
+    """
     count = 0
-    try:
-        for path in folder.iterdir():
-            if path.is_file():
-                path.unlink(missing_ok=True)
-                count += 1
-        folder.rmdir()
-    except OSError:
-        pass
+    folders = [ATTACH_ROOT / f"{_safe_segment(thread_id)}__{_thread_hash(thread_id)}",
+               ATTACH_ROOT / _safe_segment(thread_id)]  # 旧布局兼容清理
+    seen: set[Path] = set()
+    for folder in folders:
+        if folder in seen or not folder.is_dir():
+            continue
+        seen.add(folder)
+        try:
+            for path in folder.iterdir():
+                if path.is_file():
+                    path.unlink(missing_ok=True)
+                    count += 1
+            folder.rmdir()
+        except OSError:
+            pass
     return count
 
 
@@ -125,7 +144,7 @@ def _extract_docx_xlsx(path: Path) -> str | None:
     """零依赖提取 docx/xlsx 纯文本：两者都是 zip，取 sharedStrings/document.xml 的文本。
 
     docx 文本节点带命名空间前缀（<w:t>），xlsx sharedStrings 是无前缀 <t>；
-    统一用 `(?:\w+:)?t` 匹配两种写法。
+    统一用 `(?:\\w+:)?t` 匹配两种写法。
     """
     import zipfile
     try:

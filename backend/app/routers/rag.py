@@ -271,6 +271,7 @@ class TaggerTagRequest(EmbedAuth):
     id: str
     repo_id: str = "home"
     model: str = ""   # 空＝默认打标器（见 tagger_registry.DEFAULT_ID）
+    keep_active: bool = False   # 批量「新建快照并存」：已有当前版时不顶掉
 
 
 @router.post("/taggers")
@@ -285,7 +286,8 @@ def tag_generation(req: TaggerTagRequest) -> dict[str, object]:
     """按指定打标器对单条资产反推打标（合并进 tags，不动原有）。可插拔，见 tagger_registry。
     打标编排见 services/asset_library.tag_asset_with（2026-10-24 审计中期项下沉）。"""
     try:
-        return asset_library.tag_asset_with(req.id, req.repo_id, req.model, req.embed_cfg())
+        return asset_library.tag_asset_with(req.id, req.repo_id, req.model, req.embed_cfg(),
+                                            keep_active=req.keep_active)
     except asset_library.TaggerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except asset_library.AssetMissing as exc:
@@ -314,6 +316,8 @@ class GbcTagRequest(EmbedAuth):
     vlm_model: str = ""
     vlm_api_key: str = ""
     vlm_proxy: str = ""
+    keep_active: bool = False   # 批量「新建快照并存」：已有当前版时不顶掉
+    reuse_active: bool = False  # 复用资产当前标签跑 GBC：不重新打标、不新建标签快照
 
 
 @router.post("/gbc-tag")
@@ -334,7 +338,7 @@ def gbc_tag(req: GbcTagRequest) -> dict[str, object]:
             req.id, req.repo_id, runtime=runtime,
             vlm_base_url=req.vlm_base_url, vlm_model=req.vlm_model,
             vlm_api_key=req.vlm_api_key, vlm_proxy=req.vlm_proxy, cfg=req.embed_cfg(),
-            tagger=req.tagger,
+            tagger=req.tagger, keep_active=req.keep_active, reuse_active=req.reuse_active,
         )
     except gbc_tagger.GbcUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -392,7 +396,15 @@ def gbc_graph(req: GbcGraphRequest) -> dict[str, object]:
     graph = saved.pop("graph", {})
     saved.pop("moss", None)
     saved.pop("moss_draft", None)
-    return {"ok": True, **saved, "outline": gbc_tagger.outline(graph)}
+    # 残缺检测（2026-11-18）：`compose` 会给 skeleton 每个实体各补一条 item，光看条数永远
+    # 「齐」⇒ 用 layout_gap 找出「其实是 GBC 兜底」的实体。详情页据此自动补生成，
+    # 这样老资产/降级稿不必等用户手动重跑 GBC。
+    from app.services import moss_layout as _moss_layout
+
+    layout = saved.get("moss_layout") or {}
+    gap = (_moss_layout.layout_gap(graph, layout, (saved.get("engine") or {}).get("tags"))
+           if isinstance(layout, dict) and layout.get("layout") else [])
+    return {"ok": True, **saved, "layout_gap": gap, "outline": gbc_tagger.outline(graph)}
 
 
 class MossLayoutRequest(BaseModel):
@@ -402,6 +414,23 @@ class MossLayoutRequest(BaseModel):
     vlm_model: str = ""
     vlm_proxy: str = ""
     hint: str = ""
+
+
+class VlmCapacityRequest(BaseModel):
+    vlm_base_url: str = ""
+    vlm_model: str = ""
+
+
+@router.post("/vlm-capacity")
+def vlm_capacity(req: VlmCapacityRequest) -> dict[str, object]:
+    """本机视觉模型能同时跑几路（批量打标的并发上限，2026-11-18）。
+
+    唯一真源在 `services/vlm_capacity`：云端维持 3；本机按「空闲显存 // 模型体积」算，
+    上限 2，算不出来一律保守取 1——宁可慢，不许几个请求挤同一张卡。
+    """
+    from app.services import vlm_capacity as _vlm_capacity
+
+    return _vlm_capacity.probe(req.vlm_base_url, req.vlm_model)
 
 
 @router.post("/moss-layout")
@@ -436,6 +465,7 @@ class TagTextRequest(EmbedAuth):
     model: str = ""
     label: str = ""
     save_description: bool = True
+    keep_active: bool = False   # 批量「新建快照并存」：已有当前版时不顶掉
 
 
 @router.post("/tag-text")
@@ -450,6 +480,7 @@ def tag_text(req: TagTextRequest) -> dict[str, object]:
         return asset_library.save_tag_text(
             req.id, req.repo_id, text=req.text, model=req.model, label=req.label,
             save_description=req.save_description, cfg=req.embed_cfg(),
+            keep_active=req.keep_active,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -467,6 +498,28 @@ def tag_snapshots(req: TagSnapshotRequest) -> dict[str, object]:
     return rag_store.list_tag_snapshots(req.id, req.repo_id, req.embed_cfg())
 
 
+class TagPreflightRequest(BaseModel):
+    ids: list[str]
+    model: str = ""
+
+
+@router.post("/tag-preflight")
+def tag_preflight(req: TagPreflightRequest) -> dict[str, object]:
+    """批量打标预检：所选资产里哪些已有「同一打标方式」（同 model）的快照。
+
+    快照真源在主表 asset_tag_state，不需要嵌入配置。前端据此弹「跳过已打标 / 全部覆盖」；
+    不同 model 的旧快照＝不同打标方式，重打就是再存一版，不拦。
+    ids 上限 5000（客户端整批无上限会放大 IN 参数面；store 侧另有分片兜底，2026-11-18）。
+    """
+    from app.services import asset_store
+
+    ids = [str(i) for i in req.ids if str(i).strip()]
+    if len(ids) > 5000:
+        raise HTTPException(status_code=400, detail="单次预检最多 5000 个资产，请分批选择。")
+    return {"tagged": asset_store.ids_tagged_with(ids, req.model),
+            "asked": len(ids)}
+
+
 @router.post("/tag-snapshot/activate")
 def tag_snapshot_activate(req: TagSnapshotRequest) -> dict[str, object]:
     """切到某一版标签快照（同步 metadata.tags）。"""
@@ -479,6 +532,49 @@ def tag_snapshot_delete(req: TagSnapshotRequest) -> dict[str, object]:
     """删除某一版标签快照（删当前版时回退到最后一版）。"""
     ok = rag_store.delete_tag_snapshot(req.id, req.repo_id, req.embed_cfg(), req.snapshot_id)
     return {"ok": bool(ok)}
+
+
+# ─── 字段版本（提示词/视觉描述/GBC 场景图，2026-11-18）：编排与值副作用都在
+# asset_library.activate/delete_field_snapshot，端点只做字段白名单与 404 翻译。 ───
+
+_FIELD_VERSION_FIELDS = frozenset({"prompt", "description", "gbc_scene"})
+
+
+class FieldSnapshotRequest(EmbedAuth):
+    id: str
+    repo_id: str = "home"
+    field: str = ""
+    snapshot_id: str = ""
+
+
+@router.post("/asset-snapshots")
+def asset_snapshots(req: TagSnapshotRequest) -> dict[str, object]:
+    """详情页版本 bundle：标签 + 提示词/描述/GBC 场景图四个字段的版本一次带回。"""
+    return asset_library.list_asset_snapshots(req.id, req.repo_id, req.embed_cfg())
+
+
+@router.post("/field-snapshot/activate")
+def field_snapshot_activate(req: FieldSnapshotRequest) -> dict[str, object]:
+    """把某字段切到某一版（字段值跟着走：description 重嵌 / prompt 待补 / gbc 整行还原）。"""
+    if req.field not in _FIELD_VERSION_FIELDS:
+        raise HTTPException(status_code=422, detail=f"未知字段：{req.field}")
+    r = asset_library.activate_field_snapshot(
+        req.id, req.repo_id, req.embed_cfg(), req.field, req.snapshot_id)
+    if r is None:
+        raise HTTPException(status_code=404, detail="资产或版本不存在")
+    return {"ok": True, **r}
+
+
+@router.post("/field-snapshot/delete")
+def field_snapshot_delete(req: FieldSnapshotRequest) -> dict[str, object]:
+    """删某字段的一版快照（删当前版回退最后一版且值跟着走；全删清空字段值）。"""
+    if req.field not in _FIELD_VERSION_FIELDS:
+        raise HTTPException(status_code=422, detail=f"未知字段：{req.field}")
+    r = asset_library.delete_field_snapshot(
+        req.id, req.repo_id, req.embed_cfg(), req.field, req.snapshot_id)
+    if r is None:
+        raise HTTPException(status_code=404, detail="资产或版本不存在")
+    return {"ok": True, **r}
 
 
 class VisualPreferenceRequest(BaseModel):
@@ -526,12 +622,13 @@ class SetGenerationDescriptionRequest(EmbedAuth):
     id: str
     repo_id: str = "home"
     description: str = ""
+    model: str = ""   # 进描述版本快照的 model 槽（vlm 模型名），用于版本下拉展示
 
 
 @router.post("/set-generation-description")
 def set_generation_description(req: SetGenerationDescriptionRequest) -> dict[str, object]:
     ok = rag_store.set_generation_description(
-        req.id, req.repo_id, req.embed_cfg(), req.description,
+        req.id, req.repo_id, req.embed_cfg(), req.description, model=req.model,
     )
     if not ok:
         raise HTTPException(status_code=404, detail="资产不存在或描述为空")
@@ -615,6 +712,28 @@ def prune_generations(req: GenerationsRequest) -> dict[str, object]:
     return {"ok": True, "removed": n}
 
 
+class RepairMediaPathsRequest(GenerationsRequest):
+    dry_run: bool = False
+
+
+@router.post("/repair-media-paths")
+def repair_media_paths(req: RepairMediaPathsRequest) -> dict[str, object]:
+    """校正「少一层 media 类型目录」的历史记录路径（2026-11-29）。
+
+    这类记录（早期错误导入留下，写成 `<作品>/<name>.png`，真实文件在
+    `<作品>/pictures/<name>.png`）会造成两头不一致：清理裂图判「文件还在」一条不删
+    （用户看到「点了没反应」），而 local-view 按原路径直读 404（用户看到「全是裂图」）。
+    这里把记录改对，两端同时恢复；**不删文件、不动提示词/标签**。
+    dry_run=True 只判定不落库（前端先给用户看会改哪些）。
+    """
+    try:
+        scope = req.repo_ids or ([req.repo_id] if req.repo_id else [])
+        return rag_store.repair_stale_media_paths(
+            scope, req.embed_cfg(), dry_run=req.dry_run)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"路径校正失败：{e}")
+
+
 @router.post("/prune-orphan-repos")
 def prune_orphan_repos(req: EmbedAuth) -> dict[str, object]:
     """孤儿仓库清理：把「有记录但不在注册表、也非合成 repo」的仓库也纳入 prune
@@ -647,6 +766,20 @@ def repo_sync_fix(req: RepoSyncRequest) -> dict[str, object]:
     from app.services import repo_sync
 
     return repo_sync.repo_sync_fix(req.output_dir, req.embed_cfg())
+
+
+@router.post("/reindex-assets")
+def reindex_assets() -> dict[str, object]:
+    """按需唤醒文本语义索引补齐（维护菜单「补语义索引」，2026-11-19）。
+
+    此前只有导入回执会 `notify()`：嵌入配置填错时整批失败，worker 进入指数退避
+    （封顶 10 分钟），用户改好配置后既没有入口可点、也不知道要等——只能再导入一个
+    文件来唤醒。本端点只唤醒，不在请求里嵌入（待补真源是主表 `indexed_at=0`）。
+    ⚠ 与「构建视觉索引」是两条链：那条走本地 VL-Embedding 模型编码画面，不读嵌入槽。
+    """
+    from app.services import asset_index_queue
+
+    return {"ok": True, "pending": asset_index_queue.notify()}
 
 
 # ===== P1-3 结构化搜索（FTS5 + asset_tags）＋ P1-2 回收站（2026-10-18） =====
@@ -697,15 +830,16 @@ def import_assets(
     A1111 / EXIF / 视频容器标签）→ 提示词、模型、LoRA 与生成参数；
     单个文件失败不影响其余文件（errors 里带原始文件名与原因）。
 
-    本请求只做「复制 + 主表记录」：语义索引字段随回执立刻交出，向量由后台队列
-    （asset_index_queue）批量补写——嵌入模型不可用或显卡被占满都不再拖慢导入。
+    本请求只做「复制 + 主表记录」：记录写完即标待补索引（`indexed_at=0`），向量由后台
+    worker（asset_index_queue）按主表游标批量补写——嵌入模型不可用或显卡被占满都不再
+    拖慢导入，进程重启也不丢待补批次。
 
     同字节去重（2026-11-16）：目标目录里已有**同名且内容相同**的文件、记录仍在 ⇒ 回执标
     `duplicate=True` 并返回原记录（重拖整个训练集文件夹只补缺的图，不堆 `_2` 副本）。
     ⛔ 异名同字节照常导入（源训练集里 0827 与 0824 就是同图不同号、提示词各不同，
     按字节吞掉会丢一张；2026-11-16 用户报障「0827/1497 遗漏」后定的口径）。
     记录在回收站（删过图/删过文件）时重新导入＝**显式恢复**：清 `deleted_at` 回可见区，
-    回执 `revived=True`、`revived` 单独计数；向量由后台队列按记录原字段补回。
+    回执 `revived=True`、`revived` 单独计数；向量由后台 worker 按主表行补回。
 
     同名 `.txt`（2026-11-16）：**只在本批内**按文件名（不含扩展名、忽略大小写）配对该批媒体，
     非空 txt 作提示词（内嵌提示词留在 `source_meta.generation.embeddedPrompt`），txt 随图存档；
@@ -719,6 +853,11 @@ def import_assets(
     「同名、内容不同」才看 `on_conflict`——`ask` 不导入该文件、回执 `conflicts` 交前端
     弹窗（跳过／覆盖／另存副本／取消），`overwrite` 原位替换（文件/记录/txt/缩略图/向量
     全部以这次拖入的为准），`rename` 追加 `_2/_3`。冲突文件不归组、不排队索引。
+
+    重拖更新（2026-11-20 用户定案）：同名同字节命中已有记录、但本批 txt 非空且与主表
+    提示词不同 ⇒ **仅更新提示词**（写列 + 建一版快照可切回 + 标待补索引 + 磁盘 txt 原位
+    重写），图文件/缩略图/标签/描述不动；回执 `promptUpdated` 单独计数（仍计入 duplicates）。
+    txt 相同/缺失/为空仍静默跳过。⛔ 匹配键保持「同名 + 同字节」，异名同字节不触发更新。
     """
     if (err := repo_meta.works_root_violation(output_dir)):
         raise HTTPException(status_code=400, detail=err)
@@ -751,9 +890,9 @@ def import_assets(
     items: list[dict] = []
     errors: list[dict] = []
     used_stems: set[str] = set()
-    index_records: list[dict] = []
     duplicates = 0
     revived = 0
+    prompt_updated = 0
     sidecar_prompts = 0
     conflicts: list[dict] = []
     # 一次请求内只解析一遍仓库根、只 stat 一遍目标目录：同尺寸才读 sha1，重拖大文件夹几乎零成本
@@ -781,15 +920,15 @@ def import_assets(
                 if result.get("revived"):
                     # 原记录在回收站：重拖同一份文件＝显式恢复，回执里单独计数
                     revived += 1
-                # 同名图已存在（提示词沿用首次导入的值，不重写），不算「txt 没配到图」
+                if result.get("promptUpdated"):
+                    # 图同字节、txt 不同 ⇒ 仅更新了提示词（图没动），单独计数
+                    prompt_updated += 1
+                # 同名图已存在（txt 相同/缺失则提示词沿用首次值），不算「txt 没配到图」
                 if sidecar:
                     used_stems.add(stem)
             elif result.get("promptFromSidecar"):
                 used_stems.add(stem)
                 sidecar_prompts += 1
-            index_fields = result.pop("index", None)
-            if isinstance(index_fields, dict):
-                index_records.append(index_fields)
             items.append(result)
         except ValueError as exc:
             errors.append({"name": name, "error": str(exc)})
@@ -797,8 +936,8 @@ def import_assets(
             errors.append({"name": name, "error": f"导入失败：{exc}"})
         finally:
             upload.file.close()
-    # 向量补写在后台排队：立即回执，不等嵌入模型
-    asset_index_queue.enqueue(target_repo, index_records)
+    # 向量补写在后台排队：立即回执，不等嵌入模型（待补状态已在主表 indexed_at）
+    asset_index_queue.notify()
     grouped = 0
     if group_id and items:
         ids = [str(it["item"]["id"]) for it in items if isinstance(it.get("item"), dict)]
@@ -813,6 +952,7 @@ def import_assets(
         "sidecarMisses": len(set(sidecars) - used_stems),
         "duplicates": duplicates,
         "revived": revived,
+        "promptUpdated": prompt_updated,
         "grouped": grouped,
         "conflicts": conflicts,
     }
@@ -880,11 +1020,17 @@ class SetTagsRequest(EmbedAuth):
 
 @router.post("/set-tags")
 def set_tags(req: SetTagsRequest) -> dict[str, object]:
-    """覆盖某资产条目的标签（手动增删 / AI 打标落库）。"""
+    """覆盖某资产条目的标签（手动增删 / AI 打标落库）。
+
+    手工编辑必须**同步进当前版快照**（2026-11-18 用户实测：只写 tags_json 时，
+    切走版本再切回来，删掉的标签又被快照顶回来）。没有快照的旧库无操作。
+    """
     ok = rag_store.set_doc_tags(req.id, req.repo_id, req.embed_cfg(), req.tags)
     if not ok:
         raise HTTPException(status_code=403, detail="条目不存在或系统条目不可改")
-    return {"ok": True}
+    synced = rag_store.sync_active_snapshot_tags(
+        req.id, req.repo_id, req.embed_cfg(), req.tags)
+    return {"ok": True, "snapshot_synced": bool(synced)}
 
 
 # ───────────── 资产库文件夹 / 组（2026-11-16） ─────────────
@@ -912,12 +1058,13 @@ class AssetGroupNameRequest(BaseModel):
     group_id: str = ""
     name: str = ""
     parent_id: str = ""     # 非空＝建在该组内（组中组，任意层）
+    repo_id: str = ""      # 顶层组的显示归属仓库（空＝资产库根目录；子组由后端继承父组）
 
 
 @router.post("/asset-groups/create")
 def create_asset_group(req: AssetGroupNameRequest) -> dict[str, object]:
     try:
-        return asset_library.create_group(req.name, req.parent_id)
+        return asset_library.create_group(req.name, req.parent_id, req.repo_id)
     except asset_library.GroupMissing as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

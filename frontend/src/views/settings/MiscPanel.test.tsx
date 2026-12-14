@@ -77,6 +77,18 @@ function deleteButtons() {
   return Array.from(container?.querySelectorAll("button[title='删除此人设']") ?? []) as HTMLButtonElement[];
 }
 
+function selects() {
+  return Array.from(container?.querySelectorAll("select") ?? []) as HTMLSelectElement[];
+}
+
+function setSelect(el: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+  act(() => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 function setInput(el: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   act(() => {
@@ -122,5 +134,29 @@ describe("通用面板 · 用户人设", () => {
     await mount("paths", { userPersonas: [{ id: "p-a", name: "甲", content: "" }], activeUserPersonaId: "p-a" });
     expect(text()).not.toContain("用户人设");
     expect(nameInputs()).toHaveLength(0);
+  });
+});
+
+describe("通用面板 · 语言（首行，2026-11-29）", () => {
+  it("语言节渲染在面板最前；选项来自 store 单一清单；选择写回 draft.uiLang", async () => {
+    await mount("misc");
+    const firstSection = container!.querySelector(".settings-section")!;
+    expect(firstSection.querySelector("h4")?.textContent).toBe("语言");
+    const langSelect = selects()[0];
+    expect(Array.from(langSelect.options).map((o) => o.value)).toEqual(["zh", "en", "ja", "ko"]);
+    expect(langSelect.value).toBe("zh"); // 缺省中文
+    setSelect(langSelect, "ja");
+    expect(current.uiLang).toBe("ja");
+  });
+
+  it("生成语言行：缺省跟随界面语言，显式选择写回 draft.genLang", async () => {
+    await mount("misc");
+    const genSelect = selects()[1]; // selects()[0] = 界面语言，[1] = 生成语言
+    expect(Array.from(genSelect.options).map((o) => o.value)).toEqual(["follow", "zh", "en", "ja", "ko"]);
+    expect(genSelect.value).toBe("follow");
+    setSelect(genSelect, "en");
+    expect(current.genLang).toBe("en");
+    setSelect(genSelect, "follow");
+    expect(current.genLang).toBe("follow");
   });
 });

@@ -35,9 +35,16 @@ def _pc_configured_models(ctx: CtxLike) -> set:
 def _pc_approval_word(text: str) -> str | None:
     """审批词直通车判定：整条消息恰为审批/取消词之一时返回归一化小写词，否则 None。
 
-    逐字自 `plan_compiler_node` 搬移（含 `flags=re.IGNORECASE` 与 `group(1).lower()`）。
+    ⚠ **2026-11-29 审计 R4 O-1：词表已收窄（不再"逐字搬移"）**。原表含 `ok`/`好`，
+    而它们是中文对话里最常用的**应答词**（「好」「知道了」）——用户随口一句就等于
+    批准了队列里最近一个待批计划。现在只认**明确的批准动词**：
+    `批准/同意/执行/确认/approve/cancel/取消/撤销`；`ok`/`好` 已移除。
+
+    仅收窄词表还不够（`确认` 仍可能出现在「确认一下这个设定」这类句中），故真正的
+    闸门在 `_pc_approval_word_reply`：**必须存在待批计划才走直通车**，否则本判定
+    返回的 None/词一律交回正常对话流程（见该函数 docstring）。
     """
-    m = re.match(r"^\s*(批准|同意|执行|确认|approve|ok|好|取消|cancel|撤销)\s*$",
+    m = re.match(r"^\s*(批准|同意|执行|确认|approve|cancel|取消|撤销)\s*$",
                  text, flags=re.IGNORECASE)
     if not m:
         return None
@@ -374,6 +381,7 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
             "messages": msgs, "steps": steps,
             "lease_id": lease["id"], "pending_tool": "",
             "output_dir": output_dir, "repo_id": repo_id, "thread_id": thread_id,
+            "invoked_skill": ctx.get("_invoked_skill"),
         })
 
     _resume_full: dict | None = None
@@ -381,6 +389,9 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
     if _cpf is not None:
         _resume_full = {"messages": list(_cpf.get("messages") or []),
                         "steps": list(_cpf.get("steps") or [])}
+        # 续跑沿用断点里的技能标记（本轮无斜杠时），保证能力面解锁与断点 manifest 一致。
+        if not ctx.get("_invoked_skill") and _cpf.get("invoked_skill"):
+            ctx["_invoked_skill"] = _cpf.get("invoked_skill")
     # 2026-09-09 harness 自动化：step_limit/error 中断后自动续跑（上限 2 次），
     # 用户发一次指令即可跑完（条目数闸门在 fabric_loop 内保证未达标不 done）。
     outcome: Any = None
@@ -422,6 +433,13 @@ def _pc_ask_recipe_offer(ctx: CtxLike, *, output_dir: str, trace: list, intent_t
         return None
     from app.services import recipe_match, recipe_offer_store
     if recipe_match.is_solidifiable(judge_text):
+        # 2026-12-04：先查现成 skills——已有技能覆盖的场景不该问「要不要固化流程」，
+        # 更不该让用户以为要「自己造一条」（命中即当作流程已固化，与斜杠调用同处理）。
+        _skill_hit = recipe_match.match_skill(intent_text or judge_text)
+        if _skill_hit is not None:
+            run_trace.emit(ctx, "skill.matched_for_offer", skill=_skill_hit["skill"],
+                           status="skip_offer")
+            return None
         _offer_hit, _offer_score = recipe_match.similar_recipe(judge_text)
         if _offer_hit is not None:
             # 清单里已有同类 → 不问，改判能不能硬重放。
@@ -446,32 +464,36 @@ def _pc_ask_recipe_offer(ctx: CtxLike, *, output_dir: str, trace: list, intent_t
                 run_trace.emit(ctx, "recipe.offer", status="asked", fingerprint=_offer_fp)
                 return {
                     "result_text": (
-                        "这次任务在已固化的流程清单里没有同类。要不要为它固化成一条"
-                        "可复用流程？以后同类请求可以整条重放、省 token。\n\n"
-                        "- 回复「要」→ 现在照常执行，跑完把这次的步骤固化成流程；\n"
-                        "- 回复「直接跑」→ 照常执行、不固化（默认）。"),
-                    "trace": trace + ["🧩 询问是否固化流程"]}
+                        "这次任务在已有的 skills 里没有匹配项。要不要把这次的做法"
+                        "保存成一个新的 skill？以后同类请求可以直接调用它。\n\n"
+                        "- 回复「要」→ 现在照常执行，跑完把这次的步骤保存成 skill；\n"
+                        "- 回复「直接跑」→ 照常执行、不保存（默认）。"),
+                    "trace": trace + ["🧩 询问是否保存为新 skill"]}
     return None
 
 def _pc_approval_word_reply(ctx: CtxLike, text: str, output_dir: str, trace: list) -> dict | None:
     """审批词直通车：消息恰为审批/取消词时直接审批或取消最近的 awaiting_approval 计划。
 
     返回节点结果 dict；不是审批词则返回 None（调用方继续后续分派）。
-    ⚠ 无待审批计划时先探 approval 自由循环 checkpoint（2026-09-06 断点续跑），
-    再回「当前没有待审批的计划。」
-    逐字自 `plan_compiler_node` 搬移（判定逻辑与文案字面值零改动）。
+
+    **O-1 收窄（2026-11-29 审计 R4，用户定案：方案 1+2 组合）**：
+    - 方案 1：词表删掉软词 `ok`/`好`（见 `_pc_approval_word`）；
+    - 方案 2：**必须有待批对象才走直通车**。原实现的语义是「只要用户说了审批词就
+      处理」，于是「好」「确认」这类日常应答会被当成批准；现在先查两条真实待批来源
+      （计划任务 `awaiting_approval` 与自由循环 checkpoint），**两条都空 ⇒ 返回 None，
+      把这句话交回正常对话流程**——它就不再可能是"误批"。
+    - 保留 2026-09-02 的原始修复：存在待批计划时发「批准」仍直接审批、不再编译新计划
+      （当时的实锤是「用户发『批准』被当成新任务编译，上下文断档」）。
+    - 两条待批来源都空时，仍回一句「当前没有待审批的计划。」是**旧行为**；现在改为
+      `return None` 让它走正常对话——「好」在没有待批时本来就该是一条普通回复。
     """
     _word = _pc_approval_word(text)
-    if _word:
-        from app.services import plan_tasks as _pt
-        _pending = [t for t in _pt.list_tasks(output_dir=output_dir, limit=10)
-                    if t["status"] == "awaiting_approval"]
-        if not _pending:
-            # 无待审批计划时，看 approval 自由循环 checkpoint（2026-09-06 断点续跑）
-            _fabric = _fabric_approval_word(_word, ctx, output_dir, trace)
-            if _fabric is not None:
-                return _fabric
-            return {"result_text": "当前没有待审批的计划。", "trace": trace}
+    if not _word:
+        return None
+    from app.services import plan_tasks as _pt
+    _pending = [t for t in _pt.list_tasks(output_dir=output_dir, limit=10)
+                if t["status"] == "awaiting_approval"]
+    if _pending:
         _task = _pending[0]
         if _word in ("取消", "cancel", "撤销"):
             _pt.cancel_task(_task["id"])
@@ -479,6 +501,11 @@ def _pc_approval_word_reply(ctx: CtxLike, text: str, output_dir: str, trace: lis
         _pt.approve_task(_task["id"])
         return {"result_text": f"已批准计划：{_task['intent'][:120]}\n执行器继续执行，"
                                f"进度见后台活动面板。", "trace": trace}
+    # 没有计划级待批：看 approval 自由循环 checkpoint（2026-09-06 断点续跑）。
+    _fabric = _fabric_approval_word(_word, ctx, output_dir, trace)
+    if _fabric is not None:
+        return _fabric
+    # 两条待批来源都空 ⇒ 这不是一次审批动作，交回正常对话（O-1 方案 2 的核心）。
     return None
 
 def plan_compiler_node(state: AgentState) -> dict:
@@ -529,9 +556,22 @@ def plan_compiler_node(state: AgentState) -> dict:
         # 答复轮：本轮原文只是「要 / 直接跑」，真正的任务文本在询问记录里。
         intent_text = _offer_recovered["intent"]
         text = intent_text
+    # 技能斜杠调用（2026-11-17）：supervisor 已命中并置 ctx["_invoked_skill"]。本轮原文
+    # 是 `/技能名 任务`，真正的任务输入是 rest——拿 rest 当 intent（沿用固化询问答复的
+    # 局部变量替换 precedent，不改 ctx.message）。技能全文由 _fabric_knowledge_history
+    # 预装载、声明工具由 _fabric_run_args 解锁，二者都读 ctx 标记。
+    _invoked = ctx.get("_invoked_skill")
+    if _invoked:
+        _rest = str(_invoked.get("rest") or "").strip()
+        if _rest:
+            intent_text = _rest
+            text = _rest
+        # 显式调用既有技能＝流程已固化，不再问「要不要固化」（问与不问结果一样＝噪声）。
+        ctx["_suppress_recipe"] = True
     _fabric_judge = _pc_judge_text(intent_text, ctx.get("history"))
     # ── 事前固化询问（2026-09-10）：值得固化且清单无同类时先问一句（详见接缝 docstring）
-    _offer_reply = _pc_ask_recipe_offer(
+    # 技能调用轮跳过询问（上面已 suppress）。
+    _offer_reply = None if _invoked else _pc_ask_recipe_offer(
         ctx, output_dir=output_dir, trace=trace, intent_text=intent_text,
         judge_text=_fabric_judge, recovered=_offer_recovered)
     if _offer_reply is not None:
@@ -543,8 +583,9 @@ def plan_compiler_node(state: AgentState) -> dict:
         return _full_reply
     _pc_register_delegation(ctx, intent_text=intent_text, judge_text=_fabric_judge,
                             output_dir=output_dir)
-    if plan_compiler.is_doc_delegation_intent(_fabric_judge):
-        # approval 内容生成型：自由循环断点审批（读文件/写条目/落盘逐个确认）
+    if _invoked or plan_compiler.is_doc_delegation_intent(_fabric_judge):
+        # approval 内容生成型：自由循环断点审批（读文件/写条目/落盘逐个确认）。
+        # 技能斜杠调用同样走此循环（技能＝内容生成型固化流程），不依赖交付强命令命中。
         return _run_fabric_content_loop(ctx, state, intent_text=intent_text,
                                         judge_text=_fabric_judge, text=text,
                                         trace=trace, output_dir=output_dir,

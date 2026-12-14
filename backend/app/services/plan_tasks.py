@@ -139,7 +139,7 @@ def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
                 # 采集自动链接 submit 产出（模型经常漏写 inputs_from）
                 step.inputs_from = [f"{sid}.submit_result" for sid in submit_ids]
     errors = plan_validator.validate(
-        plan, capabilities=capability_registry.all_capabilities(),
+        plan, capabilities=capability_registry.runtime_capabilities(),
         configured_models=configured_models, allowed_prefix=output_dir)
     if errors:
         raise ValueError("计划未通过校验：\n- " + "\n- ".join(errors))
@@ -429,7 +429,7 @@ def solidify_steps(*, intent: str, steps: list[dict], output_dir: str,
         approval_required=sorted({s.operation for s in solid
                                   if _step_level(s.operation) in ("durable", "expensive")}))
     errors = plan_validator.validate(
-        plan, capabilities=capability_registry.all_capabilities(), allowed_prefix=output_dir)
+        plan, capabilities=capability_registry.runtime_capabilities(), allowed_prefix=output_dir)
     if errors:
         raise ValueError("固化计划未通过校验：\n- " + "\n- ".join(errors))
     recipes = _load_recipes()

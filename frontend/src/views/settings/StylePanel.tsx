@@ -49,7 +49,9 @@ export function StylePanel({ draft, setDraft }: PanelProps) {
   }, []);
 
   // 进面板即拉取：内置全文要能直接看到，不能等点击
-  useEffect(() => { void reload(); }, [reload]);
+  // 生成/界面语言变化 ⇒ builtin 投影随 user_state 语言重取（2026-11-29）
+  const langKey = draft.uiLang + "/" + (draft.genLang ?? "follow");
+  useEffect(() => { void reload(); }, [reload, langKey]);
 
   const legacy = (draft.stylePresets || []).length;
 

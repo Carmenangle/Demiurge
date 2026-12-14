@@ -11,6 +11,8 @@ from typing import cast
 
 from PIL import Image
 
+from app.services import image_guard  # noqa: F401 — 解码像素上限属主，import 即生效
+
 MAX_COLORS = 256
 
 # 降位档位：名字 -> 每通道保留位数。RGB565 是 GBA/复古屏的常见格式，

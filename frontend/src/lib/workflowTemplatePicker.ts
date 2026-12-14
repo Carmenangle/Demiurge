@@ -43,6 +43,26 @@ export function filterWorkflowTemplates(templates: Template[], query: string, re
   };
 }
 
+// /w 对话框右上角「刷新」的可测内核：只认本次 fetch 的结果，失败保留旧列表（可重试），
+// 成功才把新列表交回调用方。UI 只负责把 ok 反映成提示，不改列表真源。
+// fetcher 与 commit 都注入，避免为测一个按钮去渲染整个 ChatView。
+export async function templateRefreshState(
+  fetcher: () => Promise<{ items: Template[] }>,
+  current: Template[],
+  commit: (next: Template[]) => void,
+): Promise<{ ok: boolean }> {
+  try {
+    const result = await fetcher();
+    if (!Array.isArray(result?.items)) return { ok: false };
+    commit(result.items);
+    return { ok: true };
+  } catch {
+    // 拉取失败：原样写回 current（=保留旧列表），用户可再点一次刷新
+    commit(current);
+    return { ok: false };
+  }
+}
+
 export function useWorkflowTemplatePicker(templates: Template[], storage: StorageLike = localStorage) {
   const [query, setQuery] = useState("");
   const [recentIds, setRecentIds] = useState<string[]>(() => loadRecentTemplateIds(storage));

@@ -24,6 +24,7 @@ def _reset_state():
         "_owned": False, "_restarting": False, "_restart_times": [],
         "_gave_up": False, "_gave_up_reason": "", "_last_error": "",
         "_autostart_error": "", "_recovered_at": 0.0, "_restart_ok_at": 0.0,
+        "_shutdown": False,
     }.items():
         setattr(cw, name, value)
     yield
@@ -208,3 +209,51 @@ def test_activity_feed投影看门狗条目():
 
 def test_healthy时活动面板无看门狗条目():
     assert [i for i in activity_feed.snapshot() if i.get("kind") == "comfy_watchdog"] == []
+
+
+# ---------------------------------------------------------------------------
+# 应用退出：看门狗必须停手，不得把刚关掉的 ComfyUI 重新点亮（2026-11-30）
+# ---------------------------------------------------------------------------
+
+def test_关闭项目后看门狗不再重启ComfyUI(monkeypatch):
+    """用户实锤：「现在关闭项目 comfyui 怎么没有一起关闭」。
+
+    根因链条：退出时 `comfy_launcher.stop()` 之后 is_managed() 为假、端口变空，
+    但看门狗 `_owned` 仍为真 ⇒ 15 秒内判定「托管进程死亡」并**重新拉起**。
+    所以 stop_watchdog() 必须先置 _shutdown，让 _tick/_attempt_restart 全部短路。
+    """
+    calls = _fake_env(monkeypatch, managed=False, up=False)
+    cw.note_owned()                 # 曾经托管过（这是会触发重启的前提）
+
+    cw.stop_watchdog()
+    cw._tick()
+
+    assert calls == [], "退出后看门狗不得再拉起 ComfyUI"
+
+
+def test_关闭项目后已在飞行中的重启尝试也不执行(monkeypatch):
+    """_run 是独立线程，可能在 _shutdown 置位后才被调度到——它也必须检查一次。"""
+    calls = _fake_env(monkeypatch, managed=False, up=False)
+    cw.note_owned()
+
+    # 直接调 _attempt_restart：_shutdown 已置位时应立即返回，不排线程
+    cw.stop_watchdog()
+    cw._attempt_restart("C:/ComfyUI", "http://127.0.0.1:8188", "py")
+    time.sleep(0.2)                 # 给假想线程一点时间（若真被拉起）
+
+    assert calls == [], "退出中不得排入重启任务"
+
+
+def test_未关闭时看门狗仍会自愈_对照证明断言不是永假(monkeypatch):
+    """反向对照：没有 stop_watchdog() 时，同样的环境应该会重启。
+
+    没有这条，前两条可能因为「环境本来就不重启」而假通过。
+    """
+    calls = _fake_env(monkeypatch, managed=False, up=False)
+    cw.note_owned()
+    # 不调 stop_watchdog
+
+    cw._tick()
+    time.sleep(0.2)
+
+    assert calls, "未退出时，托管进程死亡应触发重启（证明环境有效）"

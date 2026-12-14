@@ -11,6 +11,8 @@ from app.services.image_prompt_profile_templates import (
 )
 from app.services.image_prompt_profiles._base import (
     _ANIMA_ACTION_RE,
+    _FP_HAND_REACH_TAG,
+    _FP_LIMB_ENTRY_TAG,
     _REFUSAL_RE,
     _concrete_scene_facts,
     _contract_subject_genders,
@@ -301,6 +303,51 @@ def _anima_scene_fact_errors(prompt: str, scene: Mapping[str, object]) -> list[s
     if unsupported_mule_action and not source_mule_action:
         errors.append("正文没有拍打骡子的动作，禁止凭空添加该动作")
     return errors
+
+
+# ②（2026-11-17 用户定案「图片是定格静态一帧」「①+②都落」）：【定格·静态一帧】禁表原先
+# 只写在 system 提示词里、从未被代码消费（AGENTS.md「约束不能只写提示词，禁表必须被代码消费」）。
+# 本闸把**时间推进／动作过程序列**这一封闭语言类落成代码判据：begins to / then / gradually 等
+# 明确「开始／先后／渐变」标记 ⇒ 不是单一瞬间的定格 ⇒ 判红，引导重写成既成静止结果句。
+# ⚠ 只认**明确时间推进**封闭类，不认单个冻结动作（turning／pushing／reaching 是合法的单
+#   instant 激烈动作定格，允许运动模糊／冲击线，且有既有锁）；也不认 as／while／when／before／
+#   after 这类**可表 simultaneity／空间**的从属连词（避免误伤「turning and pushing」同现）。
+# ⚠ 开放域散文「过程→结果」的深度改写交 LLM 重写（allow_repair=True），不在这里逐词改写
+#   （枚举词表改开放域散文会伤语法／语义，违反泛化口径）；生产逐镜链 allow_repair=False 时
+#   由 ①（with_frame_focus 结果瞬间收敛）在**输入侧**预防。
+# ⚠ 挂 scene 层（generate 里与 _anima_scene_fact_errors 并列），⛔ 不进 _errors／_body_errors
+#   ⇒ allow_repair=False 时 kept_content／patched 保留真实内容、不掉词表兜底。
+_TEMPORAL_PROGRESSION_RE = re.compile(
+    r"\b(?:begins?|starts?|continues?)\s+to\b"
+    r"|\b(?:is|are)\s+(?:about|going)\s+to\b"
+    r"|\babout\s+to\b"
+    r"|\bthen\b"
+    r"|\bnext\b(?!\s+to\b)"
+    r"|\b(?:finally|meanwhile|afterwards?|subsequently|gradually|slowly|progressively|suddenly)\b"
+    r"|\bas\s+soon\s+as\b",
+    re.I,
+)
+
+
+def _temporal_process_errors(prompt: str, scene: Mapping[str, object]) -> list[str]:
+    """定格闸：成稿写成时间推进／动作过程序列 ⇒ 判红（禁表被代码消费，不只写提示词）。
+
+    豁免第一人称肢体入画位置 tag（`entering from the lower frame edge` /
+    `viewer's own hand reaching out`）——那是**进入位置／归属**，不是叙事过程
+    （用户 2026-11-17：入画是位置概念；第一人称手入画 tag 应叫肢体入画 tag）。
+    """
+    text = str(prompt or "")
+    if not text.strip():
+        return []
+    if str(scene.get("viewpoint") or "").strip() == "first_person":
+        for fp_tag in (_FP_LIMB_ENTRY_TAG, _FP_HAND_REACH_TAG):
+            text = text.replace(fp_tag, " ")
+    if _TEMPORAL_PROGRESSION_RE.search(text):
+        return [
+            "图片提示词必须是单一瞬间的定格静态一帧，不得写时间推进或动作过程序列"
+            "（begins to/then/gradually 等）；改写成这一秒既成静止结果句（stands/sits/lies/rests）"
+        ]
+    return []
 
 
 def _anima_content_description(

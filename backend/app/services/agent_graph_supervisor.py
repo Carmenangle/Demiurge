@@ -220,6 +220,21 @@ def supervisor_node(state: AgentState) -> dict:
                        forced=True, recipe_offer=True)
         trace = state.get("trace", []) + ["🧭 主管分派 → 智能编造计划（固化询问答复）"]
         return {"route": "plan", "trace": trace}
+    # 技能斜杠调用（2026-11-17）：`/技能名 + 任务内容` → 零 LLM 确定性装载，直达智能编造。
+    # 像其他 harness 一样显式调用固化技能/技能扩展：命中才强制路由（标记进 ctx，由
+    # plan 节点预装载全文+解锁工具），未命中/歧义放行原文交常规路由（不吞路径样文本）。
+    # 三轴判别同委派：对象＝技能（资产/作品态生产者）、规模＝多步固化流程、时点＝审批后
+    # 后台执行卡形式回复 ⇒ plan；误判方向＝命中是安全失败（不批准不执行），模糊不改默认。
+    # 放在 edit 分支前：与固化询问答复同理，edit 模式的制作类强命令也放行 plan。
+    from app.services import skill_invocation
+    _invoked = skill_invocation.resolve(intent_text)
+    if _invoked is not None and _route_available("plan", has_images, ctx):
+        ctx["_invoked_skill"] = _invoked
+        run_trace.emit(ctx, "agent.completed", agent="supervisor", route="plan",
+                       forced=True, skill_invoked=str(_invoked.get("label") or ""))
+        trace = state.get("trace", []) + [
+            f"🧭 主管分派 → 智能编造计划（技能调用：{_invoked.get('label')}）"]
+        return {"route": "plan", "trace": trace}
     if ctx.get("workspace_mode") == "edit":
         # 老项目遗留边界修复（2026-09-05）：编辑模式原强制直达受限编辑 Agent，
         # 导致「制作合集卡/角色卡/世界书」等委派强命令被只读拦截。制作类强命令

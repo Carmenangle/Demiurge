@@ -14,12 +14,13 @@
 //      的次数与顺序逐字保留；`IllustrationSubmit` 参数合同留在 useChatSession.ts（跨层契约，勿迁）。
 
 import { useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import type { ChatMessage, RegenerationSnapshot } from "../types/chat";
+import type { AiImageRegeneration, ChatMessage, RegenerationSnapshot } from "../types/chat";
 import type { Repo } from "../stores/repos";
 import type { useSettings } from "../stores/settings";
 import { activeUserPersona } from "../stores/settings";
 import type { Template } from "../api/workflows";
 import type { Model, IllustrationSubmit } from "./useChatSession";
+import type { ImageQuality } from "./viewRouting";
 import {
   submitWorkflow, interruptComfy, uploadImage, localViewUrl, viewUrl,
   moveComfyOutputToInput, uploadRemoteImageToInput, mergeAudio,
@@ -28,7 +29,7 @@ import { ensureComfyReady } from "./comfyReadiness";
 import { listLoras } from "../api/loras";
 import {
   saveSnapshot, claimIllustrationSubmission, genFramePrompts, genProfilePrompt,
-  reportIllustrationSubmission, reportIllustrationStage,
+  reportIllustrationSubmission, reportIllustrationStage, regenerateImage, generateVideo,
 } from "../api/ai";
 import {
   ensureAnimaIllustrationStyle, latentSizeFor,
@@ -41,7 +42,8 @@ import {
   isSegmentBridgeEvent, resolveVideoMode, resolveVideoTemplateChoice, resolveVideoDuration,
   resolveBaseImageSource, imagePixelSizeFromBlob, alignSizeForVideoNode,
   planFirstlastFrameTasks, firstlastFrameValues,
-  planFirstlastReferenceImages,
+  planFirstlastReferenceImages, planShotReferenceImages, planShotImageReferenceInputs, trimShotRoleReferencePrompt,
+  imageTemplateCapabilities,
   firstlastSlotLayout, transitionVideoValues, illustrationRequestMedia,
 } from "./illustrationMedia";
 import {
@@ -66,6 +68,14 @@ export interface IllustrationChainDeps {
   promptProfile: ReturnType<typeof normalizePromptProfile>;
   characterBaseImages: ReturnType<typeof illustrationRequestMedia>["characterBaseImages"];
   chat: Model;
+  // 第 134 刀：槽级通道分流用的云端模型（真源＝ChatView 已解析的当前档，不在此重解析）
+  genModel: Model;
+  videoModel?: Model;
+  embedModel: Model;
+  // 云端出图宽高/质量档：真源＝底部生成偏好（`resolveImageSize` 已按模型能力收敛），
+  // ⛔ 不用 ComfyUI 的 latentSize——那是 SD latent 尺寸，云端模型多数只收自己的档。
+  size: string;
+  imageQuality: ImageQuality;
   modelProxies: { chatProxyUrl: string; genProxyUrl: string; videoProxyUrl: string; embedProxyUrl: string };
   effectivePersona: NonNullable<ReturnType<typeof activeUserPersona>>;
   messagesRef: MutableRefObject<ChatMessage[]>;
@@ -135,7 +145,7 @@ export async function waitForSlotMedia(
 
 export function useIllustrationChain({
   settings, templates, repo, threadId, cardNames, promptProfile, characterBaseImages,
-  chat, modelProxies, effectivePersona, messagesRef, setMessages,
+  chat, genModel, videoModel, embedModel, size, imageQuality, modelProxies, effectivePersona, messagesRef, setMessages,
   pollResult, discardFailedIllustration,
 }: IllustrationChainDeps) {
   // 剧情高潮点异步出图/出视频：后端发来 booru 提示词 + motion 动态强度，按本作品预设组 values 提交 ComfyUI，
@@ -158,6 +168,9 @@ export function useIllustrationChain({
     videoDialogue,
     shotSequenceId = "", shotIndex = 0, shotTotal = 0, shotType,
     shotDurationS = 0, imageKey = "", incomingShotIndex, incomingShotType,
+    imageChannel, videoChannel, shotReferenceForm, shotReferenceFormSource,
+    shotSceneReference, shotImageReferences = [], shotCharacterReferences = [],
+    shotCharacterRefs = [], shotMissingCharacterRefs = [],
   } = input;
   // 2026-10-18 试跑成稿直送（用户定案）：快照带成稿 ⇒ 本次是「用成稿跑图」——
   // 逐字采用、跳过编译链，且**绕过试跑闸**（显式点「重新生成」优先于批量开关；
@@ -186,6 +199,10 @@ export function useIllustrationChain({
       // 2026-11-09 分镜序列字段随快照带走 ⇒ 视频槽「重新生成」仍认同一镜。
       shotSequenceId, shotIndex, shotTotal, shotType, shotDurationS, imageKey,
       incomingShotIndex, incomingShotType,
+      // 第 134 刀：通道随快照带走 ⇒「重新生成」仍走用户选的那条通道，不被悄悄切回 ComfyUI。
+      imageChannel, videoChannel,
+      shotReferenceForm, shotReferenceFormSource, shotSceneReference,
+      shotImageReferences, shotCharacterReferences, shotCharacterRefs, shotMissingCharacterRefs,
     };
     const failSlot = (stage: string, error: string) =>
       discardFailedIllustration(messageId, slotId, stage, error, "", retrySnapshot);
@@ -273,25 +290,72 @@ export function useIllustrationChain({
     // `isSegmentBridge` 只在**自动那次提交**为真：递归提交视频时 videoPrompt 已带上转场成稿，
     // 判据自然失效 ⇒ 不会给自己再套一层链。
     const bridgeVideoChain = isSegmentBridge;
+    // 全局分镜：锚点那次提交只出图，视频由 `video_only` 递归（本镜/进入运镜）提交。
+    // 试跑时图片槽立即失败、递归永远到不了 ⇒ 视频柱一次都不出现。这里把「本镜带视频
+    // 提示词」也纳入试跑视频槽的建立条件（2026-11-23 用户实锤：试跑只有图片栏）。
+    const shotVideoChain = useVideo && videoMode === "shots" && !videoOnly
+      && !!videoPrompt;
+    const trialVideoChain = climaxVideoChain || bridgeVideoChain || shotVideoChain;
     // shots：锚点那次提交只出图；只有 videoOnly 递归（本镜/进入运镜）才提交视频模板。
+    // 第 139 刀：image_mode 是后端逐镜下发的能力合同（第 134 刀）——非 videoOnly 且
+    // image_mode=text2img 必须按图提交。否则旧分镜图槽 retryArgs 缺 shotSequenceId 时
+    // （存档恢复/重试快照），一绑视频模板整批塌缩成主视频提交，拿旧图当首帧上传 400。
+    const isText2imgShot = sceneSpec?.image_mode === "text2img";
     const mainIsVideo = useVideo && (
-      videoOnly || (!isShotSequence && !isSegmentBridge && !climaxVideoChain)
+      videoOnly || (!isShotSequence && !isSegmentBridge && !climaxVideoChain && !isText2imgShot)
     );
     if (mainIsVideo) {
       // 建槽（illustrate_request）时还不知道本次出图还是出视频 ⇒ 楼层文案此前一律写「插画」，
       // 视频槽生成中/失败显示「插画生成中…／插画生成失败」（2026-10-31 实锤）。决策落定即标注。
       setMessages((current) => markMediaSlotKind(current, messageId, slotId, "video"));
     }
-    const chosenId = mainIsVideo ? videoTemplateChoice.id : imageTemplateChoice.id;
-    if (!chosenId) {
-      failSlot("configuration", "当前图/视频模式没有配置工作流模板");
-      return;
+    // 第 134 刀：本次提交走云端还是 ComfyUI。真源＝后端逐镜标记（用户显式关槽），
+    // 缺省＝ComfyUI ⇒ 下方所有既有段落逐字节不变。云端路径不碰 ComfyUI（不上传、不探活）。
+    const cloudChannel = (mainIsVideo ? videoChannel : imageChannel) === "cloud";
+    let chosenId = cloudChannel ? "" : (mainIsVideo ? videoTemplateChoice.id : imageTemplateChoice.id);
+    let tpl = chosenId ? templates.find((t) => t.id === chosenId) : undefined;
+    if (!cloudChannel) {
+      if (!chosenId) {
+        failSlot("configuration", "当前图/视频模式没有配置工作流模板");
+        return;
+      }
+      if (!tpl) {
+        failSlot("configuration", "已保存的工作流模板不存在，请重新选择模板");
+        return;
+      }
     }
-    const tpl = templates.find((t) => t.id === chosenId);
-    if (!tpl) {
-      failSlot("configuration", "已保存的工作流模板不存在，请重新选择模板");
-      return;
+    const requestedReferenceImage = !mainIsVideo && shotReferenceForm === "cloud"
+      && sceneSpec?.image_mode === "img2img";
+    let referenceImageMode = requestedReferenceImage && !!shotSceneReference?.image_path;
+    if (requestedReferenceImage && !referenceImageMode) {
+      console.warn("[auto-illustration] 本镜场景参考图未就绪，图片阶段回落文生图", slotId);
     }
+    if (referenceImageMode && !cloudChannel && tpl
+      && !imageTemplateCapabilities(tpl).some((capability) => capability === "img2img" || capability === "reference")) {
+      console.warn("[auto-illustration] 图片模板没有 img2img/reference 槽，参考物料不提交", chosenId);
+      const referenceFallback = resolveIllustrationTemplateId(preset, { ...sceneSpec, image_mode: "reference" });
+      const referenceTemplate = templates.find((t) => t.id === referenceFallback.id);
+      if (referenceTemplate && imageTemplateCapabilities(referenceTemplate).includes("reference")) {
+        chosenId = referenceTemplate.id;
+        tpl = referenceTemplate;
+      } else {
+        const fallback = resolveIllustrationTemplateId(preset, { ...sceneSpec, image_mode: "text2img" });
+        chosenId = fallback.id;
+        const fallbackTemplate = templates.find((t) => t.id === chosenId);
+        if (!fallbackTemplate) {
+          failSlot("configuration", "图片模板不支持 img2img/reference，且没有可回落的文生图模板");
+          return;
+        }
+        tpl = fallbackTemplate;
+        referenceImageMode = false;
+      }
+    }
+    const exposed = tpl?.exposed || [];
+    const imageTemplateUsesImg2img = imageTemplateCapabilities(tpl).includes("img2img");
+    const imageReferenceMaterials = (shotCharacterReferences.length
+      ? shotCharacterReferences
+      : shotImageReferences.filter((material) => material.kind === "character"))
+      .filter((material) => material.status !== "failed" && !!material.image_path);
     // 地址簿按模态解析到具体机台（未配路由时与 settings.comfyuiUrl 同值）：
     // 帧任务/尾帧图都是图片模板 ⇒ 图片机台；主提交与转场沿用主模板所属模态。
     // 多机台池（2026-11-09）：图片/视频各自从池里选当前队列最短的一台；
@@ -308,6 +372,15 @@ export function useIllustrationChain({
     );
     const workflowMedia = illustrationWorkflowMedia(preset, resolvedActors, cardNames);
     const { loras, loraName, loraWeight, baseImage, referenceImages: workflowReferenceImages, characterLora } = workflowMedia;
+    const shotText2img = isShotSequence && !mainIsVideo && sceneSpec?.image_mode === "text2img";
+    const shotImageInputs = planShotImageReferenceInputs(
+      shotSceneReference?.image_path || "",
+      imageReferenceMaterials.map((material) => material.image_path),
+      imageTemplateUsesImg2img,
+    );
+    let imageReferencesForUse = referenceImageMode
+      ? shotImageInputs.referenceImages
+      : shotText2img ? [] : workflowReferenceImages;
     // 角色 LoRA 生图：主角名 = 首个配置了角色 LoRA 的在场角色（后端据此做
     // 「角色_轮次_序号」可读命名；非角色 LoRA/兜底风格留空 → 时间戳命名）
     const characterLoraActor = characterLora
@@ -336,11 +409,13 @@ export function useIllustrationChain({
           sourceMessageId: messageId, sourceSlotId: videoBaseSlotId,
         }
       : useVideo && mainIsVideo
-        ? resolveVideoBaseImageRef({
-            tpl, messageId, slotId,
-            messages: messagesRef.current,
-            manualBaseImage: baseImage || undefined,
-          })
+        ? tpl
+          ? resolveVideoBaseImageRef({
+              tpl, messageId, slotId,
+              messages: messagesRef.current,
+              manualBaseImage: baseImage || undefined,
+            })
+          : undefined
         : undefined;
     // V1.5/W2 首帧复用（坑C：有图前提）：transition=reuse 且反查到上尾帧图 → 首帧底图用
     // 上尾帧图（视觉延续）。无尾帧图资产 → reuse 作废，维持原路径（独立生成首帧）。
@@ -350,7 +425,11 @@ export function useIllustrationChain({
       : resolveTransitionBaseImage({
           videoMode, transition, messages: messagesRef.current,
           fallback: videoBaseRef?.url ?? baseImage,
-        }) || (mainIsVideo ? "" : workflowReferenceImages[0] || "");
+        }) || (mainIsVideo ? "" : shotText2img
+          ? ""
+          : referenceImageMode
+            ? shotImageInputs.baseImage
+            : workflowReferenceImages[0] || "");
     let negativePrompt = preset.negativePrompt?.trim() || sceneSpec?.negative_prompt || "";
     // LoRA 触发词查表与机械前置（对齐 /a 编排 lora_inject 思路）：主图与首尾帧图共用。
     // 生效 LoRA 的触发词必须逐字精确（大脑会漏写/改写 → LoRA 不生效却看不出），按文件名查触发词表
@@ -470,33 +549,35 @@ export function useIllustrationChain({
     // 成稿出图，试跑开关只拦自动链（见上方 useFinalDraft 注释）。
     // 槽位在这里立刻落「试跑」终态：**可见、可重新生成、绝不悬挂**。后续若真的编译失败，
     // 同一条 failSlot 会再跑一次：客户端由 markMediaSlotFailed 覆写成真实错误，服务端那条槽
-    // 已在第一次落定时被 remove_media_slot 摘掉 ⇒ 第二次 persist_illustration_failure 是 no-op
+    // 已被第一次落定标记为 failed 并释放认领 ⇒ 第二次 persist_illustration_failure 覆写同一条
     // ⇒ 终态永远反映最后一次尝试的真实结果，不会拿「试跑」盖住真错误。
     // 第 88 刀：这里必须走 failSlot（=discardFailedIllustration）而不是只改本地消息——
     // 自动链已在碰 ComfyUI 前认领了服务端槽，试跑又不提交（promptId 空 ⇒ 后端
     // bind_media_slot_prompt 直接 return False），失败通道是**唯一**能清认领的杠杆；
-    // 不清则服务端把 status=pending 的认领槽回位进会话，楼层永久画「插画生成中…」。
+    // 不清则服务端把认领槽当「已提交在途」回位进会话，楼层永久画「插画生成中…」。
+    // 第 137 刀：清认领不再靠删槽——服务端改标记 failed，布局属主留在前端。
     const promptOnly = settings.promptOnlyGeneration === true && !useFinalDraft;
     if (promptOnly) {
       failSlot("prompt_only", mainIsVideo ? PROMPT_ONLY_VIDEO_NOTE : PROMPT_ONLY_NOTE);
     }
     // 底图需先上传到 ComfyUI input 目录，取回可供 LoadImage 引用的文件名
     let uploadedImage = "";
+    let mainImageUploadFailed = false;
     // 视频输出宽高 = 首帧底图真实像素尺寸（2026-10-31 用户定案「图片的宽高要和视频的宽高一致」）：
     // 顺手量刚取到的那份字节（不二次请求），提交时覆盖模板里分辨率选择器的连线。
     // 量不到（无 createImageBitmap／解码失败／模板没有图像口）⇒ 不写这两键，交回模板默认。
     let videoSize: { width: number; height: number } | undefined;
-    const needsImage = tpl.exposed.some((f) => workflowFieldBinding(f) === "base_image");
+    const needsImage = exposed.some((f) => workflowFieldBinding(f) === "base_image");
     // 第 100 刀：Ref2VA 的「图片1」按图位置推断成 first_frame_image（不再是 base_image）。
     // videoOnly 递归（高潮两段链）与段桥都由这里把首帧搬到视频机；firstlast 主链真正的图片1
     // 由帧循环产出（或 reuse 上尾帧图），不走这个上传段——否则会拿反查到的旧图冒充首帧。
-    const needsFrameImage = tpl.exposed.some((f) => workflowFieldBinding(f) === "first_frame_image");
+    const needsFrameImage = exposed.some((f) => workflowFieldBinding(f) === "first_frame_image");
     // 只有模板真的暴露宽高槽时才值得再取一次字节量尺寸（否则量了也没处写）。
-    const needsVideoSize = mainIsVideo && tpl.exposed.some((f) => {
+    const needsVideoSize = mainIsVideo && exposed.some((f) => {
       const binding = workflowFieldBinding(f);
       return binding === "video_width" || binding === "video_height";
     });
-    const uploadMainImage = needsImage || (needsFrameImage && !useFirstlastImages);
+    const uploadMainImage = !cloudChannel && (needsImage || (needsFrameImage && !useFirstlastImages));
     // V1.1 视频分支：模板声明图像口但拿不到底图 → 拦截（不空图提交图生视频工作流）
     if (useVideo && uploadMainImage && !baseImageForUse) {
       failSlot("image_required", "视频模板需要首帧底图，但当前没有可用的已完成插画，请先出图或用预设指定底图");
@@ -532,11 +613,48 @@ export function useIllustrationChain({
         }
       }
       if (uploaded) mark("upload", "ok");
-      else if (useVideo) {
-        // 底图上传失败：图片分支退化为纯文生图；视频分支按文档终态失败（不重试乘法）
-        const detail = (uploadError?.message || "").slice(0, 120);
-        failSlot("upload", detail ? `首帧底图上传 ComfyUI 失败：${detail}` : "首帧底图上传 ComfyUI 失败");
-        return;
+      else {
+        mainImageUploadFailed = true;
+        if (useVideo) {
+          // 底图上传失败：图片分支退化为纯文生图；视频分支按文档终态失败（不重试乘法）
+          const detail = (uploadError?.message || "").slice(0, 120);
+          failSlot("upload", detail ? `首帧底图上传 ComfyUI 失败：${detail}` : "首帧底图上传 ComfyUI 失败");
+          return;
+        }
+      }
+    }
+    if (referenceImageMode && !cloudChannel) {
+      const supportsImageReferences = exposed.some((field) => {
+        const binding = workflowFieldBinding(field);
+        return binding === "reference_image" || binding === "reference_image_files"
+          || /^reference_image_\d+$/.test(binding);
+      });
+      if (mainImageUploadFailed) {
+        imageReferencesForUse = [];
+      } else if (!promptOnly && supportsImageReferences && imageReferencesForUse.length) {
+        const uploadedReferences: string[] = [];
+        const uploadedSources = new Set<string>();
+        for (const source of imageReferencesForUse) {
+          if (uploadedSources.has(source)) continue;
+          try {
+            const refSource = resolveBaseImageSource(source);
+            const resp = await fetch(refSource.needsWrap ? localViewUrl(refSource.source) : refSource.source);
+            if (!resp.ok) throw new Error(`参考物料读取失败：HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            const file = new File([blob], refSource.filename, { type: blob.type || "image/png" });
+            uploadedReferences.push((await uploadImage(file, comfyMainUrl)).name);
+            uploadedSources.add(source);
+          } catch (error) {
+            console.warn("[auto-illustration] 图片参考物料上传失败，其后的参考图整组不提交", error);
+            break;
+          }
+        }
+        imageReferencesForUse = uploadedReferences;
+      } else if (imageReferencesForUse.length) {
+        imageReferencesForUse = [];
+        if (!promptOnly && !supportsImageReferences) {
+          console.warn("[auto-illustration] 图片模板没有参考图槽，场景图和角色状态图不提交");
+        }
       }
     }
     // V1.5/B3 firstlast 双帧：事件携带尾帧图（lastFrameUrl）→ 上传为 last_frame_image；
@@ -561,7 +679,7 @@ export function useIllustrationChain({
     // 不重复上传。取不到/传不上 ⇒ 两帧同图 = 「高潮片段延续」（第 59 刀定案的降级），绝不空图提交。
     let bridgePrevInput = "";
     let bridgeOwnInput = uploadedImage;
-    if (!promptOnly && bridgeVideo) {
+    if (!promptOnly && bridgeVideo && !cloudChannel) {
       const uploadToVideoMachine = (ref: string) => {
         const source = resolveBaseImageSource(ref);
         return uploadRemoteImageToInput(
@@ -585,49 +703,85 @@ export function useIllustrationChain({
     // 图片3、4、5… 是在场角色底图（按角色出场顺序）。后端不知道前端选中的模板有没有参考槽，
     // 所以由这里按模板绑定面自检：有槽才上传填值；没槽/缺底图都明确告警，绝不假装交出去了
     //（视频照样出，但视频模型仍只能猜外貌——面板在保存前已把这两类风险摆在明面上）。
-    const referenceGeneration = mainIsVideo && videoMode === "firstlast";
-    const referencePlan = referenceGeneration
+    const shotReferenceGeneration = mainIsVideo && videoMode === "shots" && shotReferenceForm === "cloud";
+    const referenceGeneration = mainIsVideo && (videoMode === "firstlast" || shotReferenceGeneration);
+    const shotReferencePlan = planShotReferenceImages(shotCharacterRefs);
+    const referencePlan: {
+      refs: { name: string; source: string; image_index?: number }[];
+      missing: string[];
+    } = videoMode === "firstlast"
       ? planFirstlastReferenceImages(resolvedActors, characterBaseImages)
-      : { refs: [] as { name: string; source: string }[], missing: [] as string[] };
-    const supportsReferences = tpl.exposed.some((field) => {
+      : shotReferenceGeneration
+        ? { refs: shotReferencePlan.refs, missing: [...shotMissingCharacterRefs, ...shotReferencePlan.missing] }
+        : { refs: [], missing: [] };
+    const supportsReferences = cloudChannel || exposed.some((field) => {
       const binding = workflowFieldBinding(field);
       return binding === "reference_image" || binding === "reference_image_files"
         || /^reference_image_\d+$/.test(binding);
     });
+    const shotFrameInReferences = shotReferenceGeneration && !cloudChannel && !uploadMainImage;
+    if (shotFrameInReferences && !supportsReferences) {
+      failSlot("configuration", "视频模板没有首帧槽或参考图槽，无法提供本镜分镜图");
+      return;
+    }
+    if (shotFrameInReferences && !baseImageForUse) {
+      failSlot("image_required", "本镜分镜图尚未就绪，视频未提交");
+      return;
+    }
     // 第 100 刀：Ref2VA 的参考音频槽（音频1、2、3…＝ref_audio_0..2）。没有槽 ⇒ 对白录音
     // 无处可挂，绝不能把引用 `<Audio 1>` 的对白块塞进提示词（模型会等一条不存在的音轨）。
-    const supportsReferenceAudio = tpl.exposed.some((field) => {
+    const supportsReferenceAudio = exposed.some((field) => {
       const binding = workflowFieldBinding(field);
       return binding === "reference_audio" || /^reference_audio_\d+$/.test(binding);
     });
     let referenceImages: string[] = [];
-    if (referenceGeneration && referencePlan.refs.length && !supportsReferences) {
+    let successfulReferenceIndexes = shotReferenceGeneration
+      ? cloudChannel
+        ? [1, ...shotReferencePlan.refs.map((ref) => ref.image_index)]
+        : uploadedImage ? [1] : []
+      : [];
+    if (referenceGeneration && referencePlan.refs.length && !supportsReferences && !shotFrameInReferences) {
       console.warn(
         "[auto-video] 视频模板没有参考图槽（reference_image / reference_image_files），角色参考图不会生效",
         referencePlan.refs.map((ref) => ref.name),
       );
     }
-    if (referenceGeneration && referencePlan.refs.length && supportsReferences && !promptOnly) {
-      const uploadedBySource = new Map<string, string>();
-      for (const ref of referencePlan.refs) {
-        if (uploadedBySource.has(ref.source)) continue;
+    if (referenceGeneration && supportsReferences && !promptOnly && !cloudChannel) {
+      const uploadItems = [
+        ...(shotFrameInReferences
+          ? [{ name: "本镜分镜图", source: baseImageForUse, image_index: 1 }]
+          : []),
+        ...referencePlan.refs.map((ref, index) => ({
+          name: ref.name,
+          source: ref.source,
+          image_index: ref.image_index ?? index + (videoMode === "firstlast" ? 3 : 2),
+        })),
+      ];
+      const uploadedSources = new Set<string>();
+      for (const ref of uploadItems) {
+        if (uploadedSources.has(ref.source)) {
+          successfulReferenceIndexes.push(ref.image_index);
+          continue;
+        }
         try {
           const refSource = resolveBaseImageSource(ref.source);
           const resp = await fetch(refSource.needsWrap ? localViewUrl(refSource.source) : refSource.source);
           if (!resp.ok) throw new Error(`参考底图读取失败：HTTP ${resp.status}`);
           const blob = await resp.blob();
           const file = new File([blob], refSource.filename, { type: blob.type || "image/png" });
-          uploadedBySource.set(ref.source, (await uploadImage(file, comfyMainUrl)).name);
+          referenceImages.push((await uploadImage(file, comfyMainUrl)).name);
+          uploadedSources.add(ref.source);
+          successfulReferenceIndexes.push(ref.image_index);
         } catch (error) {
-          // 批 3：视频提示词已按图片3、4、5…点名「第几张是谁」⇒ 失败必须在此处**截断**，
-          // 不能再跳过让它后面的人前移顶位（前移＝编号与真人对不上，比少一张更坏）。
+          // 失败位置之后的整组不提交，禁止后图前移顶替已声明的图片编号。
           console.warn("[auto-video] 角色参考底图上传失败，其后的参考图整组不提交", ref.name, error);
+          if (ref.image_index === 1) {
+            failSlot("upload", "本镜分镜图上传 ComfyUI 失败，视频未提交");
+            return;
+          }
           break;
         }
       }
-      referenceImages = referencePlan.refs
-        .map((ref) => uploadedBySource.get(ref.source) || "")
-        .filter(Boolean);
     }
     if (referenceGeneration && referencePlan.missing.length) {
       console.warn(
@@ -963,7 +1117,7 @@ export function useIllustrationChain({
         current, messageId, transitionSlotId, transitionVideoPrompt, transitionVideoParams,
       ));
       const transitionValues = transitionVideoValues(
-        tpl.exposed, transitionVideoPrompt,
+        exposed, transitionVideoPrompt,
         { negativePrompt: preset.negativePrompt, loraName, loraWeight },
         latentSize,
         {
@@ -986,8 +1140,8 @@ export function useIllustrationChain({
           setMessages((current) => bindMediaSlotPrompt(
             current, messageId, transitionSlotId, rt.prompt_id!,
           ));
-          const transitionOutputNodeIds = tpl.primary_output_node_id
-            ? [tpl.primary_output_node_id] : [];
+          const transitionOutputNodeIds = tpl?.primary_output_node_id
+            ? [tpl?.primary_output_node_id] : [];
           pollResult(rt.prompt_id, transitionOutputNodeIds, undefined,
             { messageId, slotId: transitionSlotId, background: true as const },
             transitionVideoPrompt, "video", undefined, comfyVideoUrl);
@@ -1003,22 +1157,30 @@ export function useIllustrationChain({
     const videoSlotId = `${slotId}:video`;
     const moveSlotId = `${slotId}:move`;
     const shotMeta: ShotSlotMeta | undefined = isShotSequence
-      ? { shotSequenceId, shotIndex, shotType, shotPhase: "outgoing" }
+      ? { shotSequenceId, shotIndex, shotTotal, shotType, shotPhase: "outgoing" }
       : undefined;
     const incomingMeta: ShotSlotMeta | undefined = isShotSequence && incomingShotIndex !== undefined
-      ? { shotSequenceId, shotIndex: incomingShotIndex, shotType: "move", shotPhase: "incoming" }
+      ? { shotSequenceId, shotIndex: incomingShotIndex, shotTotal, shotType: "move", shotPhase: "incoming" }
       : undefined;
-    const chainClimaxVideo = async (imagePromptId: string, targetSlotId = videoSlotId) => {
+    const chainClimaxVideo = async (
+      imagePromptId: string, targetSlotId = videoSlotId, knownImageUrl = "",
+    ) => {
       setMessages((current) => appendVideoSlotAfter(
         current, messageId, targetSlotId, slotId, videoPrompt, videoParams, shotMeta,
       ));
       try {
-        // 与首尾帧帧循环同款：先自行轮询拿到成图文件名（pollResult 那条只管回填/入库）。
-        const outcome = await pollWorkflowResult(imagePromptId, comfyImageUrl, "image");
-        const outputImg = outcome.kind === "complete" ? outcome.result.images?.[0] : undefined;
-        if (!outputImg) {
-          throw new Error(outcome.kind === "failed" || outcome.kind === "stalled"
-            ? outcome.error : "首帧图未产出，视频未提交");
+        // 第 134 刀：云端通道的成图地址已同步拿到 ⇒ 跳过 ComfyUI 轮询。
+        // 空串（ComfyUI 路径）⇒ 下方轮询逐字节不变。
+        let imageUrl = knownImageUrl;
+        if (!imageUrl) {
+          // 与首尾帧帧循环同款：先自行轮询拿到成图文件名（pollResult 那条只管回填/入库）。
+          const outcome = await pollWorkflowResult(imagePromptId, comfyImageUrl, "image");
+          const outputImg = outcome.kind === "complete" ? outcome.result.images?.[0] : undefined;
+          if (!outputImg) {
+            throw new Error(outcome.kind === "failed" || outcome.kind === "stalled"
+              ? outcome.error : "首帧图未产出，视频未提交");
+          }
+          imageUrl = viewUrl(outputImg, comfyImageUrl);
         }
         await submitIllustration({
           ...retrySnapshot,
@@ -1028,7 +1190,7 @@ export function useIllustrationChain({
           videoPrompt,
           videoOnly: true,
           eventVideoMode: videoMode,
-          videoBaseUrl: viewUrl(outputImg, comfyImageUrl),
+          videoBaseUrl: imageUrl,
           videoBaseSlotId: slotId,
           // 副槽由本链创建，不能再走自动认领（claim 只认后端发过的槽）。
           source: "manual",
@@ -1049,17 +1211,24 @@ export function useIllustrationChain({
     // **有界等待**；本楼层没有前一张（该桥排在主图之前）⇒ 退回**上一楼层的尾帧成图**，
     // 与后端 `_wb_bridge_chain` 的起点回退同源；再取不到 ⇒ 交空串、退「高潮片段延续」
     //（两帧同本图，第 59 刀定案）：既不空图提交，也绝不让视频槽永远 pending。
-    const chainBridgeVideo = async (imagePromptId: string, targetSlotId = videoSlotId) => {
+    const chainBridgeVideo = async (
+      imagePromptId: string, targetSlotId = videoSlotId, knownImageUrl = "",
+    ) => {
       setMessages((current) => appendVideoSlotAfter(
         current, messageId, targetSlotId, slotId, transitionVideoPrompt, transitionVideoParams,
         incomingMeta,
       ));
       try {
-        const outcome = await pollWorkflowResult(imagePromptId, comfyImageUrl, "image");
-        const outputImg = outcome.kind === "complete" ? outcome.result.images?.[0] : undefined;
-        if (!outputImg) {
-          throw new Error(outcome.kind === "failed" || outcome.kind === "stalled"
-            ? outcome.error : "本画面成图未产出，衔接视频未提交");
+        // 第 134 刀：云端通道已同步拿到本画面成图 ⇒ 跳过 ComfyUI 轮询（空串＝原路）。
+        let imageUrl = knownImageUrl;
+        if (!imageUrl) {
+          const outcome = await pollWorkflowResult(imagePromptId, comfyImageUrl, "image");
+          const outputImg = outcome.kind === "complete" ? outcome.result.images?.[0] : undefined;
+          if (!outputImg) {
+            throw new Error(outcome.kind === "failed" || outcome.kind === "stalled"
+              ? outcome.error : "本画面成图未产出，衔接视频未提交");
+          }
+          imageUrl = viewUrl(outputImg, comfyImageUrl);
         }
         // 读槽位走 setMessages 的函数式更新（返回同一数组 ⇒ React 直接 bail out，不触发渲染）：
         // messagesRef 要等下一次渲染才同步，而这里是异步循环，必须拿最新状态。
@@ -1082,7 +1251,7 @@ export function useIllustrationChain({
           bridgeVideo: true,
           bridgePrevImageUrl: prevImageUrl,
           eventVideoMode: videoMode,
-          videoBaseUrl: viewUrl(outputImg, comfyImageUrl),
+          videoBaseUrl: imageUrl,
           // 入库的 derived_from 记本槽图（= 终点帧，也是视频所在那一格正上方的图）。
           videoBaseSlotId: slotId,
           // 副槽由本链创建，不能再走自动认领（claim 只认后端发过的槽）。
@@ -1101,7 +1270,7 @@ export function useIllustrationChain({
     // 暴露参考音频槽时准备；等待有界，失败一律交空串 ⇒ 不带音频提交，提示词里也绝不
     // 出现引用不存在音轨的 `<Audio 1>` 对白块。
     let referenceAudioName = "";
-    if (mainIsVideo && videoDialogue && supportsReferenceAudio && !promptOnly) {
+    if (mainIsVideo && videoDialogue && supportsReferenceAudio && !promptOnly && !cloudChannel) {
       if (threadId === "home") {
         console.warn("[auto-video] 首页草稿区没有会话快照，参考音频无法拼接");
       } else {
@@ -1134,14 +1303,16 @@ export function useIllustrationChain({
     if (!(useFirstlastImages && !useVideo)) {
     // 第 100 刀：对白块只在参考音频真的上传成功后才追加（否则引用不存在的音轨）。
     const dialogueBlock = referenceAudioName && videoDialogue?.text ? videoDialogue.text : "";
-    const effectiveVideoPrompt = mainIsVideo && videoPrompt
-      ? (dialogueBlock ? `${videoPrompt}\n\n${dialogueBlock}` : videoPrompt)
-      : "";
+    let effectiveVideoPrompt = mainIsVideo && videoPrompt ? videoPrompt : "";
+    if (shotReferenceGeneration && !promptOnly && !cloudChannel) {
+      effectiveVideoPrompt = trimShotRoleReferencePrompt(effectiveVideoPrompt, successfulReferenceIndexes);
+    }
+    if (effectiveVideoPrompt && dialogueBlock) effectiveVideoPrompt = `${effectiveVideoPrompt}\n\n${dialogueBlock}`;
     // Ref2VA 的提示词常挂在通用 prompt 槽（节点自己的 prompt 字段）而非 video_prompt
     // ⇒ 视频成稿（含对白时间轴）必须写进 prompt，否则视频模型读到的是插图提示词。
-    const videoPromptBound = tpl.exposed.some((f) => workflowFieldBinding(f) === "video_prompt");
+    const videoPromptBound = exposed.some((f) => workflowFieldBinding(f) === "video_prompt");
     const submittedPrompt = mainIsVideo ? (effectiveVideoPrompt || prompt) : prompt;
-    const values = illustrationTemplateValues(tpl.exposed, {
+    const values = illustrationTemplateValues(exposed, {
       prompt: mainIsVideo && !videoPromptBound ? submittedPrompt : prompt, negativePrompt, loraName, loraWeight, baseImage: uploadedImage,
       latentSize,
       // 时长：用户显式预设 > 后端按剧情判定的秒数（2026-10-31）；都无则保留模板默认。
@@ -1169,7 +1340,7 @@ export function useIllustrationChain({
       // 模板没有 reference_image_* 时 illustrationTemplateValues 自然忽略。
       referenceImages: mainIsVideo
         ? (referenceGeneration ? referenceImages : undefined)
-        : workflowReferenceImages,
+        : imageReferencesForUse,
       // 第 100 刀：音频1、2、3… = 本轮对白录音（拼好的整条），仅有参考音频槽的模板消费
       referenceAudios: referenceAudioName ? [referenceAudioName] : undefined,
     });
@@ -1180,8 +1351,13 @@ export function useIllustrationChain({
       const loraMode = mainIsVideo ? "none" : (preset.loraMode || "single");
       // 两段链视频副槽的成稿与参数：高潮＝正片成稿（video_prompt）、段桥＝转场成稿
       //（transition_video_prompt）。第 74 刀：试跑面必须两支都摆出来，否则审查只看得到图。
-      const chainVideoPrompt = climaxVideoChain ? videoPrompt : transitionVideoPrompt;
-      const chainVideoParams = climaxVideoChain ? videoParams : transitionVideoParams;
+      // 全局分镜：本镜正片在 `video_prompt`，进入运镜在 `transition_video_prompt` ⇒ 优先正片。
+      const chainVideoPrompt = climaxVideoChain
+        ? videoPrompt
+        : bridgeVideoChain ? transitionVideoPrompt : (videoPrompt || transitionVideoPrompt);
+      const chainVideoParams = climaxVideoChain
+        ? videoParams
+        : bridgeVideoChain ? transitionVideoParams : (videoParams || transitionVideoParams);
       if (promptOnly) {
         // 试跑：主图/正片（含 video 分支）的成稿上报 trace，不查 ComfyUI、不提交、不轮询。
         // 2026-10-18 成稿直送：把编译成稿写进槽位快照 ⇒「重新生成」逐字提交 ComfyUI
@@ -1191,12 +1367,14 @@ export function useIllustrationChain({
           mainIsVideo ? PROMPT_ONLY_VIDEO_NOTE : PROMPT_ONLY_NOTE,
           { ...retrySnapshot, finalPrompt: submittedPrompt },
         ));
-        if (climaxVideoChain || bridgeVideoChain) {
+        if (trialVideoChain) {
           // 试跑也要把视频槽摆出来（就在图片正下方）：带**主槽同一份**成稿快照 ⇒
           // 点它的「重新生成」= 用成稿出图 → 图成后照常接视频。
           // 视频提示词本就从事件逐字带来（不经 Profile 编译），无需另存成稿。
+          // 第 150 刀审计：shots 也走这条（此前只有 climax/bridge ⇒ 试跑没有视频栏）。
           setMessages((current) => appendVideoSlotAfter(
             current, messageId, videoSlotId, slotId, chainVideoPrompt, chainVideoParams,
+            shotMeta,
           ));
           setMessages((current) => markMediaSlotFailed(
             current, messageId, videoSlotId, "prompt_only", PROMPT_ONLY_VIDEO_NOTE,
@@ -1211,7 +1389,7 @@ export function useIllustrationChain({
           valueKeys: Object.keys(values).sort(),
           source,
         }).catch(() => undefined);
-        if (climaxVideoChain || bridgeVideoChain) {
+        if (trialVideoChain) {
           // 视频提示词也上报 trace（promptId 空=未提交）：试跑的产出必须**图片与视频两条都有**，
           // 否则审查界面只看得到图片成稿，视频成稿无处核对（2026-10-31 用户需求原话）。
           void reportIllustrationSubmission({
@@ -1222,6 +1400,85 @@ export function useIllustrationChain({
             valueKeys: [],
             source,
           }).catch(() => undefined);
+        }
+        return;
+      }
+      if (cloudChannel) {
+        // 第 134 刀：该槽被用户显式关闭 ComfyUI 模板 ⇒ 改走设置里的云端模型。
+        // 整段不碰 ComfyUI（不探活、不上传、不提交）；地址同步拿到 ⇒ 直接回填槽位。
+        // ⛔ 缺模型绝不静默回落 ComfyUI——那是无视用户的显式选择。
+        const cloudModel = mainIsVideo ? videoModel : genModel;
+        if (!cloudModel?.baseUrl || !cloudModel.modelName) {
+          failSlot("configuration", mainIsVideo
+            ? "已关闭 ComfyUI 视频模板，但设置里没有可用的云端视频模型（设置 → 视频模型）"
+            : "已关闭 ComfyUI 图片模板，但设置里没有可用的云端生图模型（设置 → 生图模型）");
+          return;
+        }
+        mark("submit", "start");
+        const persist = {
+          threadId, repoId: repo?.id || threadId, outputDir: settings.outputDir,
+          // 带槽位 ⇒ 后端原位回填**已认领**的槽；只 append 新消息会让刷新后复活「生成中」。
+          target: { messageId, slotId },
+        };
+        let cloudUrl = "";
+        let cloudId = "";
+        let cloudRegeneration: RegenerationSnapshot | undefined;
+        let slotResolved = true;
+        if (mainIsVideo) {
+          const cloudVideoBase = videoBaseRef?.url || videoBaseUrl;
+          if (videoMode === "shots" && !cloudVideoBase) {
+            failSlot("image_required", "本镜分镜图尚未就绪，视频未提交");
+            return;
+          }
+          const cloudVideoImages = cloudVideoBase ? [cloudVideoBase] : [];
+          if (videoMode === "shots" && shotReferenceForm === "cloud") {
+            cloudVideoImages.push(...referencePlan.refs.map((ref) => ref.source));
+          }
+          const rec = await generateVideo({
+            prompt: submittedPrompt, images: cloudVideoImages,
+            model: cloudModel, proxyUrl: modelProxies.videoProxyUrl, size,
+          }, persist);
+          cloudUrl = rec.url; cloudId = rec.id; slotResolved = rec.slot_resolved !== false;
+        } else {
+          const cloudImageReferences = referenceImageMode && shotSceneReference?.image_path
+            ? [shotSceneReference.image_path, ...imageReferenceMaterials.map((material) => material.image_path)]
+            : [];
+          const snapshot: AiImageRegeneration = {
+            kind: "ai-image", prompt: submittedPrompt, images: cloudImageReferences, size, quality: imageQuality,
+            model: { baseUrl: cloudModel.baseUrl, modelName: cloudModel.modelName },
+          };
+          const rec = await regenerateImage(snapshot, {
+            apiKey: cloudModel.apiKey, proxyUrl: modelProxies.genProxyUrl,
+          }, { ...persist, embed: embedModel, embedProxyUrl: modelProxies.embedProxyUrl });
+          cloudUrl = rec.url; cloudId = rec.id; slotResolved = rec.slot_resolved !== false;
+          cloudRegeneration = rec.regeneration || snapshot;
+        }
+        mark("submit", "ok", cloudModel.modelName);
+        if (!slotResolved) {
+          console.warn("[auto-illustration] 云端产物已落盘，但服务端槽位回填未命中", messageId, slotId);
+        }
+        setMessages((current) => resolveMediaSlot(
+          current, messageId, slotId, cloudUrl, mainIsVideo ? "video" : "image",
+          cloudRegeneration, cloudId,
+        ));
+        // 成稿照报 trace（promptId 空＝没提交 ComfyUI，templateId 空＝没用模板）：
+        // 审查面要能看到云端这一轮的实际成稿，不能因为换了通道就从 trace 里消失。
+        void reportIllustrationSubmission({
+          threadId, repoId: repo?.id || threadId, turnId, messageId, slotId,
+          templateId: "", promptId: "", prompt: submittedPrompt, promptProfile,
+          loraName, loraWeight, latentWidth: latentSize.width, latentHeight: latentSize.height,
+          loraMode, loraNames: loraStack.map((item) => item.name),
+          valueKeys: [], source,
+        }).catch(() => undefined);
+        if (!mainIsVideo && isShotSequence && useVideo && !videoOnly) {
+          // 与 ComfyUI 路径同一套槽序（成片序）：进入本锚点的 move 先建槽，再建本锚点 outgoing。
+          // 成图地址已在手 ⇒ 传 knownImageUrl，副槽不再去轮询 ComfyUI。
+          if (incomingShotType === "move" && transitionVideoPrompt) {
+            void chainBridgeVideo("", moveSlotId, cloudUrl);
+          }
+          if (videoPrompt && (shotType === "establish" || shotType === "cut" || shotType === "move" || shotType === "move_single")) {
+            void chainClimaxVideo("", videoSlotId, cloudUrl);
+          }
         }
         return;
       }
@@ -1246,7 +1503,7 @@ export function useIllustrationChain({
           valueKeys: Object.keys(values).sort(),
           source,
         }).catch(() => undefined);
-        const outputNodeIds = tpl.primary_output_node_id ? [tpl.primary_output_node_id] : [];
+        const outputNodeIds = tpl?.primary_output_node_id ? [tpl?.primary_output_node_id] : [];
         const target = { messageId, slotId, background: true as const };
         const regeneration = templateRegenerationSnapshot(
           chosenId, values, comfyMainUrl, outputNodeIds, submittedPrompt, loraStack, loraMode,
@@ -1265,7 +1522,7 @@ export function useIllustrationChain({
           if (incomingShotType === "move" && transitionVideoPrompt) {
             void chainBridgeVideo(r.prompt_id!, moveSlotId);
           }
-          if (videoPrompt && (shotType === "establish" || shotType === "cut" || shotType === "move_single")) {
+          if (videoPrompt && (shotType === "establish" || shotType === "cut" || shotType === "move" || shotType === "move_single")) {
             void chainClimaxVideo(r.prompt_id!, videoSlotId);
           }
         }

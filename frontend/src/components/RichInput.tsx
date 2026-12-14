@@ -98,17 +98,40 @@ function randomId(): string {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-// 当前光标所在文本的「活动段」：按 " + " 分隔取最后一段，解析 /cmd arg
-function parseActiveSeg(text: string): { cmd: string; arg: string } | null {
-  const idx = text.lastIndexOf(" + ");
-  const seg = idx < 0 ? text : text.slice(idx + 3);
-  const m = /^\/(\w+)\s*(.*)$/.exec(seg);
-  return m ? { cmd: m[1].toLowerCase(), arg: m[2] } : null;
+// 当前光标所在的「活动命令」：从光标往左找最近的 /（行首或空白后），解析 /cmd arg。
+// 2026-12-05 修复两处报障：①单独「/」应列出命令表（cmd 为空）；
+// ②先粘贴内容再在开头敲 /w 也要触发——旧实现取 lastIndexOf(" + ") 的最后一段，
+// 开头插入的 /w 不在末段、且段首正则要求 / 开头，故失效。改为认光标位置。
+export function parseActiveSeg(text: string, cursor?: number): { cmd: string; arg: string; start: number; end: number } | null {
+  const at = cursor == null ? text.length : Math.max(0, Math.min(cursor, text.length));
+  const before = text.slice(0, at);
+  // 从光标往左找最近的 '/'，且它前面是行首或空白（避免命中 http:// 之类）
+  const slash = before.lastIndexOf("/");
+  if (slash < 0) return null;
+  const prev = slash === 0 ? "" : before[slash - 1];
+  if (prev && !/\s/.test(prev)) return null;
+  const tail = before.slice(slash + 1);
+  // 命令段只到第一个空白为止；arg 是命令后的部分（到光标）
+  const m = /^([a-zA-Z]*)([\s\S]*)$/.exec(tail);
+  if (!m) return null;
+  const cmd = m[1].toLowerCase();
+  const arg = m[2].trimStart();
+  // 活动段结束位置 = 光标；若光标停在命令中间（如 /w|w），仍按已输入部分过滤
+  return { cmd, arg, start: slash, end: at };
 }
+
+// 斜杠命令表：单独「/」时列出全部可用命令 + 说明（用户报障：正常 / 没有任何提示）
+const SLASH_COMMANDS: CmdCandidate[] = [
+  { value: "/w", label: "/w 工作流模板", hint: "选模板批量出图" },
+  { value: "/s", label: "/s 启动出图", hint: "用已确认的工作流生成" },
+  { value: "/a", label: "/a AI 编排", hint: "让 AI 编排指定模板" },
+  { value: "/skills", label: "/skills 技能", hint: "调用已有技能（如批量生图）" },
+];
 
 export const RichInput = forwardRef<RichInputHandle, Props>(
   ({ templateNames, height, placeholder, threadId = "home", onSubmit, onTextChange, onCanSubmitChange, onNotify }, ref) => {
     const taRef = useRef<HTMLTextAreaElement | null>(null);
+    const cmdMenuRef = useRef<HTMLDivElement | null>(null);  // /w /a 补全下拉（键盘导航跟随滚动）
     const fileRef = useRef<HTMLInputElement | null>(null);  // 上方 + 按钮的隐藏 file input
     // ★ 草稿存档回填（2026-09-21）：按 threadId（= 仓库/作品 id）读未发送内容。
     //   走 useState **惰性初值**而不是挂载后再 setState——避免「先空后填」的闪跳，
@@ -122,6 +145,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
     const [attachments, setAttachments] = useState<FileAttachmentMeta[]>(() => restoredDraft?.attachments ?? []); // 通用文件栏（A1 第三栏）
     const [active, setActive] = useState(0);
     const [closed, setClosed] = useState(false);
+    const [cursor, setCursor] = useState(0);  // 光标位置：斜杠补全按光标所在命令解析（非末段）
     const [curText, setCurText] = useState(() => restoredDraft?.text ?? "");  // 当前纯文本（驱动补全）
     const [preview, setPreview] = useState<string | null>(null);  // 悬停放大预览
     const [dragIdx, setDragIdx] = useState<number | null>(null);  // 拖拽中的图片索引（排序）
@@ -282,6 +306,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
       const e = ta.selectionEnd ?? ta.value.length;
       const next = ta.value.slice(0, s) + text + ta.value.slice(e);
       setCurText(next);
+      setCursor(s + text.length);
       onTextChange?.(next);
       requestAnimationFrame(() => { ta.focus(); ta.selectionStart = ta.selectionEnd = s + text.length; });
     };
@@ -344,42 +369,83 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
       })();
     };
 
-    const onTextInput = (v: string) => {
+    const onTextInput = (v: string, caret?: number) => {
       setClosed(false);
       setActive(0);
       setCurText(v);
+      if (caret != null) setCursor(caret);
       onTextChange?.(v);
     };
 
-    // 补全候选：/w 选模板、/a 编排指定模板（都补全模板名）；其余交给智能体，无需指令
+    // 补全候选：cmd 为空（刚敲 /）→ 命令表；/w /a → 模板名；
+    // /skills → 技能名；其余交给智能体。均按光标所在命令解析。
     const candidates = useMemo<CmdCandidate[]>(() => {
-      const p = parseActiveSeg(curText);
+      const p = parseActiveSeg(curText, cursor);
       if (!p) return [];
       const filter = p.arg.toLowerCase();
+      if (p.cmd === "") {
+        return SLASH_COMMANDS.filter((c) => c.label.toLowerCase().includes(filter)
+          || c.value.toLowerCase().includes(filter));
+      }
       if (p.cmd === "w" || p.cmd === "a") {
         const hint = p.cmd === "w" ? "工作流" : "AI 编排";
         return templateNames
           .filter((n) => n.toLowerCase().includes(filter))
           .map((n) => ({ value: n, label: n, hint }));
       }
+      if (p.cmd === "skills") {
+        return SLASH_COMMANDS.filter((c) => c.value === "/skills")
+          .concat([{ value: "批量生图", label: "批量生图", hint: "curing-01-batch-image" }])
+          .filter((c) => c.label.toLowerCase().includes(filter));
+      }
+      if (p.cmd === "s") {
+        // /s 启动出图：无需补全模板名，给一条可见提示即可（回车发送）
+        return [{ value: "/s", label: "/s 启动出图", hint: "用已确认的工作流生成，回车发送" }];
+      }
       return [];
-    }, [curText, templateNames]);
+    }, [curText, cursor, templateNames]);
 
     const open = candidates.length > 0 && !closed;
 
-    // 确认补全：把当前段尾部 arg 替换为候选值（纯文本，图片独立不受影响）。
+    // 打开/过滤变化时回到顶（active 归 0）。键盘导航的跟随滚动在方向键里做；
+    // 鼠标悬停改 active 不滚（防 hover 抖动）。
+    useEffect(() => {
+      if (open && cmdMenuRef.current) cmdMenuRef.current.scrollTop = 0;
+    }, [open, candidates]);
+
+    const scrollCmdItemIntoView = (i: number) => {
+      const menu = cmdMenuRef.current;
+      const el = menu?.children[i] as HTMLElement | undefined;
+      if (!menu || !el) return;
+      menu.scrollTop = cmdMenuScrollTop(menu.scrollTop, menu.clientHeight, el.offsetTop, el.offsetHeight);
+    };
+
+    // 确认补全：按光标把当前命令段替换为候选值（纯文本，图片独立不受影响）。
+    // 选「命令表」项（value 形如 /w）→ 把刚敲的 / 补成 "/w "；
+    // 选模板/技能名 → 只替换 /cmd 后的 arg，保留命令与前文。
     const confirmPick = (cand: CmdCandidate) => {
-      const p = parseActiveSeg(curText);
+      const p = parseActiveSeg(curText, cursor);
       if (!p) return;
-      const idx = curText.lastIndexOf(" + ");
-      const head = idx < 0 ? "" : curText.slice(0, idx + 3);
-      const next = `${head}/${p.cmd} ${cand.value}`;
+      let next: string;
+      let caret: number;
+      if (cand.value.startsWith("/")) {
+        // 命令表：p.start 指向 '/'，把它替换成 "/w "（value 自带斜杠）
+        const insert = `${cand.value} `;
+        next = curText.slice(0, p.start) + insert + curText.slice(p.end);
+        caret = p.start + insert.length;
+      } else {
+        // 模板/技能名：替换 /cmd 后的 arg（从命令词尾到光标）
+        const cmdEnd = p.start + 1 + p.cmd.length;
+        next = curText.slice(0, cmdEnd) + " " + cand.value + curText.slice(p.end);
+        caret = cmdEnd + 1 + cand.value.length;
+      }
       setCurText(next);
+      setCursor(caret);
       onTextChange?.(next);
       setClosed(true);
       requestAnimationFrame(() => {
         const ta = taRef.current;
-        if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = next.length; }
+        if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = caret; }
       });
     };
 
@@ -423,8 +489,8 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
 
     const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (open) {
-        if (e.key === "ArrowDown") { e.preventDefault(); setActive((i) => (i + 1) % candidates.length); return; }
-        if (e.key === "ArrowUp") { e.preventDefault(); setActive((i) => (i - 1 + candidates.length) % candidates.length); return; }
+        if (e.key === "ArrowDown") { e.preventDefault(); const n = (active + 1) % candidates.length; setActive(n); scrollCmdItemIntoView(n); return; }
+        if (e.key === "ArrowUp") { e.preventDefault(); const n = (active - 1 + candidates.length) % candidates.length; setActive(n); scrollCmdItemIntoView(n); return; }
         if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); confirmPick(candidates[active]); return; }
         if (e.key === "Escape") { e.preventDefault(); setClosed(true); return; }
       }
@@ -496,7 +562,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
         onDrop={onDropFiles}
       >
         {open && (
-          <div className="cmd-popup">
+          <div className="cmd-popup" ref={cmdMenuRef}>
             {candidates.map((c, i) => (
               <div
                 key={c.value}
@@ -660,7 +726,8 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
           style={height ? { height } : undefined}
           placeholder={placeholder}
           value={curText}
-          onChange={(e) => onTextInput(e.target.value)}
+          onChange={(e) => onTextInput(e.target.value, e.target.selectionStart)}
+          onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? 0)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
           onDrop={onDropFiles}
@@ -710,4 +777,15 @@ export function buildSubmitParts(input: {
     ...fileParts,
     ...(input.text ? [{ type: "text" as const, text: input.text }] : []),
   ];
+}
+
+// 键盘导航时把选中项滚进下拉可视区所需的容器 scrollTop（只滚容器，不滚页面）。
+// 项在视口上方→顶对齐；项底超出视口底→底对齐；已可见→不动。
+export function cmdMenuScrollTop(
+  scrollTop: number, viewport: number, itemTop: number, itemHeight: number,
+): number {
+  if (itemTop < scrollTop) return itemTop;
+  const bottom = itemTop + itemHeight;
+  if (bottom > scrollTop + viewport) return bottom - viewport;
+  return scrollTop;
 }

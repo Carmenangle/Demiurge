@@ -33,6 +33,27 @@ const CONTROL_LABELS: Record<ControlType, string> = {
   boolean: "开关",
 };
 
+// 第 139 刀：语义下拉 —— 自动推断只认字段名（如 lora_name），「value / widget_0」这类
+// 名字推断不出提示词口 ⇒ 用户手工指定后必须能落住（配合 replaceWorkflowNodeExposure
+// 的语义保留）。词汇表与 illustrationTemplateValues 的绑定消费面对齐。
+const SEMANTIC_OPTIONS: { value: string; label: string }[] = [
+  { value: "prompt", label: "提示词（prompt）" },
+  { value: "negative_prompt", label: "负面提示词（negative_prompt）" },
+  { value: "lora_name", label: "LoRA 名称（lora_name）" },
+  { value: "lora_weight", label: "LoRA 权重（lora_weight）" },
+  { value: "base_image", label: "底图（base_image）" },
+  { value: "latent_width", label: "图宽像素（latent_width）" },
+  { value: "latent_height", label: "图高像素（latent_height）" },
+  { value: "video_prompt", label: "视频提示词（video_prompt）" },
+  { value: "video_duration", label: "视频时长（video_duration）" },
+  { value: "video_width", label: "视频宽像素（video_width）" },
+  { value: "video_height", label: "视频高像素（video_height）" },
+  { value: "first_frame_image", label: "首帧图（first_frame_image）" },
+  { value: "last_frame_image", label: "尾帧图（last_frame_image）" },
+  { value: "reference_image", label: "参考图（reference_image）" },
+  { value: "reference_audio", label: "参考音轨（reference_audio）" },
+];
+
 // 截断超长默认值显示
 function shortVal(v: unknown): string {
   const s = String(v);
@@ -41,7 +62,7 @@ function shortVal(v: unknown): string {
 
 export function WorkflowTemplates({ settings }: { settings: Settings }) {
   const {
-    files, parsed, setParsed, fileName, sourcePath, editingTemplate, templates,
+    files, parsed, setParsed, fileName, sourcePath, workflowData, editingTemplate, templates,
     error, busy, describeTarget, setDescribeTarget, deleting, setDeleting,
     nodeSyncing, building, showBuild, setShowBuild, alertMsg, setAlertMsg,
     onSyncNodes, onBuild, onScan, onOpenScanned, onPickFile, onEditTemplate,
@@ -151,6 +172,7 @@ export function WorkflowTemplates({ settings }: { settings: Settings }) {
         <NodeEditor
           fileName={fileName}
           sourcePath={sourcePath}
+          workflowData={workflowData}
           nodes={parsed}
           template={editingTemplate}
           comfyUrl={settings.comfyuiUrl}
@@ -208,6 +230,7 @@ const fieldKey = (nodeId: string, field: string) => `${nodeId}.${field}`;
 function NodeEditor({
   fileName,
   sourcePath,
+  workflowData,
   nodes,
   template,
   comfyUrl,
@@ -217,6 +240,8 @@ function NodeEditor({
 }: {
   fileName: string;
   sourcePath: string;
+  /** 单文件导入时没有 sourcePath，原始图只在这里（保存时随 payload 落库，画布也用它）。 */
+  workflowData: Record<string, unknown> | null;
   nodes: ParsedNode[];
   template: Template | null;
   comfyUrl: string;
@@ -333,6 +358,9 @@ function NodeEditor({
       output_node_ids: d.output_node_ids,
       primary_output_node_id: d.primary_output_node_id || "",
       preserve_loras: preserveLoras,
+      // 单文件导入（sourcePath 为空）必须把整份图带上：模板要能脱离源文件存在，
+      // 后端提交也靠它现场转 API（缺了就只能 400「缺少原始工作流文件」）。
+      workflow_data: sourcePath ? undefined : workflowData,
     };
     try {
       if (template) await updateTemplate(template.id, payload);
@@ -382,13 +410,14 @@ function NodeEditor({
       if (d.type === "ready") {
         readySeenRef.current = true;
         try {
-          const r = await rawWorkflowByPath(sourcePath);
-          rawRef.current = r.workflow;
-          const n = (r.workflow as { nodes?: { id?: unknown }[] } | null)?.nodes;
+          // 单文件导入的模板没有源路径：直接用保存时带上的整图，别再去问后端要文件路径。
+          const wf = workflowData ?? (await rawWorkflowByPath(sourcePath)).workflow;
+          rawRef.current = wf;
+          const n = (wf as { nodes?: { id?: unknown }[] } | null)?.nodes;
           expectedIdsRef.current = new Set(
             Array.isArray(n) ? n.map((x) => String(x?.id)) : [],
           );
-          sendLoad(r.workflow);
+          sendLoad(wf);
         } catch (e) {
           setComfyHint(`载入失败：${(e as Error).message}`);
         }
@@ -473,7 +502,7 @@ function NodeEditor({
       if (verifyRef.current) clearTimeout(verifyRef.current);
       window.removeEventListener("message", onMsg);
     };
-  }, [viewMode, sourcePath, comfyUrl, reloadKey]);
+  }, [viewMode, sourcePath, workflowData, comfyUrl, reloadKey]);
 
   // 从右侧列表删除一个选中节点（同步取消画布高亮）
   const removePicked = (id: string) => {
@@ -571,7 +600,7 @@ function NodeEditor({
               <iframe
                 key={`${sourcePath}::${reloadKey}`}
                 ref={iframeRef}
-                src={lockUrl(comfyUrl)}
+                src={lockUrl(comfyUrl, nodes.map((node) => node.class_type))}
                 title="ComfyUI 画布预览"
                 className="lock-frame"
               />
@@ -683,6 +712,22 @@ function NodeEditor({
                           <option key={c} value={c}>
                             {CONTROL_LABELS[c]}
                           </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field" style={{ margin: 0, gridColumn: "1 / -1" }}>
+                      <label>语义（决定插画链往这个口注入什么）</label>
+                      <select
+                        value={(cfg.binding || "")}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v) patch(key, { semantic: v, binding: v });
+                          else patch(key, { semantic: f.name, binding: inferWorkflowFieldBinding(n, f) || undefined });
+                        }}
+                      >
+                        <option value="">（自动：按字段名推断{inferWorkflowFieldBinding(n, f) || "，此字段推断不出"}）</option>
+                        {SEMANTIC_OPTIONS.map((s) => (
+                          <option key={s.value} value={s.value}>{s.label}</option>
                         ))}
                       </select>
                     </div>

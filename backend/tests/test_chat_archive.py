@@ -103,6 +103,43 @@ def test_原因名不合法直接拒(tmp_path):
 def test_会话名不许越出归档根(tmp_path):
     chat_archive.archive("..", [{"id": "1"}], chat_archive.REASON_CLEAR)
     assert _archive_dir(tmp_path).is_dir()
+
+
+# ---------------------------------------------------------------------------
+# 删除归档（2026-11-30 用户需求：「除了恢复还有清除功能」）
+# ---------------------------------------------------------------------------
+
+def test_删除归档只删指定那份(tmp_path):
+    first = chat_archive.archive("repo", [{"id": "1"}], chat_archive.REASON_CLEAR)
+    second = chat_archive.archive("repo", [{"id": "2"}], chat_archive.REASON_COMPACT)
+
+    assert chat_archive.delete_archive("repo", first) is True
+
+    remaining = [item["name"] for item in chat_archive.list_archives("repo")]
+    assert remaining == [second]
+    # 另一份内容仍然可读（没有误删）
+    assert chat_archive.read_archive("repo", second)["messages"] == [{"id": "2"}]
+
+
+def test_删除不存在的归档返回False而不报错_幂等(tmp_path):
+    # 双击删除 / 两个窗口各点一次，不该抛错让用户看到红字
+    assert chat_archive.delete_archive("repo", "20260101-000000-000-clear-1") is False
+
+
+@pytest.mark.parametrize("name", [
+    "", "../x", "20261105-142233-000-clear-1/../../x", "..",
+])
+def test_删除也拒绝非法归档名_防路径穿越(tmp_path, name):
+    # 与 read_archive 同口径：非法名一律拒，绝不拿它去拼路径
+    with pytest.raises(chat_archive.ArchiveNameError):
+        chat_archive.delete_archive("repo", name)
+
+
+def test_删除后恢复入口拿不到它(tmp_path):
+    name = chat_archive.archive("repo", [{"id": "1"}], chat_archive.REASON_CLEAR)
+    chat_archive.delete_archive("repo", name)
+    with pytest.raises(chat_archive.ArchiveNameError):
+        chat_archive.read_archive("repo", name)
     assert not (_archive_dir(tmp_path).parent / "home").exists()
 
 

@@ -4,11 +4,13 @@ import { apiGet, apiPost } from "./client";
 export interface McpServer {
   id: string;
   name: string;
-  type: "stdio" | "sse";   // stdio=本地命令 / sse=远程 URL
+  type: "stdio" | "sse" | "http";   // stdio=本地命令 / sse=远程 URL / http=streamable（Smithery 托管）
   command: string;         // stdio 用
   args: string[];          // stdio 用
-  url: string;             // sse 用
+  url: string;             // sse/http 用
   enabled: boolean;
+  source?: string;         // local | smithery:<qualifiedName>
+  trust?: string;          // user_managed | external_unreviewed
 }
 
 export function listMcpServers() {

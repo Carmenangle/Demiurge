@@ -28,9 +28,41 @@ export interface TraceThinkEntry {
 /** 一次工具调用；ok: true=成功 / false=失败 / undefined=运行中 */
 export interface TraceCallEntry {
   op: string;
+  /** 中文短标签（框内显示，与正文区分色）；由 opLabel 生成 */
+  label?: string;
   args?: string;
   result?: string;
   ok?: boolean;
+}
+
+/** 工具 operation → 中文短标签（2026-12-05：框内像 DSH 对话流那样显示
+ * 「已读取文件 / 已搜索代码并读取文件 / 调用工具」这类与正文不同色的标签）。
+ * 未登记的 op 一律回退为「调用工具」，避免露出裸英文 operation。 */
+const OP_LABELS: Record<string, string> = {
+  "file.read_text": "已读取文件",
+  "file.list_dir": "已浏览目录",
+  "file.edit": "已编辑文件",
+  "file.write_text": "已写入文件",
+  "knowledge.load_doc": "已加载技能文档",
+  "skill.load": "已加载技能",
+  "web.search": "已搜索资料",
+  "web.save_material": "已保存素材",
+  "workflow.list_templates": "已列出工作流模板",
+  "workflow.read_exposed_fields": "已读取模板字段",
+  "workflow.submit_template": "已提交工作流",
+  "workflow.submit_batch": "已批量提交任务",
+  "media.collect_comfy_outputs": "已回收生成产物",
+  "project.run_shell": "已执行命令",
+  "project.search_code": "已搜索代码并读取文件",
+};
+
+export function opLabel(op: string): string {
+  const key = (op || "").trim();
+  return OP_LABELS[key] || (key.includes("search") ? "已搜索代码并读取文件"
+    : key.includes("read") ? "已读取文件"
+    : key.includes("write") ? "已写入文件"
+    : key.includes("list") ? "已浏览目录"
+    : "调用工具");
 }
 
 /** 一条本轮引用汇总行（detail=纪要区间/概览明细，多行 \n 分隔；非流式降级时无 detail） */
@@ -70,7 +102,8 @@ export function buildTraceSummary(lines: (string | TraceLine)[]): TraceSummary {
     }
     const call = CALL_RE.exec(line);
     if (call) {
-      summary.calls.push({ op: call[1].trim(), ...(detail ? { args: detail } : {}) });
+      const op = call[1].trim();
+      summary.calls.push({ op, label: opLabel(op), ...(detail ? { args: detail } : {}) });
       continue;
     }
     const result = CALL_RESULT_RE.exec(line);

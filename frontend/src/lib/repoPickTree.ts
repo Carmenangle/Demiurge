@@ -4,6 +4,7 @@
 // 用户还得自己在脑子里记住层级。现在按 parentId 组织成可展开的树：
 // 外层仓库点开才看到里面的小仓库，再点收起；默认目标仓库自动选中并展开其祖先。
 // 组件只负责展开/收起与选中态，排序与层级都在这里（纯函数可测）。
+import type { AssetGroupSummary } from "../api/ai/rag";
 import type { Repo } from "../stores/repos";
 
 export interface RepoChoice {
@@ -12,6 +13,10 @@ export interface RepoChoice {
   parentId?: string;
   lastUsedAt?: number;
   createdAt?: number;
+  /** repo＝真实仓库（物理存放）；group＝自建组（虚拟文件夹，选中后仍需解析物理仓库） */
+  kind?: "repo" | "group";
+  /** 仅 group：直属成员所在物理仓库（按组内最早成员排序），解析存放目标时优先认它 */
+  repoIds?: string[];
 }
 
 export interface RepoPickNode extends RepoChoice {
@@ -37,6 +42,19 @@ export function repoChoicesFromRepos(repos: Repo[]): RepoChoice[] {
     parentId: repo.parentId,
     lastUsedAt: repo.lastUsedAt,
     createdAt: repo.createdAt,
+    kind: "repo" as const,
+  }));
+}
+
+/** 资产库自建组 → 选择树输入：与仓库同层混排（同首页文件夹卡），组中组挂父组下。 */
+export function groupChoicesFromGroups(groups: AssetGroupSummary[]): RepoChoice[] {
+  return groups.map((group) => ({
+    id: group.id,
+    name: group.name,
+    parentId: group.parent_id || undefined,
+    createdAt: group.created_at,
+    kind: "group" as const,
+    repoIds: group.repo_ids,
   }));
 }
 
@@ -73,12 +91,13 @@ export function repoPickPath(choices: RepoChoice[], id: string): string[] {
 }
 
 /** 默认目标仓库：优先「组内已加载图所属仓库」里仍存在的第一个，否则最近使用的仓库。
- *  返回空串＝没有任何仓库可选。 */
+ *  只认真实仓库——组是虚拟文件夹，不能当物理存放目标。返回空串＝没有任何仓库可选。 */
 export function defaultImportRepo(choices: RepoChoice[], preferred: string[] = []): string {
-  const ids = new Set(choices.map((choice) => choice.id));
+  const repos = choices.filter((choice) => choice.kind !== "group");
+  const ids = new Set(repos.map((choice) => choice.id));
   const preferredHit = preferred.find((id) => ids.has(id));
   if (preferredHit) return preferredHit;
-  return sortChoices(choices)[0]?.id || "";
+  return sortChoices(repos)[0]?.id || "";
 }
 
 /** 默认展开的祖先节点：保证选中项在树里一眼可见。 */

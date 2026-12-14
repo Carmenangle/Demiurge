@@ -62,7 +62,7 @@ export class BuildWorkspaceRuntime {
     const claimed: WorkflowBuildActivity[] = [];
     for (const activity of activities) {
       const matches = activity.sessionId === sessionId || activity.sessionId === "draft";
-      const terminal = activity.status === "done" || activity.status === "error";
+      const terminal = activity.status === "done" || activity.status === "error" || activity.status === "cancelled";
       if (!matches || !terminal || handled.has(activity.id) || this.inFlight.has(activity.id)) continue;
       this.inFlight.add(activity.id);
       claimed.push(activity);

@@ -25,18 +25,25 @@ const EXPECTED: Record<string, string[]> = {
     "genFramePrompts", "getProfilePromptDefaults", "PortraitPromptResult", "genPortraitPrompt",
     "extractKeywords",
   ],
-  "workflowPorts.ts": ["PortOp", "PortsPlan", "workflowPorts"],
+  "workflowPorts.ts": [
+    "PortOp", "PortsPlan", "workflowPorts",
+    // 2026-11-29 后台编排：切页面不再中断
+    "startWorkflowPortsTask", "WorkflowPortsTask", "fetchWorkflowPortsTask",
+    // 2026-11-29 补：编排也要进后台活动面板
+    "RunningWorkflowPlan", "fetchRunningWorkflowPlans",
+  ],
   "inspiration.ts": ["Inspiration", "fetchInspiration", "selectInspiration", "proxyImageUrl"],
   "chatSession.ts": [
     "ChatTurn", "MemorySealResult", "sealMemory", "fetchHistory", "clearCache",
     "compactHistory", "saveSnapshot", "fetchSnapshot", "editMessageRemote", "chatAppend",
     "exportSnapshot", "importSnapshot",
-    "ChatArchiveEntry", "fetchChatArchives", "restoreChatArchive",
+    "ChatArchiveEntry", "fetchChatArchives", "restoreChatArchive", "deleteChatArchive",
   ],
   "agent.ts": [
     "multiAgent", "chatInitiative", "ChatInitiativeResult", "chatInitiativeScan",
     "ChatInitiativeScanItem", "ChatInitiativeScanResult",
     "chatFollowup", "ChatFollowupResult", "chatReaction", "ChatReactionResult", "markChatRead", "fetchChatReadState", "regenerateImage",
+    "generateVideo",
     "fetchAgentRunning", "cancelAgent", "fetchRunningChatThreads",
     "CharacterRosterMember", "CharacterRosterCandidate", "CharacterRosterResult",
     "CharacterRosterRequest", "fetchCharacterRoster",
@@ -65,14 +72,23 @@ const EXPECTED: Record<string, string[]> = {
     "RagDoc", "listDocs", "Generation",
     "WEB_MATERIALS_REPO_ID", "listGenerations", "wd14Tag", "TaggerInfo", "listTaggers",
     "tagGeneration", "TagSnapshot", "listTagSnapshots", "activateTagSnapshot", "deleteTagSnapshot",
+    "tagPreflight",
+    // 2026-11-18 字段版本快照（提示词/视觉描述/GBC 场景图，与标签快照同构）
+    "FieldSnapshotValue", "FieldSnapshot", "FieldVersionState", "AssetSnapshots",
+    "FieldSnapshotFieldName", "listAssetSnapshots", "FieldSnapshotResult",
+    "activateFieldSnapshot", "deleteFieldSnapshot",
     "generateThumbs", "searchGenerations", "VisualPreferenceReason", "recordVisualPreference",
     "setGenerationDescription", "describeFromTags", "indexVisualGenerations", "describeMissingAssets",
+    // 2026-11-19 维护「补语义索引」：只唤醒文本向量补齐（与 indexVisualGenerations 是两条链）
+    "reindexAssets",
     "pruneGenerations", "pruneOrphanRepos", "RepoSyncRepo", "RepoSyncReport", "repoSyncReport",
     "repoSyncFix", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
     "clearTrash", "TagStat", "tagStats", "setTags", "deleteDoc", "updateDoc",
     "GbcMossItem", "GbcMoss", "GbcOutline", "GbcTagResult", "SavedGbc",
     "gbcTagAsset", "getGbcGraph",
     "MossLayoutParts", "MossLayoutPayload", "MossLayoutResult", "generateMossLayout",
+    // 2026-11-18 并发容量探测（批量打标的并发上限唯一真源）
+    "VlmCapacity", "vlmCapacity",
     // 2026-11-16 资产库文件夹与组（§D/05 3.13）
     "AssetFolderLatest", "AssetFolderSummary", "AssetGroupSummary", "listAssetFolders",
     "listAssetGroups", "createAssetGroup", "renameAssetGroup", "deleteAssetGroup",
@@ -140,15 +156,20 @@ describe("api/ai 拆分形态锁", () => {
       "NodePackItem", "NodePackDetail", "BuildResult", "BuildTurn", "Skeleton",
       "BuildSessionMeta", "BuildSessionFull", "WorkflowBuildTaskStatus", "WorkflowBuildTask",
       "RagDoc", "Generation", "ImportAssetResult", "ImportConflict", "ImportConflictPolicy", "TaggerInfo", "TagSnapshot", "TagStat", "VisualPreferenceReason",
+      "FieldSnapshotValue", "FieldSnapshot", "FieldVersionState", "AssetSnapshots",
+      "FieldSnapshotFieldName", "FieldSnapshotResult",
       "RepoSyncRepo", "RepoSyncReport", "WebMaterial", "WebMaterialSearchItem", "PixivUser",
       "InspirationCardImage", "InspirationCardAsset", "ReferenceImage", "ChatArchiveEntry",
       "GbcMossItem", "GbcMoss", "GbcOutline", "GbcTagResult", "SavedGbc",
       "MossLayoutParts", "MossLayoutPayload", "MossLayoutResult", "ChatInitiativeResult",
+      "VlmCapacity",
       "AssetFolderLatest", "AssetFolderSummary", "AssetGroupSummary",
       "ChatInitiativeScanItem", "ChatInitiativeScanResult", "ChatFollowupResult",
       "ChatReactionResult",
       "CharacterRosterMember", "CharacterRosterCandidate", "CharacterRosterResult",
       "CharacterRosterRequest",
+      // 2026-11-29 后台编排：纯类型（运行时不存在，只在源码全集里登记）
+      "WorkflowPortsTask", "RunningWorkflowPlan",
     ]);
     const expectedValues = Object.values(EXPECTED).flat().filter((n) => !typeNames.has(n));
     expect(values.sort()).toEqual([...expectedValues].sort());

@@ -148,6 +148,22 @@ def chat_archives_restore(req: RestoreRequest) -> dict[str, object]:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@router.post("/chat/archives/delete")
+def chat_archives_delete(req: RestoreRequest) -> dict[str, object]:
+    """删除一份归档（2026-11-30 用户需求：「除了恢复还有清除功能」）。
+
+    归档只会越攒越多（每次清缓存/压缩/清对话都新增一份），原先只给「恢复」不给删除，
+    用户想腾盘只能去 data 目录手工删文件。这里把它做进 UI，但**必须由用户显式点删除**：
+    本端点不参与任何自动清理，与 `chat_archive` 模块头「不自动清理旧归档」的约束一致。
+    """
+    from app.services import chat_archive
+    try:
+        removed = chat_archive.delete_archive(req.thread_id, req.name)
+    except chat_archive.ArchiveNameError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "removed": removed}
+
+
 class AppendRequest(BaseModel):
     thread_id: str = "home"
     role: str = "assistant"        # user | assistant

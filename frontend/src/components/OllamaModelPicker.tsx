@@ -1,7 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { ListChecks, Search, X } from "lucide-react";
 import { discoverProviderModels } from "../api/aiProviders";
-import { filterModelNames } from "../lib/modelSearch";
+import {
+  filterByCapability, filterModelNames, modelCapabilityConflict,
+  type ModelCapabilities, type ModelCapability,
+} from "../lib/modelSearch";
+
+const CAPABILITY_LABEL: Record<ModelCapability, string> = {
+  completion: "对话", vision: "视觉理解", embedding: "嵌入",
+};
 
 /**
  * 本机 Ollama 的模型选择器：服务地址 + 已安装模型名。
@@ -9,7 +16,7 @@ import { filterModelNames } from "../lib/modelSearch";
  */
 export function OllamaModelPicker({
   baseUrl, modelName, apiKey = "ollama", urlPlaceholder = "http://localhost:11434/v1",
-  presets = [], onPatch, urlExtra,
+  presets = [], capability, onPatch, urlExtra,
 }: {
   baseUrl: string;
   modelName: string;
@@ -17,11 +24,14 @@ export function OllamaModelPicker({
   urlPlaceholder?: string;
   /** 常用模型名快捷按钮（只是名字提示，不保证本机已安装）。 */
   presets?: string[];
+  /** 本槽位要的能力：下拉只列具备它的模型（能力未知不筛）。 */
+  capability?: ModelCapability;
   /** 地址输入框下方的额外说明/操作（联机手机的回环地址警示用）。 */
   urlExtra?: ReactNode;
   onPatch: (patch: { baseUrl?: string; modelName?: string }) => void;
 }) {
   const [models, setModels] = useState<string[]>([]);
+  const [capabilities, setCapabilities] = useState<ModelCapabilities>(undefined);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
@@ -31,7 +41,7 @@ export function OllamaModelPicker({
     setLoading(true); setErr("");
     try {
       const r = await discoverProviderModels(baseUrl, apiKey);
-      if (r.ok) { setModels(r.models); setQuery(""); }
+      if (r.ok) { setModels(r.models); setCapabilities(r.capabilities); setQuery(""); }
       else setErr(r.error || "读取失败，请确认 Ollama 已启动");
     } catch (error) {
       setErr((error as Error).message);
@@ -40,7 +50,11 @@ export function OllamaModelPicker({
     }
   };
 
-  const filtered = filterModelNames(models, query);
+  const capable = filterByCapability(models, capabilities, capability);
+  const filtered = filterModelNames(capable, query);
+  const hidden = models.length - capable.length;
+  const label = capability ? CAPABILITY_LABEL[capability] : "";
+  const conflict = modelCapabilityConflict(modelName, capabilities, capability);
 
   return <>
     <div className="field">
@@ -75,6 +89,11 @@ export function OllamaModelPicker({
         </button>
       </div>
       {err && <p className="field-hint" style={{ color: "#d23b3b" }}>{err}</p>}
+      {conflict && (
+        <p className="field-hint" style={{ color: "#d23b3b" }}>
+          当前模型 <code>{modelName.trim()}</code> 不支持{label}，请从下面换一个。
+        </p>
+      )}
       {models.length > 0 && (
         <div className="model-list-picker">
           <div className="model-list-tools">
@@ -98,6 +117,9 @@ export function OllamaModelPicker({
             <option value="">{filtered.length > 0 ? "— 选择模型 —" : "— 没有匹配的模型 —"}</option>
             {filtered.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
+          {hidden > 0 && (
+            <p className="field-hint">已隐藏 {hidden} 个不支持{label}的模型。</p>
+          )}
         </div>
       )}
     </div>

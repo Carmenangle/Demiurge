@@ -2,6 +2,8 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from app import db
 from app.services import build_session_store
 from app.services import workflow_build_tasks as tasks
@@ -15,6 +17,11 @@ create table workflow_build_tasks (
     worker_id text not null default '', lease_expires_at integer not null default 0
 )
 """
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_session_store, "SESS_DIR", tmp_path / "build_sessions")
 
 
 def _connection_factory(path):
@@ -79,6 +86,32 @@ def test_cancel_and_start_does_not_reset_live_claim(tmp_path, monkeypatch):
     cancelled = tasks.cancel("queued")
     assert cancelled["status"] == "cancelled"
     assert tasks.get("queued")["status"] == "cancelled"
+
+
+def test_cancel_persists_stop_notice_for_active_task_only(tmp_path, monkeypatch):
+    path = tmp_path / "tasks.db"
+    with _connection_factory(path)() as connection:
+        connection.execute(SCHEMA)
+        connection.executemany(
+            "insert into workflow_build_tasks values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("queued-task", "session", "direct", "二次采样", "{}", "queued", "", "", 1, 1, "", 0),
+                ("done-task", "session", "direct", "已完成", "{}", "done", "", "", 2, 2, "", 0),
+            ],
+        )
+    monkeypatch.setattr(tasks, "get_connection", _connection_factory(path))
+    monkeypatch.setattr(tasks, "_now", lambda: 100)
+    seen = []
+    monkeypatch.setattr(
+        tasks.build_session_store, "apply_task_cancelled",
+        lambda *args: seen.append(args),
+    )
+
+    assert tasks.cancel("queued-task")["status"] == "cancelled"
+    assert seen == [("session", "queued-task", "二次采样")]
+
+    assert tasks.cancel("done-task")["status"] == "done"
+    assert seen == [("session", "queued-task", "二次采样")]
 
 
 def test_claim_is_atomic_and_recovers_only_expired_lease(tmp_path, monkeypatch):

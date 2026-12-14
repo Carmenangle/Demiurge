@@ -102,6 +102,10 @@ export interface Generation {
     turn_id?: string;
     kind?: string;
   }>;
+  /** 资产库组归属（2026-11-18 首页来源标签/跳转用）：一资产至多一组；
+      group_path 为根→叶组名数组（如 ["炼丹素材","厚涂精致"]）。未归组两键缺省。 */
+  group_id?: string;
+  group_path?: string[];
   /** P2-1：素材资产来源（上网素材「落盘即资产记录」；generation 链为空/缺失） */
   source?: string;
   sourceUrl?: string;
@@ -134,6 +138,8 @@ export interface ImportAssetResult {
   /** 原记录在回收站，这次重导把它恢复了可见 */
   revived?: boolean;
   promptFromSidecar?: boolean;
+  /** 图同字节、txt 不同 ⇒ 仅更新了提示词（图没动，2026-11-20） */
+  promptUpdated?: boolean;
 }
 
 /** 同名（内容不同）冲突策略：ask＝交前端弹窗；overwrite＝原位覆盖；rename＝追加 _2/_3。
@@ -167,6 +173,8 @@ export function importAssets(
     duplicates?: number;
     /** 其中原在回收站、这次被显式恢复的条数（也计入 duplicates） */
     revived?: number;
+    /** 其中图同字节、txt 不同 ⇒ 仅更新提示词的条数（也计入 duplicates，2026-11-20） */
+    promptUpdated?: number;
     grouped?: number;
     /** 同名不同内容、策略=ask 时**没有导入**的文件（等前端弹窗决定） */
     conflicts?: ImportConflict[];
@@ -233,7 +241,11 @@ export interface AssetGroupSummary extends AssetFolderSummary {
   name: string;
   /** 空＝顶层组；非空＝组中组（父组 id，任意层） */
   parent_id: string;
+  /** 显示归属仓库（空＝资产库根目录）；只对顶层组有意义，子组继承父组 */
+  repo_id?: string;
   created_at: number;
+  /** 直属成员所在物理仓库（去重、按组内最早成员排序）；导入选组时优先存回这些仓库 */
+  repo_ids?: string[];
 }
 
 /** 每仓库摘要（未归组张数 + 最新封面）。repoIds 来自前端仓库注册表（唯一真源）。 */
@@ -247,10 +259,10 @@ export function listAssetGroups() {
   return apiPost<{ items: AssetGroupSummary[] }>("/rag/asset-groups/list", {});
 }
 
-/** 新建组；parentId 非空＝建在该组内（组中组，任意层）。 */
-export function createAssetGroup(name: string, parentId = "") {
+/** 新建组；parentId 非空＝建在该组内（组中组，任意层）；repoId 非空＝挂在该仓库视图下。 */
+export function createAssetGroup(name: string, parentId = "", repoId = "") {
   return apiPost<{ group: AssetGroupSummary }>("/rag/asset-groups/create", {
-    name, parent_id: parentId,
+    name, parent_id: parentId, repo_id: repoId,
   });
 }
 
@@ -290,12 +302,17 @@ export function listTaggers() {
 }
 
 // 按指定打标器反推（model 空＝默认）。结果已合并落库。
-export function tagGeneration(model: string, id: string, repoId: string, embed: Embed) {
+export function tagGeneration(
+  model: string, id: string, repoId: string, embed: Embed,
+  /** 批量「新建快照并存」：已有当前版时新快照只入库、不顶掉当前版 */
+  keepActive = false,
+) {
   return apiPost<{ ok: boolean; model: string; snapshot_id: string; tags: string[]; total: number }>(
     "/rag/tag", {
       id,
       repo_id: repoId,
       model,
+      keep_active: keepActive,
       ...ragEmbed(embed),
     },
   );
@@ -329,16 +346,25 @@ export function gbcTagAsset(
   vlm: { baseUrl: string; apiKey: string; modelName: string; proxyUrl?: string }, embed: Embed,
   /** 出标签的本地打标器（spec id 或家族名 `wd14` / `pixai`；空＝后端默认 WD14） */
   tagger = "",
+  /** 批量「新建快照并存」：已有当前版时新快照只入库、不顶掉当前版 */
+  keepActive = false,
+  /** 复用资产当前标签跑 GBC（2026-11-18）：不重新打标、不新建标签快照，只产场景图 */
+  reuseActive = false,
 ) {
   // 种子描述由后端用本地打标器标签生成（物体/服装/配饰只认标签），前端不再传
   return apiPost<GbcTagResult>("/rag/gbc-tag", {
-    id, repo_id: repoId, tagger, ...ragGbc(gbc, vlm), ...ragEmbed(embed),
+    id, repo_id: repoId, tagger, keep_active: keepActive, reuse_active: reuseActive,
+    ...ragGbc(gbc, vlm), ...ragEmbed(embed),
   });
 }
 export interface SavedGbc {
   ok: boolean;
   /** 官方完整布局（style/cast/逐项描述；没生成过时后端回空对象） */
   moss_layout?: Partial<MossLayoutPayload>;
+  /** 官方布局里「模型其实没写、靠 GBC 旧描述兜底」的实体名（2026-11-18）。
+   *  空 = 完整；非空 ⇒ 详情页会把它当「残缺」自动补生成一次。compose 会给每个实体
+   *  各补一条 item，所以不能靠 item 条数判断。 */
+  layout_gap?: string[];
   outline?: GbcOutline;
   engine?: Record<string, unknown>;
   created_at?: number;
@@ -362,18 +388,59 @@ export interface MossLayoutPayload {
   parts: MossLayoutParts;
   model?: string;
   elapsed_s?: number;
+  /** 整图观察留痕（2026-11-18）：unlisted＝画面看见但标签漏了、absent＝标签有但画面看不到。
+   *  只作告警依据，不产生实体、不进硬闸（物体真源仍是 WD14 标签）。 */
+  scene?: { unlisted?: string[]; absent?: string[]; [key: string]: unknown };
+  /** 文字与画面观察对账后的策展告警（中文串），详情页直接渲染帮助判断「该补哪些标签」。 */
+  audit?: { warnings: string[] };
 }
 export interface MossLayoutResult extends MossLayoutPayload { ok: boolean }
 export function generateMossLayout(
-  id: string, vlm: { baseUrl: string; apiKey: string; modelName: string; proxyUrl?: string },
+  id: string,
+  vlm: { baseUrl: string; apiKey: string; modelName: string; proxyUrl?: string },
+  signal?: AbortSignal,
 ) {
+  // 5 分钟超时（2026-11-18）：此前不传超时，慢模型＋违规纠正再跑一轮时
+  // 「官方布局生成中…」会无限转圈。前端停止等待即可——后端完成后会回存
+  // asset_gbc，稍后重开详情直接取存档（有布局就不会再自动重跑）。
+  // `signal`（2026-11-19）：删除/切换场景图、或重跑 GBC 时主动中断，
+  // 否则旧请求会一直占着「生成中」，按钮始终不可点。
   return apiPost<MossLayoutResult>("/rag/moss-layout", {
     id,
     vlm_base_url: vlm.baseUrl || "",
     vlm_api_key: vlm.apiKey || "",
     vlm_model: vlm.modelName || "",
     vlm_proxy: vlm.proxyUrl || "",
-  });
+  }, 300_000, signal,
+  "官方布局要视觉模型写 style/角色卡/逐项描述的长 JSON（违规纠正还要再跑一轮），"
+  + "慢模型可能不止 5 分钟；后端仍会完成并存档，稍后重新打开详情可直接取到。");
+}
+
+export interface VlmCapacity {
+  /** 端点是不是本机（回环）——只有本机才按显存算并发 */
+  local: boolean;
+  /** 同时能跑几路视觉模型（批量打标的并发上限） */
+  concurrency: number;
+  /** 为什么是这个数（直接给用户看） */
+  reason: string;
+  gpu_total_mb?: number | null;
+  gpu_free_mb?: number | null;
+  model_mb?: number | null;
+}
+
+/** 本机视觉模型能同时跑几路（2026-11-18 用户定案「智能判断并发，别互相挤」）。
+ *
+ *  唯一真源在后端 `services/vlm_capacity`：云端维持 3；本机按「空闲显存 // 模型体积」算，
+ *  上限 2，算不出来保守取 1。前端不许自己猜——这里只取数。
+ */
+export function vlmCapacity(
+  vlm: { baseUrl: string; modelName: string },
+  timeoutMs = 8000,
+) {
+  return apiPost<VlmCapacity>("/rag/vlm-capacity", {
+    vlm_base_url: vlm.baseUrl || "",
+    vlm_model: vlm.modelName || "",
+  }, timeoutMs, undefined, "容量探测超时——本轮按单并发跑。");
 }
 
 // 标签快照（版本化）：每次反推存一版，可切换/删除
@@ -383,6 +450,12 @@ export function listTagSnapshots(id: string, repoId: string, embed: Embed) {
     id, repo_id: repoId, ...ragEmbed(embed),
   });
 }
+
+// 批量打标预检（2026-11-18）：所选里已用同一打标方式（同 model 快照）打过标的 id 列表。
+// 不同方式的旧快照不在列——重打就是再存一版快照，不拦。
+export function tagPreflight(ids: string[], model: string) {
+  return apiPost<{ tagged: string[]; asked: number }>("/rag/tag-preflight", { ids, model });
+}
 export function activateTagSnapshot(id: string, repoId: string, snapshotId: string, embed: Embed) {
   return apiPost<{ ok: boolean }>("/rag/tag-snapshot/activate", {
     id, repo_id: repoId, snapshot_id: snapshotId, ...ragEmbed(embed),
@@ -391,6 +464,52 @@ export function activateTagSnapshot(id: string, repoId: string, snapshotId: stri
 export function deleteTagSnapshot(id: string, repoId: string, snapshotId: string, embed: Embed) {
   return apiPost<{ ok: boolean }>("/rag/tag-snapshot/delete", {
     id, repo_id: repoId, snapshot_id: snapshotId, ...ragEmbed(embed),
+  });
+}
+
+// 字段版本快照（2026-11-18）：提示词/视觉描述/GBC 场景图与标签同构的版本机制。
+// value 是任意 JSON 载荷：prompt/description 为字符串，gbc_scene 为整份 GBC 产物
+// （切版后端整行还原，前端拿到的 value 是 SavedGbc 形视图）。
+export type FieldSnapshotValue = string | Record<string, unknown>;
+export type FieldSnapshot = {
+  id: string; value: FieldSnapshotValue; model: string; label: string; at: number;
+};
+export type FieldVersionState = { snapshots: FieldSnapshot[]; active: string };
+export type AssetSnapshots = {
+  tags?: { snapshots: TagSnapshot[]; active: string };
+  prompt?: FieldVersionState;
+  description?: FieldVersionState;
+  gbc_scene?: FieldVersionState;
+};
+export type FieldSnapshotFieldName = "prompt" | "description" | "gbc_scene";
+
+/** 详情打开时一次补拉：标签 + 三个字段的版本 bundle（顺带修复标签下拉跨会话不显示） */
+export function listAssetSnapshots(id: string, repoId: string, embed: Embed) {
+  return apiPost<AssetSnapshots>("/rag/asset-snapshots", {
+    id, repo_id: repoId, ...ragEmbed(embed),
+  });
+}
+
+export type FieldSnapshotResult = {
+  field: FieldSnapshotFieldName;
+  value: FieldSnapshotValue | null;
+  snapshots: FieldSnapshot[];
+  active: string;
+};
+
+export function activateFieldSnapshot(
+  id: string, repoId: string, field: FieldSnapshotFieldName, snapshotId: string, embed: Embed,
+) {
+  return apiPost<FieldSnapshotResult>("/rag/field-snapshot/activate", {
+    id, repo_id: repoId, field, snapshot_id: snapshotId, ...ragEmbed(embed),
+  });
+}
+
+export function deleteFieldSnapshot(
+  id: string, repoId: string, field: FieldSnapshotFieldName, snapshotId: string, embed: Embed,
+) {
+  return apiPost<FieldSnapshotResult>("/rag/field-snapshot/delete", {
+    id, repo_id: repoId, field, snapshot_id: snapshotId, ...ragEmbed(embed),
   });
 }
 
@@ -433,9 +552,10 @@ export function describeFromTags(id: string, repoId: string, embed: Embed) {
 
 export function setGenerationDescription(
   id: string, repoId: string, description: string, embed: Embed,
+  opts: { model?: string } = {},
 ) {
   return apiPost<{ ok: boolean }>("/rag/set-generation-description", {
-    id, repo_id: repoId, description, ...ragEmbed(embed),
+    id, repo_id: repoId, description, model: opts.model || "", ...ragEmbed(embed),
   });
 }
 
@@ -473,6 +593,21 @@ export function pruneGenerations(repoId: string, embed: Embed) {
   });
 }
 
+/** 校正「少一层 media 类型目录」的历史记录路径（2026-11-29）。
+ *
+ *  这类记录（早期错误导入留下）两头不一致：清理裂图判「文件还在」一条不删（点了没反应），
+ *  而 local-view 按原路径直读 404（列表全裂图）。这里把记录改对，两端同时恢复。
+ *  `dryRun` 只判定不落库，先给用户看会改哪些；不删文件、不动提示词/标签。
+ */
+export function repairMediaPaths(repoIds: string[], embed: Embed, dryRun = false) {
+  return apiPost<{
+    scanned: number; repaired: number; skipped: number;
+    items: { id: string; old_path: string; new_path: string; skipped?: boolean; new_id?: string }[];
+  }>("/rag/repair-media-paths", {
+    repo_ids: repoIds, dry_run: dryRun, ...ragEmbed(embed),
+  });
+}
+
 /** 孤儿仓库清理（2026-10-18）：把「有记录但不在注册表、也非合成 repo」的仓库也纳入 prune，
  *  只删磁盘文件已缺失的裂图记录。返回孤儿仓库列表与清理条数。 */
 export function pruneOrphanRepos(embed: Embed) {
@@ -503,6 +638,15 @@ export function repoSyncFix(outputDir: string, embed: Embed) {
   return apiPost<{ indexed: number; pruned: number }>("/rag/repo-sync-fix", {
     output_dir: outputDir, ...ragEmbed(embed),
   });
+}
+
+/**
+ * 按需唤醒文本语义索引补齐（维护菜单「补语义索引」）。
+ * 只唤醒后台 worker、不在请求里嵌入；返回主表当前待补条数。
+ * 与 indexVisualGenerations 是两条链：那条编码画面，不读嵌入模型槽。
+ */
+export function reindexAssets() {
+  return apiPost<{ ok: boolean; pending: number }>("/rag/reindex-assets", {});
 }
 
 // ===== P1-3 结构化搜索（FTS5 + asset_tags）＋ P1-2 回收站（2026-10-18） =====
@@ -562,7 +706,7 @@ export function tagFromText(
   repoId: string,
   embed: Embed,
   text: string,
-  opts: { model?: string; label?: string; saveDescription?: boolean } = {},
+  opts: { model?: string; label?: string; saveDescription?: boolean; keepActive?: boolean } = {},
 ) {
   return apiPost<{
     ok: boolean; snapshot_id: string; tags: string[]; total: number;
@@ -574,6 +718,7 @@ export function tagFromText(
     model: opts.model ?? "",
     label: opts.label ?? "",
     save_description: opts.saveDescription ?? true,
+    keep_active: opts.keepActive ?? false,
     ...ragEmbed(embed),
   });
 }

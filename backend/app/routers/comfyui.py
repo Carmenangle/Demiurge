@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from app.config import COMFYUI_BASE_URL
 from app.services import (
     comfy_hosts, comfy_pending, comfyui_client, comfyui_ws_proxy, comfy_launcher, generation_store,
-    image_store, inspiration_store, local_media, repo_meta, workflow_submission,
+    image_store, inspiration_store, local_media, repo_meta, upload_guard, workflow_submission,
     comfy_watchdog,
 )
 from app.services.url_guard import validate_comfyui_url
@@ -277,8 +277,15 @@ def upload_image(
         raise HTTPException(status_code=400, detail=str(e))
     if not _is_up(url):
         raise HTTPException(status_code=400, detail="ComfyUI 未运行，无法上传图片")
+    # 流式读闸（upload_guard 单一属主）：分块读、超限即断。旧实现 file.file.read()
+    # 整读无上限——input 是给 LoadImage 的位图，超大请求只会把后端 RSS 打爆
+    # （2026-11-29 审计 P2）。上限属主 comfyui_client.MAX_UPLOAD_BYTES。
     try:
-        data = file.file.read()
+        data = upload_guard.read_bounded(
+            file.file, limit=comfyui_client.MAX_UPLOAD_BYTES)
+    except upload_guard.UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    try:
         ref = comfyui_client.upload_image(url, file.filename or "upload.png", data,
                                           file.content_type or "image/png")
     except ComfyError as e:
@@ -740,6 +747,31 @@ def web_material_delete(req: WebMaterialDeleteRequest) -> dict[str, object]:
         raise HTTPException(status_code=400, detail=err)
     ok = image_store.delete_web_material(req.output_dir, req.filename)
     return {"ok": ok}
+
+
+class WebMaterialOpenFolderRequest(BaseModel):
+    output_dir: str = ""
+    filename: str = ""
+
+
+@router.post("/web-materials/open-folder")
+def web_material_open_folder(req: WebMaterialOpenFolderRequest) -> dict[str, object]:
+    """在系统资源管理器中定位上网素材文件（素材详情「打开文件夹地址」按钮）。
+
+    为什么不用 `/artifacts/open-folder`：那个端点按**作品域**白名单收窄，素材在
+    作品库根 `_web_materials/`、不属于任何作品域且不是产物白名单形态（会 403）。
+    这里按素材自己的 jail（`image_store.resolve_web_material_path`）解析，只认
+    `_web_materials/` 下的真实文件，防 `../` 逃逸；output_dir 校验与 save/delete 同款。
+    非 Windows / 文件已删返回 ok=false，前端提示降级。
+    """
+    from app.services.collection_artifacts import reveal_in_folder
+
+    if (err := repo_meta.works_root_violation(req.output_dir)):
+        raise HTTPException(status_code=400, detail=err)
+    target = image_store.resolve_web_material_path(req.output_dir, req.filename)
+    if target is None:
+        return {"ok": False, "path": ""}
+    return {"ok": reveal_in_folder(target, select=True), "path": str(target)}
 
 
 # ===== 灵感卡资产库（M1.4）：会话灵感卡升级为资产库可管理成员 =====

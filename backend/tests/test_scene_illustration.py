@@ -207,6 +207,27 @@ def test_提示词场景源只截取锚点所在高潮段并还原破甲():
     assert excerpt == "她猛然转身，披风在雷光里扬起。"
 
 
+def test_第140刀_截断锚点尾部省略号仍定位锚点原段():
+    # 回归背景（2026-11-17 用户实锤「镜47 成图与剧情无关」）：分镜锚点被截断成
+    # 「我把她的腰抓稳……」，尾部省略号使逐字命中失败 ⇒ 相似度够不上 ⇒ 退回
+    # fallback_illustration_anchor 选到视觉高潮段（牵引绳后拉段），而非锚点所在的抓腰段。
+    # 剥掉尾部截断省略号后，逐字命中应回到锚点原段（与不带省略号定位一致）。
+    text = (
+        "我把她的腰抓稳，开始抽送，每一下都退到只剩龟头，再整根捅到底，胯骨撞在臀肉上，"
+        "发出啪啪的响。她的里面又热又软，一层一层的肉裹上来，每次抽出去都被吸住不放，"
+        "带出一大片黏稠的液体，顺着大腿根往下流。\n\n"
+        "窗外的月光洒进来，照在床单上。\n\n"
+        "我伸手抓住牵引绳往后拉，她的上半身被拉起来，背贴到我胸口，头往后仰，"
+        "脖子上的项圈绷紧，这个姿势进得更深，每次捅到底，高潮袭来，她整个人痉挛颤抖，"
+        "崩溃地哭喊出来。"
+    )
+    with_ellipsis = si.illustration_scene_excerpt(text, "我把她的腰抓稳……", expand_context=False)
+    without = si.illustration_scene_excerpt(text, "我把她的腰抓稳", expand_context=False)
+    assert with_ellipsis == without, "截断省略号不得改变锚点定位"
+    assert "开始抽送" in with_ellipsis, "应定位抓腰段，而非牵引绳高潮段"
+    assert "牵引绳往后拉" not in with_ellipsis
+
+
 def test_独立profile场景源取同一高潮段但保留防拦截标记():
     text = "铺垫段。\n\n她猛然@(转)@身，披风在雷光里扬起。\n\n事后收束段。"
     visible = si.illustration_scene_excerpt(text, "披风在雷光里扬起")
@@ -2106,6 +2127,46 @@ def test_第57刀_空数组退回无锚点():
     assert si.parse_anchor_intent('{"anchors": []}') is None
 
 
+def test_第114刀_补段JSON外层数组包裹与尾括号不得静默丢锚点():
+    """根因 B 回归锁（真机实证 2026-11-14，某作品婚纱回正文段后段覆盖仅 16%）。
+
+    本地模型补段常吐 `[{"anchors":[…]}]}`（多包一层数组＋尾部多余括号）。旧实现
+    `json.loads` 失败 ⇒ 退到**单锚点正则兜底**，静默只留第 1 条、score 归 0、段号清空
+    ⇒ 后段补段批 7 条丢 6 条。修复后必须救回**全部**锚点（score/段号正确），绝不退单条。
+    """
+    inner = (
+        '{"anchor": "她仰面躺在枕上。", "paragraphs": [58], "score": 85},'
+        '{"anchor": "他把顶端凑过去。", "paragraphs": [59], "score": 80},'
+        '{"anchor": "机器嗡的一声响。", "paragraphs": [60], "score": 90}'
+    )
+    # ① 多包一层数组＋尾部多余 }（真机 raw 形态，json.loads 失败）。
+    malformed = '[{"anchors": [' + inner + ']}]}'
+    items = si.parse_anchor_intents(malformed)
+    assert [it["anchor"] for it in items] == [
+        "她仰面躺在枕上。", "他把顶端凑过去。", "机器嗡的一声响。",
+    ]
+    assert [it["score"] for it in items] == [85, 80, 90]
+    assert [it["paragraphs"] for it in items] == [[58], [59], [60]]
+    # ② 仅多包一层数组（合法 JSON，旧实现误当裸数组把含 anchors 键的项剔光 ⇒ []）。
+    wrapped = '[{"anchors": [' + inner + ']}]'
+    items2 = si.parse_anchor_intents(wrapped)
+    assert [it["score"] for it in items2] == [85, 80, 90]
+    assert [it["paragraphs"] for it in items2] == [[58], [59], [60]]
+
+
+def test_第114刀_修复包裹不破坏旧单条与裸数组零回归():
+    """修复只针对「多锚点容器被包裹/带尾括号」；旧单条、裸数组、空数组逐字不变。"""
+    # 旧单条形态（无 anchors 键）仍单元素 + score 缺失记 0。
+    single = si.parse_anchor_intents('{"anchor": "她垂下眼。", "composition": "中景"}')
+    assert len(single) == 1 and single[0]["score"] == 0
+    # 裸数组（不裹 anchors 键）仍逐条认。
+    bare = si.parse_anchor_intents('[{"anchor": "甲。", "score": 5}, {"anchor": "乙。", "score": 6}]')
+    assert [it["score"] for it in bare] == [5, 6]
+    # 空数组 / 非 JSON 仍退回无锚点。
+    assert si.parse_anchor_intents('{"anchors": []}') == []
+    assert si.parse_anchor_intents("模型这次什么都没按格式说。") == []
+
+
 def test_全文覆盖_账本段落号解析与缺口审计():
     """覆盖账本：`paragraphs` 必须逐段覆盖；缺口按段号返回，不靠人眼。"""
     raw = (
@@ -2207,6 +2268,50 @@ def test_关键帧合同声明逐段覆盖与说话动作():
     assert si._normalize_image_timing("mid") == "mid"
     assert si._normalize_image_timing("END") == "end"
     assert si._normalize_image_timing("whatever") == "start"
+
+
+def test_第143刀_合同示例为纯格式占位模板无具体场景可抄():
+    """根因锁（根治打地鼠）：旧 few-shot 示例先用婚礼入场具体场景（仓库/红毯/蛮啾/白婚纱），
+    被本地 8B 逐字抄进无关镜 ⇒ 第 138 刀加婚礼指纹守卫；示例「退役」换成剑场/石案/席次单/剑架
+    （隔壁作品场景）⇒ 又被抄进 locale ⇒ 第 142 刀加剑场指纹守卫。每换一个具体示例就长一道
+    词表守卫，对随机场景啥也做不了（用户 2026-11-17 实锤「本质都是敷衍了事」）。本刀根治：
+    示例改**纯格式占位模板**（尖括号 <…> 占位，无任何具体场景/道具/人物可抄），只演示字段
+    结构/密度/起帧对齐图片1/camera_position 格式；两道词表守卫随示例去具体化一并删除，
+    locale/beats 全靠 layer-1 原文 grounding。泛化：对任何作品/随机场景都成立。"""
+    contract = si.ANCHOR_INTENT_CONTRACT
+    override = si.STORYBOARD_JUDGE_OVERRIDE
+
+    # 任何具体场景/道具/人物指纹都不得出现在合同或分镜覆盖序言里（换任何作品都不该有）。
+    for noun in (
+        "剑场", "石案", "席次单", "剑架", "搁剑", "收剑", "宫道", "摊单", "红毯",
+        "蛮啾", "裙撑", "头纱", "银发高马尾", "靴底踩过红", "木台与铁桶",
+    ):
+        assert noun not in contract, f"合同仍带具体场景指纹：{noun}"
+        assert noun not in override, f"分镜覆盖序言仍带具体场景指纹：{noun}"
+    # 示例必须是占位模板（尖括号占位 + 明示按本镜正文/图片1填写），且保留格式演示要素。
+    assert "占位" in contract
+    assert "<场景>" in contract
+    assert "起帧对齐图片1" in contract
+    # 反照抄 + 从本镜事实读取的 layer-1 指令必须存活（根治后唯一机制）。
+    assert "严禁照抄示例" in contract
+    assert "本镜 `locale` 与正文" in contract
+
+
+def test_第143刀_locale反照抄点名locale且禁题材推断():
+    """根因锁（layer 1，根治后唯一机制）：locale 只能取自本镜正文实际写出的空间，禁题材/
+    动作/道具关键词推断（榨乳→挤奶室、母猪→畜栏、读书→图书馆）。规则与示例场景无关
+    （示例已是纯占位模板），不引开放域地点词表；中性举例（书房/读书/图书馆）只用于说明
+    「不得推断」这条规则，不绑本作品题材、不引真实专名、不是可抄的 few-shot 示例。"""
+    contract = si.ANCHOR_INTENT_CONTRACT
+
+    # ① 反照抄条款点名 locale 只能取自正文实际空间。
+    assert "`locale` 只能取自本镜正文实际写出的空间" in contract
+    # ② locale 指令禁题材/动作/道具关键词推断（开放域臆造的治本条款）。
+    assert "不得由题材/动作/道具关键词推断出正文没写的地点" in contract
+    assert "书房" in contract and "图书馆" in contract
+    # layer-1 反照抄措辞逐字存活。
+    assert "严禁照抄示例" in contract
+    assert "本镜 `locale` 与正文" in contract
 
 
 def test_关键帧合同声明逐拍视角():
@@ -2560,3 +2665,247 @@ def test_邻居在单锚点时不编出关系():
     assert si.illustration_anchor_neighbours(_MULTI_TEXT, "她扶住台沿喘气。", [
         "脏项", {"anchor": ""}, {"anchor": "她抬起头，灯下的眼睛里那点东西又沉下去了。"},
     ]) == ("", "她抬起头，灯下的眼睛里那点东西又沉下去了。")
+
+
+def test_第115刀_表格行名吸附_简称唯一命中全名行():
+    """状态稿简称（腓特烈）要吃到重要角色表全名行（腓特烈大帝）的外貌/穿着。"""
+    tables = [{
+        "name": "重要角色表",
+        "columns": ["姓名", "外貌特征", "穿着打扮"],
+        "rows": [["腓特烈大帝", "近两米身高，暗黄色眼睛，黑色长发", "白色婚纱"]],
+    }]
+    out = si.supplement_actor_table_appearance("", ["腓特烈"], tables)
+    assert "腓特烈：【外貌】近两米身高" in out
+    assert "【穿着】白色婚纱" in out
+
+
+def test_第115刀_表格行名吸附_多义不猜():
+    """两个行名都含简称 ⇒ 吸附歧义 ⇒ 不猜，原样返回（宁缺勿错）。"""
+    tables = [{
+        "name": "重要角色表",
+        "columns": ["姓名", "外貌特征", "穿着打扮"],
+        "rows": [
+            ["腓特烈大帝", "近两米身高", "白色婚纱"],
+            ["腓特烈二号", "金色长发", "军装"],
+        ],
+    }]
+    out = si.supplement_actor_table_appearance("", ["腓特烈"], tables)
+    assert out == ""
+
+
+def test_第116刀_固定外貌条目权威_表格同属性不同值剔除():
+    """条目「暗黄色长发」× 表格「黑色长发」＝表格错误更新 ⇒ 剔表格分句。
+
+    用户定案（2026-11-15）：固定外貌以**条目**为权威真源（「正文 > 表格 > 条目」
+    只约束服装与状态）；剧情真改外貌走条目更新，条目与表格随之一致。
+    """
+    block = "腓特烈：【外貌】暗黄色长发、温柔理性的眉眼；巨乳"
+    facts = [("外貌", "近两米身高；黑色长发"), ("穿着", "外套配裙装")]
+    out = si._merge_table_into_block(block, facts)
+    assert "暗黄色长发" in out
+    assert "黑色长发" not in out, "同属性不同值＝表格错误更新，剔"
+    assert "近两米身高" in out, "条目没写的属性 ⇒ 表格照旧补充"
+    assert "外套配裙装" in out, "穿着桶（服装/状态）不受本刀影响"
+
+
+def test_第116刀_条目无值_表格值保留作补充():
+    """条目只写「长发」没写色 ⇒ 表格的「黑色长发」是无冲突补充，保留。"""
+    block = "腓特烈：【外貌】长发及腰；温柔理性的眉眼"
+    facts = [("外貌", "黑色长发")]
+    out = si._merge_table_into_block(block, facts)
+    assert "黑色长发" in out
+
+
+def test_第116刀_同值重复_仍走既有判重不重写():
+    """条目与表格同值 ⇒ 非冲突，既有「完全重复不重写」锁继续生效。"""
+    block = "腓特烈：【外貌】暗黄色长发"
+    facts = [("外貌", "暗黄色长发")]
+    out = si._merge_table_into_block(block, facts)
+    assert out.count("暗黄色长发") == 1
+
+
+_TEXT117 = (
+    "她把电文折起来，塞进婚纱侧面的暗袋里，转头对着那只传令蛮啾。\n\n"
+    "腓特烈低头看着自己手上两枚一模一样的粉戒，指尖颤了一下。"
+)
+
+
+def test_第117刀_同文异景别必并_SFW段不再重复出镜():
+    """第 117 刀（用户实锤「一段话重复镜头生成多次」）：归一化后完全相同的锚点必并，
+    与带无关（带状 lane 只认 NSFW 高潮带 ⇒ SFW 段同文重复全部逃逸：镜10≈镜11）。"""
+    items = [
+        {"anchor": "腓特烈低头看着自己手上两枚一模一样的粉戒，指尖颤了一下。",
+         "framing": "特写，戒指占画面中心", "score": 80, "paragraphs": [16]},
+        {"anchor": "腓特烈低头看着自己手上两枚一模一样的粉戒，指尖颤了一下。",
+         "framing": "中近景，右手占画面右上", "score": 90, "paragraphs": [16]},
+    ]
+    kept = si.dedupe_anchor_intents(items, _TEXT117)
+    assert len(kept) == 1
+    assert kept[0]["score"] == 90, "分数高者留下"
+    assert sorted(kept[0]["paragraphs"]) == [16], "账本并档不丢段"
+
+
+def test_第117刀_闭引号胶连前缀_归一化后同一性成立():
+    """判据把上一段对白的闭引号胶进锚点（「」她把电文…）⇒ 归一化剥引号后
+    与干净锚点同针 ⇒ 并档（旧实现 」 不在剥离表 ⇒ 定位失败逃逸）。"""
+    items = [
+        {"anchor": "她把电文折起来，塞进婚纱侧面的暗袋里，转头对着那只传令蛮啾。",
+         "framing": "中近景", "score": 85, "paragraphs": [9]},
+        {"anchor": "」\n\n她把电文折起来，塞进婚纱侧面的暗袋里，转头对着那只传令蛮啾。",
+         "framing": "中景", "score": 75, "paragraphs": [9, 10]},
+    ]
+    kept = si.dedupe_anchor_intents(items, _TEXT117)
+    assert len(kept) == 1
+    assert kept[0]["score"] == 85
+    assert sorted(kept[0].get("paragraphs") or []) == [9, 10], "账本并档"
+
+
+def test_第117刀_不同句不误并():
+    """文本同一性 lane 只并**归一化后完全相同**的锚点；不同句各自保留（零误并）。"""
+    items = [
+        {"anchor": "她把电文折起来，塞进婚纱侧面的暗袋里。", "score": 80},
+        {"anchor": "腓特烈低头看着自己手上两枚一模一样的粉戒，指尖颤了一下。", "score": 85},
+    ]
+    kept = si.dedupe_anchor_intents(items, _TEXT117)
+    assert len(kept) == 2
+
+
+def test_第119刀_判据直出英文事实_归一化只留ASCII去重限量():
+    """第 119 刀：visual_facts 是词汇无关的内容主路径——判据写什么英文就有什么；
+    中文明文整条丢（中文进英文槽是内容段退化的事故源）；上限 8 条。"""
+    filler = [f"fact {i:02d} filler" for i in range(10)]
+    normalized = si._normalize_anchor_intent({
+        "anchor": "测试锚点。", "score": 80,
+        "image_facts": [
+            "kneeling on all fours", "kneeling on all FOURS ",  # 大小写去重
+            "milk squirting from the breast", "中文事实必须丢",  # 非英文丢
+            "", "  ",  # 空丢
+            *filler, "tail beyond cap",
+        ],
+    })
+    facts = normalized["image_facts"]
+    assert facts[0] == "kneeling on all fours"
+    assert facts[1] == "milk squirting from the breast"
+    assert all(fact.isascii() for fact in facts)
+    assert len(facts) == 8, "上限 8 条"
+    assert not any("中文" in fact for fact in facts)
+    # 旧判据无此字段 ⇒ 空（零回归）。
+    assert si._normalize_anchor_intent({"anchor": "x"})["image_facts"] == []
+
+
+def test_第119刀_合同含visual_facts字段与说明():
+    """只读输出合同必须带上 visual_facts（字段表＋示例＋说明三处齐）。"""
+    system = si.anchor_intent_system("测试判据。", storyboard=True)
+    assert "image_facts" in system
+    assert "英文可见事实" in system
+    assert "image_facts" in si.ANCHOR_INTENT_FIELDS
+
+
+def test_第138刀_actor短名吸附行名后条目段与表格仍融合():
+    """actor「腓特烈」吸附到表格行「腓特烈大帝」后，块重写必须用**行名**匹配条目段头。
+
+    2026-11-21 实锤：`supplement_actor_table_appearance` 把短名（actor）传给
+    `_rewrite_actor_block`，块头精确匹配失败 ⇒ 条目段在场时表格**静默不融合**
+    （既不并入也不新起）；第 116 刀「条目权威剔冲突」对子串名角色整体失效。
+    """
+    entry = "腓特烈大帝：【外貌】身高近两米，暗黄色长发、温柔理性的眉眼；【穿着】连衣裙"
+    tables = [{"name": "重要角色表",
+               "columns": ["姓名", "外貌特征", "穿着打扮"],
+               "rows": [["腓特烈大帝", "近两米身高,黑色长发", "自制白色婚纱"]]}]
+    out = si.supplement_actor_table_appearance(entry, ["腓特烈"], tables)
+
+    assert out != entry, "吸附命中后必须融合，不得静默返回原样"
+    assert "暗黄色长发" in out                    # 条目原文保留
+    assert "黑色长发" not in out, "条目权威：同属性不同值（黑发×暗黄发）剔除"
+    assert "自制白色婚纱" in out, "穿着（状态列）照旧并入"
+
+
+# ── 第 167 刀（T9 shot 2 深挖）：通用状态事实回填 ───────────────────────
+
+def test_状态事实回填_暴露与湿透():
+    scene = {
+        "rating": "nsfw",
+        "narrative": "领口开得低，乳头的位置顶起两个凸点，衬已经湿透了。",
+        "image_facts": ["white wedding gown"],
+    }
+
+    added = si.backfill_state_facts(scene)
+
+    assert "wet translucent fabric over her chest" in added
+    assert "exposed breasts above a low neckline" in added
+    assert scene["image_facts"][0] == "white wedding gown"
+    assert set(added) <= set(scene["image_facts"])
+
+
+def test_状态事实回填_已有同义事实不重复():
+    scene = {
+        "rating": "nsfw",
+        "narrative": "衬已经湿透了。",
+        "image_facts": ["wet translucent fabric"],
+    }
+
+    assert si.backfill_state_facts(scene) == []
+    assert scene["image_facts"] == ["wet translucent fabric"]
+    assert "state_fact_backfills" not in scene
+
+
+def test_状态事实回填_暴露已有事实不重复():
+    fact = "exposed breasts above a low neckline"
+    scene = {
+        "rating": "nsfw",
+        "narrative": "领口开得低，乳头的位置顶起两个凸点。",
+        "image_facts": [fact],
+    }
+
+    assert si.backfill_state_facts(scene) == []
+    assert scene["image_facts"] == [fact]
+    assert "state_fact_backfills" not in scene
+
+
+def test_状态事实回填_成稿已有同义标记不重复():
+    scene = {
+        "rating": "nsfw",
+        "narrative": "衣襟被扯开。",
+        "image_facts": [],
+        "profile_prompt": "the garment pulled open",
+    }
+
+    assert si.backfill_state_facts(scene) == []
+
+
+def test_状态事实回填_指令块线索不算():
+    scene = {
+        "rating": "nsfw",
+        "narrative": "她站着。\n【本帧落点】正文没写的湿透、露出胸这类不得自造。",
+        "image_facts": [],
+    }
+
+    assert si.backfill_state_facts(scene) == []
+
+def test_状态事实回填_SFW不补():
+    scene = {
+        "rating": "sfw",
+        "narrative": "领口开得低，衬已经湿透了。",
+        "image_facts": [],
+    }
+
+    assert si.backfill_state_facts(scene) == []
+
+
+# ── T173（2026-11-24）：机位 ⊆ 视角 ──────────────────────────────────────
+
+def test_T173_第一人称机位必须能由叙事者眼位推导():
+    ok = "叙事者视线·俯视，位于她身后半步"
+    assert si.first_person_camera_conflict(ok, "first_person") == ""
+    # 第三人称不受约束（同一条机位字符串合法）
+    assert si.first_person_camera_conflict(ok, "third_person") == ""
+    # 空机位不是「矛盾」——宁缺勿猜，不判
+    assert si.first_person_camera_conflict("", "first_person") == ""
+
+
+def test_T173_机位写成第三方观察者或落在叙事者身后要拒写():
+    meta = "镜头位于画面上方，俯拍全身"
+    assert "第三方观察者" in si.first_person_camera_conflict(meta, "first_person")
+    behind = "叙事者身后两米，越过肩膀看向她"
+    assert "身后" in si.first_person_camera_conflict(behind, "first_person")
+    assert si.first_person_camera_conflict(behind, "third_person") == ""

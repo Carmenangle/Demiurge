@@ -13,11 +13,12 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 CATEGORY_COMFYUI = "comfyui"
 CATEGORIES = (CATEGORY_COMFYUI, "worldbook", "character", "repo", "rag", "media", "asset",
-              "novel", "narrative", "knowledge", "web", "task")
+              "novel", "narrative", "knowledge", "web", "task", "mcp")
 
 SIDE_EFFECT_READONLY = "readonly"
 SIDE_EFFECT_REVERSIBLE = "reversible"
@@ -43,6 +44,9 @@ class Capability:
     side_effect_level: str = SIDE_EFFECT_READONLY
     channel: str = CHANNEL_SYNC
     handler: str = ""                   # 执行适配器「模块:函数」
+    # 动态绑定（2026-11-17 MCP 受控能力化）：(服务器 id, 工具名)。非 None 时执行走
+    # mcp_capability.invoke_binding 而不是 handler；不进静态 manifest（to_manifest 不含）。
+    dynamic_binding: tuple[str, str] | None = None
 
     def to_manifest(self) -> dict:
         return {
@@ -58,6 +62,27 @@ class Capability:
 
 
 _REGISTRY: dict[str, Capability] = {}
+
+# 动态能力提供者（2026-11-17 MCP 受控能力化）：运行时由桥接层安装（routers/mcp.py
+# 导入期 install），把用户启用的 MCP 服务器工具映射成 Capability 叠加进运行时视图。
+# **静态面不受影响**：build_manifest/all_capabilities/validate_handlers 只认显式注册，
+# 随源码发布的 manifest --check 逐字节合同不变。provider 异常/未安装 ⇒ 空叠加（fail-safe）。
+_DYNAMIC_PROVIDER: Callable[[], list[Capability]] | None = None
+
+
+def set_dynamic_provider(provider: Callable[[], list[Capability]] | None) -> None:
+    """安装/卸载动态能力提供者（None=卸载；测试隔离用）。"""
+    global _DYNAMIC_PROVIDER
+    _DYNAMIC_PROVIDER = provider
+
+
+def dynamic_capabilities() -> list[Capability]:
+    if _DYNAMIC_PROVIDER is None:
+        return []
+    try:
+        return list(_DYNAMIC_PROVIDER())
+    except Exception:  # noqa: BLE001 - 动态面故障不得污染静态面
+        return []
 
 
 def register(capability: Capability) -> None:
@@ -81,11 +106,23 @@ def register(capability: Capability) -> None:
 
 
 def get(operation: str) -> Capability | None:
-    return _REGISTRY.get(operation)
+    cap = _REGISTRY.get(operation)
+    if cap is not None:
+        return cap
+    for dyn in dynamic_capabilities():
+        if dyn.operation == operation:
+            return dyn
+    return None
 
 
 def all_capabilities() -> list[Capability]:
+    """静态注册面（manifest/validate 的真源）；不含动态叠加。"""
     return [_REGISTRY[op] for op in sorted(_REGISTRY)]
+
+
+def runtime_capabilities() -> list[Capability]:
+    """运行时全量面 = 静态注册 + 动态叠加（机械计划校验用）。"""
+    return all_capabilities() + dynamic_capabilities()
 
 
 def build_manifest() -> dict:
@@ -121,7 +158,7 @@ def with_availability(configured_models: set[str] | frozenset[str]) -> list[dict
     needs_model 为 None 恒可用；未配置的模型打 available:false，agent 计划阶段即见缺口。
     """
     out: list[dict] = []
-    for cap in all_capabilities():
+    for cap in all_capabilities() + dynamic_capabilities():
         item = cap.to_manifest()
         item["available"] = cap.needs_model is None or cap.needs_model in configured_models
         out.append(item)
@@ -259,6 +296,9 @@ def read_path_params(operation: str) -> tuple[str, ...]:
 # 维护约定：新能力默认**不进**本表（最小能力面）；确属交付链路必需才加，并补测试。
 FABRIC_DOC_DELIVERY_OPS: frozenset[str] = frozenset({
     "knowledge.load_doc",
+    # 技能扩展契约技能装载（2026-11-17 第③刀）：与 load_doc 同属「按触发场景拉
+    # 技能全文」的交付必需读口；不进则用户安装的契约技能在交付任务里不可见。
+    "skill.load",
     "file.list_dir", "file.read_text", "file.edit",
     "novel.extract_epub", "novel.survey", "novel.charfacts",
     # 增量定位（固化02 §3.9，2026-10-20）：更新版小说必须先用 novel.index 建旧索引、
@@ -1024,7 +1064,8 @@ register(Capability(
     description="按名拉取固化技能/知识全文（readonly）。固化技能（frontmatter 带 skill，"
                 "见目录注入的【固化技能库】清单）命中触发场景时，必须先调用本能力拉全文"
                 "照其结构与质量标准执行，禁止凭目录一句话另搞一套；无 frontmatter 的"
-                "普通知识文档由注入常驻，无需调用。",
+                "普通知识文档由注入常驻，无需调用。装载成功后其 tools 声明的已注册能力"
+                "会随结果解锁进本轮可见清单（审批/路径域合同不变）。",
     params_schema={
         "type": "object",
         "properties": {
@@ -1037,6 +1078,31 @@ register(Capability(
     side_effect_level=SIDE_EFFECT_READONLY,
     channel=CHANNEL_SYNC,
     handler="app.services.capability_handlers:knowledge_load_doc",
+))
+
+# 技能扩展契约化（2026-11-17 第③刀）：skills.json 升级到固化库同款契约
+# （whenToUse+tools+trust），经本能力进 fabric 主循环；与 load_doc 共用解锁钩子。
+
+register(Capability(
+    operation="skill.load",
+    category="knowledge",
+    description="按名装载已启用的技能扩展全文（readonly）。技能扩展（设置页安装，"
+                "见目录注入的【技能扩展】清单）命中触发场景时，调用本能力拉全文"
+                "照其执行；装载成功后其 tools 声明的已注册能力（含 MCP 受控能力）"
+                "会随结果解锁进本轮可见清单（审批/路径域合同不变）。纯提示词技能"
+                "由对话注入常驻，无需调用。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+        },
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+    needs_model=None,
+    side_effect_level=SIDE_EFFECT_READONLY,
+    channel=CHANNEL_SYNC,
+    handler="app.services.capability_handlers:skill_load",
 ))
 
 # 2026-09-08 用户定案：主角归一 / B 态内嵌 / 导入源库（机械操作，不调 LLM）

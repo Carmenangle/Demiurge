@@ -20,7 +20,7 @@
 //   ④ `tid === threadId` 才 `setMessages`（线程已切走则不许回写内存）；
 //   ⑤ 调用点必须留在视图内**原 effect 的位置**（hook 调用序＝ effect 执行序）。
 
-import { type Dispatch, type MutableRefObject, type SetStateAction, useEffect } from "react";
+import { type Dispatch, type MutableRefObject, type SetStateAction, useEffect, useRef } from "react";
 import type { ChatMessage } from "../types/chat";
 import type { Repo } from "../stores/repos";
 import type { useSettings } from "../stores/settings";
@@ -48,11 +48,43 @@ export interface SessionPersistDeps {
   regeneratingIds: Set<string>;
 }
 
+/**
+ * 这一轮里有没有工作流图的结构性变更（2026-11-30）。
+ *
+ * 只比 capturedGraph：AI 编排 apply_ops / 编译提示词写回都改它，而它正是
+ * 「下一次 /s 提交什么」的真源。用 JSON 串比：上游本来就用 JSON.parse(JSON.stringify())
+ * 克隆图，比引用恒等会永远判定为「变了」，反而每次消息变化都落库。
+ *
+ * 无工作流卡（绝大多数对话）⇒ 立即 false，不进字符串化，不拖慢正常保存。
+ */
+function workflowsGraphChanged(next: ChatMessage[], baseline: Map<string, string>): boolean {
+  for (const m of next) {
+    if (!m.workflow) continue;
+    const sig = JSON.stringify(m.workflow.capturedGraph ?? null);
+    if (baseline.get(m.id) !== sig) return true;
+  }
+  return false;
+}
+
+/** 记录「已成功落库的那份图」，作为后续比较的基线。 */
+function rememberGraphs(messages: ChatMessage[], target: Map<string, string>): void {
+  target.clear();
+  for (const m of messages) {
+    if (!m.workflow) continue;
+    target.set(m.id, JSON.stringify(m.workflow.capturedGraph ?? null));
+  }
+}
+
 export function useSessionPersist({
   threadId, chatKey, repo, settings, messages, setMessages, loadedRef, messagesRef,
   activeThreadRef, agentBusyRef, bgRunningRef, snapTimer, scenarioSnapshotTurnRef,
   streamingId, regeneratingIds,
 }: SessionPersistDeps): void {
+  // 最近一次**成功落库**的工作流图签名（msgId → JSON）。用来判断本轮是否只有图变了；
+  // 图变了就不许被"后台有任务在跑"挡掉（见下方 graphDirty 的说明）。
+  const persistedGraphRef = useRef<Map<string, string>>(new Map());
+  // 上面那份基线属于哪个线程：跨线程必须重设，否则不同线程的工作流卡互相污染。
+  const persistedGraphThreadRef = useRef<string>("");
   // 存快照前给图片瘦身：把用户上传的 data:URI 大图落盘转 local-view 小地址。
   // data:URI 只来自用户上传的参考图 → 落 reference/ 子夹，与生成图（仓库根目录）分开。
   const persistDataUri = async (src: string): Promise<string> => {
@@ -74,8 +106,27 @@ export function useSessionPersist({
     if (snapTimer.current) clearTimeout(snapTimer.current);
     const tid = threadId;
     const original = messages;
+    // 基线未建立 / 换了线程（刚加载完或切仓库）⇒ 以当前内存为基线：
+    // 否则首次 effect 会被判成"图变了"而绕过护栏，白白多存一次且丢失护栏的意义；
+    // 跨线程必须重设，不同线程各有各的工作流卡，用旧的基线会永久判"变了"。
+    if (persistedGraphThreadRef.current !== tid) {
+      persistedGraphThreadRef.current = tid;
+      rememberGraphs(original, persistedGraphRef.current);
+    }
     snapTimer.current = setTimeout(async () => {
-      if (bgRunningRef.current || streamingId || regeneratingIds.size > 0) return;
+      // 🔴 「有任务在跑就跳过快照」必须放行一种情况：`capturedGraph` 被改过（2026-11-30 用户实锤）。
+      //
+      // 原护栏挡住的是「流式正文/重生成未终态时把半截内容固化」，那是对的；
+      // 但工作流图的写入（AI 编排 apply_ops / 编译提示词写回）是**结构性变更**，
+      // 跟后台有没有出图毫无关系。用户实际场景：生成的图还在跑（bgRunningRef=true），
+      // 此时点「应用到画布」改了 168.value —— 快照被整个跳过，新图只活在内存里，
+      // 一旦替换刷新就从快照读回**旧图**，表现为「明明写进去了，出图还是原提示词」。
+      //
+      // 判据：这一轮里有没有哪张工作流卡的 capturedGraph 跟已存的快照不同。
+      // 有 ⇒ 即使后台在跑也必须落一次（只落图相关字段，正文仍是内存现值，不会固化半截流式文本
+      // 之外的东西——这里 original 就是当前内存，本来也该存）。
+      const graphDirty = workflowsGraphChanged(original, persistedGraphRef.current);
+      if (!graphDirty && (bgRunningRef.current || streamingId || regeneratingIds.size > 0)) return;
       if (!canCommitSnapshot(
         messagesRef.current, original, activeThreadRef.current, tid,
       )) return;
@@ -83,7 +134,8 @@ export function useSessionPersist({
       const full = await slimSnapshot(original);
       // 图片落盘可能耗时；期间若追加了用户消息、开始新 Agent 或切换仓库，
       // 旧任务连 localStorage/后端都不得写，不能只保护 React 内存。
-      if (agentBusyRef.current || bgRunningRef.current || !canCommitSnapshot(
+      // ⚠ 图变更（graphDirty）不受 bgRunningRef 影响：理由同上，出图与否与图本身无关。
+      if (agentBusyRef.current || (!graphDirty && bgRunningRef.current) || !canCommitSnapshot(
         messagesRef.current, original, activeThreadRef.current, tid,
       )) return;
       // localStorage 只存轻量快取：去掉 capturedGraph，parts / portsPlan 里的 dataURI 已被 slimSnapshot 转成本地 URL。
@@ -94,6 +146,9 @@ export function useSessionPersist({
         localStorage.setItem(chatKey, JSON.stringify(slim));
       } catch { /* 超额等忽略 */ }
       saveSnapshot(tid, full).then(() => {
+        // 落库成功：更新图基线。此后同一份图不再被视作"变更"，
+        // 也就不会因为它而反复绕过「后台在跑」的护栏。
+        rememberGraphs(full, persistedGraphRef.current);
         const turn = full.filter((message) => message.role === "assistant"
           && Boolean((message.text || "").trim())).length;
         if (settings.outputDir && repo?.id && turn > scenarioSnapshotTurnRef.current) {

@@ -6,7 +6,7 @@
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from app.services import attachment_store
+from app.services import attachment_store, upload_guard
 
 router = APIRouter()
 
@@ -17,7 +17,14 @@ async def upload_attachment(
     thread_id: str = Form("home"),
 ) -> dict:
     """上传对话附件到会话级目录；返回 file_id 元信息（前端渲染卡片、随消息透传 agent）。"""
-    data = await file.read()
+    # 流式读闸（upload_guard 单一属主）：分块读、超限即断——旧实现先整读进内存
+    # 再由 save_upload 查上限，一个 4GB 请求会先变成 4GB RSS 才被拒（2026-11-29 审计 P2）。
+    # save_upload 的同文案检查保留作纵深（service 可被其他调用方直调）。
+    try:
+        data = await upload_guard.aread_bounded(
+            file, limit=attachment_store.MAX_UPLOAD_BYTES)
+    except upload_guard.UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     if not data:
         raise HTTPException(status_code=400, detail="空文件不能作为附件")
     name = (file.filename or "").strip() or "attachment.bin"

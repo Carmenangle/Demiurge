@@ -747,6 +747,7 @@ def has_scene_package(item_dir: Path, we_type: str) -> bool:
 def _image_size(path: Path) -> tuple[int, int] | None:
     try:
         from PIL import Image
+        from app.services import image_guard  # noqa: F401 — 解码像素上限属主
         with Image.open(path) as image:
             return int(image.width), int(image.height)
     except Exception:  # noqa: BLE001 [EXC-留痕] 预览尺寸只做标注，读不出不阻断扫描
@@ -1012,8 +1013,115 @@ def migrate_store(from_raw: str, to_raw: str) -> dict:
     }
 
 
+# ── 壁纸库根狱（2026-11-29 审计 R4 P2-1 / P3-1）────────────────────────────
+# `scan`/`resolve_wallpaper` 的 folder 与 path 都是**每请求参数**，只做「path 在 folder 内」
+# 的相对狱等于没狱：`?folder=C:/Users/me&path=C:/Users/me/截图.png` 就是一台任意图片/视频
+# 读取机（缩略图端点回媒体字节），远程持令牌客户端也能拉走照片与截图。
+# 绝对狱：容器根必须落在「壁纸库根集」内，再叠加原有的相对狱。
+# 根集 = 已配置的自定义存储位置 ∪ 默认存储目录 ∪ Steam 库 ∪ Wallpaper Engine 内置资产根。
+# 「已配置的壁纸库地址」（`lg.wallpaperDir`）是**前端设置**、后端没有真源，无法进根集——
+# 故本机（回环）用户自填的任意目录保持可用，远程则由路由层按配置位置收敛（见 docstring）。
+
+
+def _resolve_existing_dir(raw: str) -> Path | None:
+    """把一段路径文本解析为已存在的目录（~ / 环境变量展开，失败返回 None）。"""
+    text = _clean_path_text(raw)
+    if not text:
+        return None
+    try:
+        path = Path(os.path.expandvars(os.path.expanduser(text))).resolve()
+    except (OSError, ValueError):
+        return None
+    try:
+        return path if path.is_dir() else None
+    except OSError:
+        return None
+
+
+def library_roots() -> list[Path]:
+    """壁纸库根集（绝对狱的允许根）：存储位置 + 默认目录 + Steam 库 + WE 资产根。
+
+    Steam 库整库入集而非只收工坊根：本机用户把 `lg.wallpaperDir` 填成
+    `<库>/steamapps/common/wallpaper_engine/projects` 是常见做法，只收工坊根会把
+    本机合法配置挡在门外。远程面不靠这份宽根集兜底，它另有配置位置收敛。
+    """
+    candidates: list[Path] = []
+    try:
+        candidates.append(resolve_store_dir(""))
+    except ValueError:  # pragma: no cover - 默认目录解析不该失败
+        pass
+    candidates.append(DEFAULT_STORE_DIR)
+    candidates.append(CACHE_DIR)
+    try:
+        candidates.extend(steam_libraries())
+    except Exception:  # noqa: BLE001 - 注册表/IO 异常不该让壁纸库整体不可用
+        _log.debug("wallpaper_library::library_roots 解析 Steam 库失败", exc_info=True)
+    try:
+        candidates.extend(wallpaper_engine_asset_roots())
+    except Exception:  # noqa: BLE001
+        pass
+
+    seen: set[str] = set()
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(resolved)
+    return roots
+
+
+def is_library_path(path: str | Path) -> bool:
+    """path 是否落在壁纸库根集内（resolve 后判前缀；解析失败＝不在狱内）。"""
+    try:
+        target = Path(path).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+    for root in library_roots():
+        if target == root or root in target.parents:
+            return True
+    return False
+
+
+def remote_scope_required(client_host: str) -> bool:
+    """该对端的壁纸库访问是否必须过绝对狱（非回环＝远程）。
+
+    与 remote_gate 同一回环判定（`request_guard.is_loopback_client`），不另立一套：
+    两处若漂移，就会出现「闸说本机、狱说远程」的半收敛状态。
+    """
+    from app.services import remote_gate
+
+    return remote_gate.is_remote(client_host)
+
+
+def ensure_library_root(folder: str) -> Path:
+    """绝对狱：`folder` 必须落在壁纸库根集内，否则 ValueError。
+
+    只用于远程分支（路由层判定对端是否回环）；本机不做收敛——「PC 任意路径」是已登记的
+    设计红线，本机用户自填路径必须继续可用。
+    """
+    text = _clean_path_text(folder)
+    if not text:
+        raise ValueError("缺少壁纸存放地址")
+    path = _resolve_existing_dir(text)
+    if path is None:
+        raise ValueError(f"文件夹不存在或不可访问：{text}")
+    if not is_library_path(path):
+        raise ValueError("远程仅可扫描壁纸库内的目录（壁纸库根狱）")
+    return path
+
+
 def resolve_wallpaper(folder: str, path: str) -> Path:
-    """校验 path 确实是 folder 内的媒体文件（缩略图端点用，防越界读文件）。"""
+    """校验 path 确实是 folder 内的媒体文件（缩略图端点用，防越界读文件）。
+
+    这里只有**相对狱**（path ∈ folder）；绝对狱在路由层按对端判定后调
+    `ensure_library_root(folder)` 补上——本机不可收敛，远程必须收敛。
+    """
     root_raw = (folder or "").strip().strip('"')
     if not root_raw:
         raise ValueError("缺少壁纸存放地址")
@@ -1067,6 +1175,7 @@ def thumbnail(source: Path) -> Path | None:
 
 def _image_thumb(source: Path, dest: Path) -> bool:
     from PIL import Image, ImageOps
+    from app.services import image_guard  # noqa: F401 — 解码像素上限属主
 
     with Image.open(source) as opened:
         img = ImageOps.exif_transpose(opened)

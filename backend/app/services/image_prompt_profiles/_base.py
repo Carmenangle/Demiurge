@@ -3,9 +3,13 @@
 函数体逐字节未改，仅模块边界与 import 接线新增。"""
 from __future__ import annotations
 import json
+import logging
 import re
 from collections.abc import Mapping
 from app.services import image_prompt_extract, prompt_clean
+from app.services import pose_facts as _pose_facts
+
+_LOG = logging.getLogger("uvicorn.error")
 
 
 def _diag_list(diag: dict[str, object], key: str) -> list[object]:
@@ -426,6 +430,11 @@ def _scene_for_facts(scene: Mapping[str, object]) -> dict[str, object]:
     """本地校验使用还原后的事实；防拦截标记不得污染格式和事实检查。"""
     restored = _restore_scene_value(scene)
     assert isinstance(restored, dict)
+    # 第 162 刀（T4）：`scene_facts`（本场结构化空间事实）只给下游读，**不进任何提示词/校验**。
+    # 这层投影是 `dict(scene)` 全量复制 ⇒ 不显式丢就会跟着 model payload 一起发给模型。
+    restored.pop("scene_facts", None)
+    # T171：取材窗口结构体不进校验/提示词（模型侧由 narrative 的两块标题承载）。
+    restored.pop("frame_scope", None)
     protected = scene.get("protected_narrative")
     if isinstance(protected, str) and protected.strip():
         restored["narrative"] = image_prompt_extract.restore_jailbreak(protected)
@@ -498,6 +507,11 @@ def _scene_for_model(scene: Mapping[str, object]) -> dict[str, object]:
     「有出处就按事实写具体」举的例子全是手/臀，器官类没有先例）。
     """
     result = _strip_narrator_from_model_view(scene)
+    # 第 162 刀（T4）：本场结构化空间事实**不进模型载荷**（同上，投影是全量复制）。
+    result.pop("scene_facts", None)
+    # T171：取材窗口的**结构体**只作代码侧观测（模型侧已由 narrative 的两块标题承载），
+    # 投影是全量复制 ⇒ 必须显式丢，否则会变成第二份窗口事实。
+    result.pop("frame_scope", None)
     # 2026-10-30：模型载荷同样只带**画面主体自己的**外貌段——否则同场景非主体的角色条目
     # 会被模型当成主体形象写进画面（男指挥官吃到女角色外貌的直接来源之一）。
     result["appearance"] = _subject_scoped_appearance(result)
@@ -520,6 +534,14 @@ def _scene_for_model(scene: Mapping[str, object]) -> dict[str, object]:
 
 
 def _character_names(scene: Mapping[str, object]) -> list[str]:
+    """场景里**已登记**角色名（actors → subjects，去重保序）。
+
+    ⚠ T170（2026-11-24）试过把 `frame_subjects` 也并进来，**否决**：判据自造的
+    画面主体（`塞蕾娜` 这类不在角色表里的名字）一旦进名单就会被分到一个序号指代
+    （`the third adult character`），既丢身份锚、又与「只有角色表里的人需要匿名化」
+    的设计相反。第 35 刀端到端锁（`test_第35刀_端到端_提取器主体落进帧场景`）就是要
+    这种名字**保持本名**。载荷守卫因此也只认这一份名单（见 `moss.assert_model_payload`）。
+    """
     names: list[str] = []
     actors = scene.get("actors")
     if isinstance(actors, list):
@@ -591,6 +613,46 @@ def _anonymize_prompt_names(prompt: str, scene: Mapping[str, object]) -> str:
     for name, label in zip(names, _character_labels(len(names)), strict=False):
         prompt = _replace_character_name(prompt, name, label)
     return prompt
+
+
+# T173（2026-11-24）：替换层的**可解析性后置条件**。
+# 真机现象：机位短语被中性化替换后留下断裂句（`view her chest, slightly to the left`）。
+# 只判**硬特征**（功能词连排 / 悬空介词 / 标点叠排），不判「读着顺不顺」——
+# 判强了会误杀正常文本，那就变成第二个属主。
+_FUNCTION_WORDS = (
+    "of", "to", "for", "with", "from", "in", "on", "at", "by", "and", "or", "the", "a", "an",
+)
+_FUNCTION_RUN_RE = re.compile(
+    r"\b(?:" + "|".join(_FUNCTION_WORDS) + r")\b"
+    r"(?:[ \t]+\b(?:" + "|".join(_FUNCTION_WORDS) + r")\b){2,}",
+    re.I,
+)
+_ORPHAN_PREP_RE = re.compile(
+    r"\b(?:in|on|at|of|to|with|from|by|for)\s*[,.;:!?]",
+    re.I,
+)
+_PUNCT_RUN_RE = re.compile(r"[,;:]{2,}|,\s*[.;:]|[.;:]\s*,")
+
+
+def replacement_readability_errors(original: str, replaced: str) -> list[str]:
+    """替换后仍须成句（T173）：返回空表＝可交付，非空＝**回退未替换版本**。
+
+    只在「文本真的被改过」时判；原文本来就带这些特征（模型自己写坏的）不算替换的账。
+    """
+    before = str(original or "")
+    after = str(replaced or "")
+    if not after.strip() or after == before:
+        return []
+    errors: list[str] = []
+    for pattern, label in (
+        (_FUNCTION_RUN_RE, "功能词连排"),
+        (_ORPHAN_PREP_RE, "悬空介词"),
+        (_PUNCT_RUN_RE, "标点叠排"),
+    ):
+        found = pattern.search(after)
+        if found and not pattern.search(before):
+            errors.append(f"替换后{label}：{found.group(0)[:40]}")
+    return errors
 
 
 def _anonymize_scene_characters(scene: Mapping[str, object]) -> dict[str, object]:
@@ -676,7 +738,9 @@ _SCENE_ACTION_RULES = (
     (r"(?:双腿|大腿|腿).{0,8}(?:压|架|搭).{0,10}(?:对方|他的|她的)?肩", "legs raised over the partner's shoulders"),
     (r"火车便当|抱离地面.{0,12}(?:悬空|贴住)|悬空.{0,12}(?:抱|贴住)", "standing suspended carry position"),
     (r"(?:^|[^0-9])69(?:式|姿势|体位)|六九式|上下交叠", "mutual oral 69 position"),
-    (r"伸手", "reaching out"),
+    # 第 108 刀：旧词形 `伸手` **不是** `伸出手` 的子串 ⇒ 正文写「伸出手去牵她的手」时
+    # 本条整条空（真机镜5 同族）。补「出」形，其余词形逐字不变。
+    (r"伸(?:出)?手", "reaching out"),
     (r"抓住.{0,4}手腕|握住.{0,4}手腕", "gripping wrist"),
     (r"拉向|拽向|拖向", "pulling another person"),
     (r"推开|推向|推动", "pushing"),
@@ -704,13 +768,14 @@ _SCENE_ACTION_RULES = (
     (r"(?:看着|瞧着|望着|观看)[^。！？!?\n]{0,8}(?:她|他|她们|他们|两人|二人|这一幕|这一切)",
      "watching them"),
     (r"抬头|仰头", "raising head"),
-    (r"低头|垂首", "lowering head"),
+    (r"低头|垂首|头垂|垂下", "lowering head"),
     (r"站起|站立|站在", "standing"),
     (r"坐下|坐在", "sitting"),
     (r"跪下|跪在", "kneeling"),
     (r"靠在|倚在", "leaning"),
     (r"俯身|弯腰", "bending forward"),
-    (r"躺下|躺在|卧在", "lying down"),
+    (r"侧躺|侧卧", "lying on her side"),
+    (r"躺下|躺在|卧在|躺着", "lying down"),
     (r"拥抱|抱住", "embracing"),
     (r"亲吻|吻住", "kissing"),
     (r"攻击|交战|战斗", "fighting"),
@@ -756,8 +821,9 @@ _SCENE_ACTION_RULES = (
      r"[^。！？!?\n]{0,10}(?:臀|屁股|臀瓣|臀肉|臀部)",
      "bending forward with her buttocks raised"),
     # 「抬高/献上臀部」独立成支（两个语序都要认：「翘起屁股」与「臀部高高翘起」）。
-    (r"(?:翘起|撅起|抬高|抬起|挺起)[^。！？!?\n]{0,6}(?:臀|屁股|臀部)|"
-     r"(?:臀|屁股|臀部)[^。！？!?\n]{0,6}(?:翘起|撅起|抬高|抬起|挺起)",
+    # 第 134 刀：补「翘得/撅得/抬得/挺得」补语形（真机「屁股翘得高高的」旧表整条空）。
+    (r"(?:翘起|撅起|抬高|抬起|挺起|翘得|撅得|抬得|挺得)[^。！？!?\n]{0,6}(?:臀|屁股|臀部)|"
+     r"(?:臀|屁股|臀部)[^。！？!?\n]{0,6}(?:翘起|撅起|抬高|抬起|挺起|翘得|撅得|抬得|挺得)",
      "arching her back with her buttocks raised"),
     # 2026-09-20 第 24 刀（用户实锤）：L3 兜底**丢掉了剧情里的体位动作** ——「两名女主角
     # 翘起屁股、掰开臀瓣」在成稿里一条都没有，只剩 `looking back / looking at`。
@@ -786,16 +852,89 @@ _SCENE_ACTION_RULES = (
     (r"(?:献上|亮出|露出|暴露|敞开|展露)[^。！？!?\n]{0,12}(?:小穴|后庭|肛门|穴)|"
      r"(?:小穴|后庭|肛门)[^。！？!?\n]{0,12}(?:露出|裸露|暴露|敞开|展露)",
      "exposing her pussy and anus"),
+    # ── 第 118 刀（2026-11-15 用户实锤「NSFW 桥段内容段变结构样本」）：堕落婚礼章
+    #    高频动作词此前全部不命中 ⇒ 内容段只剩环境 tag＋机械兜底（"the concrete
+    #    action is opening"）。以下各支同样**只认同句明确出处**（`[^。！？!?\n]`），
+    #    不跨句、不凭空；英文事实供 `_is_action_fact` 走动作槽。
+    (r"双膝跪地|跪撑|跪趴|跪在[^。！？!?\n]{0,8}(?:地|床|毯|板|上)",
+     "kneeling on all fours"),
+    (r"牵引绳[^。！？!?\n]{0,8}(?:压|拉|拽|提)|拽着[^。！？!?\n]{0,4}牵引绳|"
+     r"牵着[^。！？!?\n]{0,4}牵引绳",
+     "tugging the leash"),
+    (r"项圈[^。！？!?\n]{0,10}(?:扣|锁|套|绕)|扣上[^。！？!?\n]{0,6}项圈",
+     "fastening the collar around the neck"),
+    (r"榨乳器[^。！？!?\n]{0,12}(?:罩|扣|开关|吸)|罩子[^。！？!?\n]{0,4}扣上",
+     "milking machine cups attached and running"),
+    (r"奶水[^。！？!?\n]{0,8}(?:喷|流|挤)|挤[^。！？!?\n]{0,4}奶|吸[^。！？!?\n]{0,6}奶",
+     "milk squirting from the breast"),
+    # 第 140 刀：口支必须**认明确男根出处**（宁缺勿猜）。旧口支「张开嘴…含/塞/吞」对象盲
+    # ⇒ 镜16「张开嘴含住（手指）、舌头从指根舔到指尖」也判 oral penetration，与 licking
+    # fingers 并存、把舔手指画成口交插入。改为两序都要求男根名词同句在场：男根→含/塞/吞，
+    # 或 张开嘴→含/塞/吞→男根；无男根出处（手指/空口）⇒ 不判口交。
+    (r"(?:龟头|肉棒|阴茎|阳具|柱身)[^。！？!?\n]{0,10}(?:塞|顶|插|送|含|吞)|"
+     r"张开嘴[^。！？!?\n]{0,10}(?:含|塞|吞)[^。！？!?\n]{0,8}(?:龟头|肉棒|阴茎|阳具|柱身)",
+     "oral penetration"),
+    (r"一点一点往里吞|吞到[^。！？!?\n]{0,8}(?:深处|喉咙)|喉咙放松[^。！？!?\n]{0,8}吞",
+     "deep-throating"),
+    (r"抽送|捅到底|一抽一送",
+     "penetrative thrusting from behind"),
+    (r"绷成[^。！？!?\n]{0,4}弓|腰[^。！？!?\n]{0,2}弓起|整个人[^。！？!?\n]{0,4}绷成",
+     "arching the back taut"),
+    (r"痉挛|一抽一抽",
+     "trembling in spasms"),
+    (r"发抖|颤抖|发颤",
+     "trembling"),
+    (r"舔[^。！？!?\n]{0,12}(?:指根|指尖|手指)",
+     "licking fingers"),
+    # ── 第 134 刀（2026-11-17 用户实锤「NSFW 镜全是同一场景单人肖像」）：
+    #    【本帧落点】合同要静态状态，旧表只认过程动词 ⇒ 露乳/露臀/挂奶/龟头抵/
+    #    后抱/皱纱全部整条空。各支同样只认同句明确出处，不跨句、不凭空。
+    (r"(?:乳房|双乳|乳肉)[^。！？!?\n]{0,8}(?:露出|裸露|袒露|露在)|"
+     r"(?:露出|袒露)[^。！？!?\n]{0,8}(?:乳房|双乳)",
+     "exposed breasts"),
+    (r"(?:露出|裸露|敞开)[^。！？!?\n]{0,10}(?:臀肉|臀瓣)|"
+     r"(?:臀肉|臀瓣)[^。！？!?\n]{0,8}(?:露出|裸露)",
+     "exposed buttocks"),
+    (r"奶水[^。！？!?\n]{0,6}(?:挂|滴|淌)|(?:挂|滴|淌)[^。！？!?\n]{0,6}(?:奶水|乳汁)|"
+     r"乳头[^。！？!?\n]{0,8}(?:奶水|乳汁)",
+     "milk dripping from the nipples"),
+    (r"(?:龟头|肉棒)[^。！？!?\n]{0,6}(?:抵|贴|蹭)",
+     "glans pressing against her"),
+    (r"从后面[^。！？!?\n]{0,6}(?:抱|搂)|(?:抱|搂)[^。！？!?\n]{0,4}从后面",
+     "embracing her from behind"),
+    (r"(?:婚纱|裙身|裙子)[^。！？!?\n]{0,8}皱巴巴|皱巴巴[^。！？!?\n]{0,6}(?:挂|穿|披)",
+     "disheveled wedding gown"),
 )
 
 
 def _scene_action_tags(scene: Mapping[str, object]) -> list[str]:
-    """从事实底座保守映射可见动作；只识别明确动词，不为纯肖像编造姿态。"""
+    """从事实底座保守映射可见动作；只识别明确动词，不为纯肖像编造姿态。
+
+    第 119 刀：`scene["image_facts"]`（判据直出的英文可见事实）**优先直采**——
+    词汇无关的内容主路径；`_SCENE_ACTION_RULES` 映射降级为「判据没给事实时」的
+    兜底（无 visual_facts 键 ⇒ 逐字节旧路径）。判据短语已按合同自筛（只写看得到
+    的、ASCII、去重），此处不再做语义过滤。
+    """
+    raw_facts = scene.get("image_facts")
+    tags = [
+        str(item).strip().lower()
+        for item in (raw_facts if isinstance(raw_facts, list) else [])
+        if str(item).strip()
+    ]
     source = "\n".join((
         str(scene.get("narrative") or ""),
         str(scene.get("draft_prompt") or ""),
     ))
-    tags = [tag for pattern, tag in _SCENE_ACTION_RULES if re.search(pattern, source)]
+    # 第 140 刀：动作规则按【本帧落点】锚点句收敛（与第 112 刀肢体事实同口径）。
+    # 合同要求「姿态/动作只取锚点这一句，锚点前/后动作只定场景/服装/光线/位置」；旧实现
+    # 扫全窗口 ⇒ 锚点后的龟头抵/露臀（镜26）、锚点前的牵引绳/抽送（镜47）泄漏成本帧动作，
+    # 成图与锚点画面不匹配。有锚点标记 ⇒ 规则表只扫锚点句；无标记（非逐镜调用）⇒ 逐字旧行为。
+    # ⚠ 只收敛**中文规则表**这一路；image_facts 直采与英文底座 ASCII 路逐字不动。
+    _rule_narrative = str(scene.get("narrative") or "")
+    _anchor_match = re.search(r"锚点：([^\n]+)", _rule_narrative)
+    if _anchor_match:
+        source = "\n".join((_anchor_match.group(1), str(scene.get("draft_prompt") or "")))
+    tags.extend(tag for pattern, tag in _SCENE_ACTION_RULES if re.search(pattern, source))
     if _COMPOUND_THROAT_INTERCOURSE in tags:
         tags = [tag for tag in tags if tag not in {
             "one hand gripping the partner's throat", "penetrative intercourse", "bending forward",
@@ -808,7 +947,22 @@ def _scene_action_tags(scene: Mapping[str, object]) -> list[str]:
     for segment in (str(scene.get("draft_prompt") or ""), str(scene.get("narrative") or "")):
         if segment.strip() and segment.isascii():
             tags.extend(match.group(0).lower() for match in _ANIMA_ACTION_RE.finditer(segment))
-    return list(dict.fromkeys(tags))
+    tags = list(dict.fromkeys(tags))
+    # 第 108 刀：两条通道**合流**。通用动作表的 `reaching out` / 英文底座的 `reaching`
+    # 都是**无归属**的裸串，且不在冻结事实集里 ⇒ 第 65／108 刀的精确匹配追加看不见它、
+    # 视频 `frame_limb_facts` 也读不到它。第一人称下画面里唯一可见主体就是那位角色 ⇒
+    # 裸串被生图模型读成「**她**伸出手」，正是用户报的「选了第一人称，结果不是」。
+    # ⇒ 本帧确有叙事者手类事实时剔掉裸串；归属版由 `_first_person_limb_entry_phrasing`
+    #   机械追加（`viewer's own hand reaching out`），语义不丢、归属明确。
+    # ⚠ 剔在**账本 expected 的同一源头**（`prompt_field_ledger` 也调本函数）⇒ 零新增假红面。
+    # ⚠ 零回归：第三人称／无手类事实（伸手的是画面里那位角色）⇒ 一条不剔。
+    # ⚠ 已登记边界：同一帧里「我牵她的手」与「她伸手接信」并存时，后者那条裸串一并被剔
+    #   —— 通用通道本就不带归属，留着也表达不了「她伸手」；宁缺勿猜（第 43／47 刀同口径）。
+    if (str(scene.get("viewpoint") or "").strip() == "first_person"
+            and _FP_UNOWNED_REACH_TAGS.intersection(tags)
+            and _FP_HAND_FACT_TEXTS.intersection(_narrator_limb_facts(scene))):
+        tags = [tag for tag in tags if tag not in _FP_UNOWNED_REACH_TAGS]
+    return tags
 
 
 # ── 动作事实的「同部位已写过动作」冲突闸（2026-09-21 第 29 刀，用户定案口径） ──
@@ -964,6 +1118,14 @@ _VISUAL_FACT_RULES: tuple[tuple[str, str, str], ...] = (
     # 只翻译可视属性、不含角色专名；输出判据放宽到「银发 + 马尾/头发」同句，避免模型写
     # `silver high ponytail` 却被判「没写银发」而重复补一条。
     (r"银发|银色?(?:长发|秀发|高马尾)|一头银色", "silver hair", r"\bsilver\b[^.]{0,24}\b(?:hair|ponytail)\b"),
+    # 第 112 刀（用户实锤「发色外貌特征丢失」）：卡稳定外貌此前零映射 ⇒ 账本 appearance
+    # 期望空 ⇒ LLM 漏写时无机械补全（上一版碰巧 LLM 写了，这一版去写动作把外貌丢了）。
+    # 与 2026-11-11 银发/狐耳同族：只翻译可视属性、不含角色专名；输出判据放宽到同句。
+    # 2026-11-22：输出判据放开 golden-blonde 变体（用户验收「golden-blonde hair with a deep warm
+    # tone」的渲染效果；dark[- ]yellow 强制措辞曾把成稿钉死在模型不熟悉的生造词上）。
+    (r"暗黄色?长发|暗黄[^，。]{0,6}长发|黄发|一头暗黄", "dark yellow long hair", r"\b(?:dark[- ]yellow|golden[- ]blonde?|blonde)\b[^.]{0,24}\bhair\b"),
+    (r"身高近两米|近两米|身高[^，。]{0,4}两米", "nearly two meters tall", r"\bnearly two meters\b|\btwo[- ]meters? tall\b"),
+    (r"温柔理性[^，。]{0,4}眉眼|温柔[^，。]{0,4}眉眼|理性的眉眼", "gentle rational eyes", r"\b(?:gentle|rational)\b[^.]{0,24}\beyes\b"),
     (r"高马尾", "a high ponytail", r"\b(?:high )?ponytail\b"),
     (r"狐耳|狐妖耳", "fox ears", r"\bfox ears\b"),
     (r"蕾丝眼罩|面具式眼罩", "a lace eye mask", r"\b(?:lace )?eye (?:mask|blindfold)\b"),
@@ -995,6 +1157,18 @@ _VISUAL_FACT_RULES: tuple[tuple[str, str, str], ...] = (
     (r"锁链|镣铐", "iron chains restraining the wrists", r"\b(?:iron )?(?:chains?|shackles?).{0,30}(?:wrists?|arms?)|\b(?:wrists?|arms?).{0,30}(?:chains?|shackles?)"),
     (r"石板|石台|石床", "a cold stone slab", r"\bcold stone (?:slab|platform)\b"),
     (r"囚衣", "a pale prisoner's robe", r"\bpale prisoner's robe\b|\bprison (?:robe|garment)\b"),
+    # ── 第 118 刀（堕落婚礼章状态事实）：裙堆腰／湿痕扩散／露臀——长驻状态进
+    #    `depicted with` 槽（与动作槽分工见 :1025 注）。
+    (r"(?:后摆|裙摆|婚纱)[^。！？!?\n]{0,8}(?:堆|掀|卷)[^。！？!?\n]{0,8}腰",
+     "the wedding gown bunched up around her waist",
+     r"\bwedding gown\b[^.]{0,24}waist|\bbunched up around (?:her |the )?waist\b"),
+    (r"湿痕[^。！？!?\n]{0,6}(?:扩大|扩散)|白纱[^。！？!?\n]{0,8}湿痕|"
+     r"(?:婚纱|白纱)上[^。！？!?\n]{0,4}湿痕",
+     "dark wet stains spreading on the white gown",
+     r"\b(?:dark )?wet stains\b"),
+    (r"(?:臀肉|臀|屁股)[^。！？!?\n]{0,10}(?:冒出来|露出|光裸)",
+     "bare buttocks exposed beneath the wedding gown",
+     r"\bbare buttocks\b|\bbuttocks\b[^.]{0,24}exposed\b"),
 )
 
 
@@ -1239,6 +1413,9 @@ _SCENE_CONTACT_RULES = (
     (r"(?:捏|掐|揉|抚弄|抚摸|摩挲|按住|捂住|抓住|攥住|握住|摸着|扶着)"
      r"[^。！？!?\n]{0,10}(?:臀部|屁股|臀肉|臀瓣|臀|腰肢|腰)",
      "a hand resting on her buttocks"),
+    # 第 136 刀：把字句语序（「我把她的腰抓稳」）旧表动词在前整条空。
+    (r"把[^。！？!?\n]{0,12}(?:腰肢|腰)[^。！？!?\n]{0,6}(?:抓|握|搂|抱|扶|按)",
+     "a hand gripping her waist"),
     (r"(?:抚弄|抚摸|揉|按|挑弄|摩挲|插入)"
      r"[^。！？!?\n]{0,10}(?:阴阜|私处|小穴|下体|花穴|腿间|股间)",
      "a hand touching her crotch"),
@@ -1340,6 +1517,10 @@ _NARRATOR_LIMB_RULES: tuple[tuple[str, str], ...] = (
 #   ⚠ 目标部位**刻意只收 胸/乳 与 脸** —— 25 刀 `_SCENE_CONTACT_RULES` 已管 臀/腰/私处
 #     （多人帧走 `has a hand resting on her buttocks`），此处再收会与之**重复出两条事实**。
 #   ⚠ 同 43 刀「宁漏不编」：只在**同一分句内**、**邻接且不跨句**（≤10 字）时产出。
+#   ⚠「牵手／握手」是**单独一条**（第 47＋ 刀，2026-11-13 用户真机缺漏）：牵手的目标部位是
+#     **对方的手**（她的手），既不在 `_SCENE_CONTACT_RULES` 的臀/腰/私处集里、也不是胸/脸，
+#     故不重复；且宾语**必须显式带「她的／他的」**，把「她牵起我的手」这类反向动作挡在门外
+#     （宁漏不编：只认「叙事者的手主动握住对方的手」）。
 # ---------------------------------------------------------------------------
 _HAND_NOUN = r"(?:双手|两只手|一只手|手掌|巴掌|手指|指尖|手臂|双臂|手)"
 
@@ -1355,6 +1536,11 @@ _HAND_SELF_DENY = r"(?!自己的|自身)"
 
 _HAND_GAP = rf"(?:{_HAND_SELF_DENY}[^。！？!?\n]){{0,10}}"
 
+
+# 牵手／握手专用：宾语必须是**对方的手**（她的／他的），叙事者的手从「我／无第三人称施动者」
+# 判定（与 `_hand_facts` 的句级门槛同口径）；反向动作（她牵起我的手）因宾语是「我的」被挡下。
+_HELD_HAND = r"(?:手指|指尖|指节|手腕|手)"
+_HOLD_GAP = r"[^。！？!?\n]{0,8}"
 
 # ⚠⚠ 措辞**必须以 `hands` 开头**（不可写 `a hand …`）：`_ACTION_FACT_LEAD_RE`（`:2997`）刻意
 #   只认 `both hands?`／`two hands?`／`hands?` 与**男根一族**（认冠词的放宽只给器官类），
@@ -1372,6 +1558,28 @@ _NARRATOR_HAND_RULES: tuple[tuple[str, str], ...] = (
     (rf"{_HAND_NO_THIRD_OWNER}{_HAND_NOUN}{_HAND_GAP}"
      rf"(?:拍|扇|抚摸|捧住|托起|托|捧|捏|掐|按){_HAND_GAP}{_FACE_NOUN}",
      "hands touching her face"),
+    # 第 47＋ 刀（2026-11-13 用户真机缺漏）：牵手／握手 —— 叙事者的手主动握住**对方的手**。
+    # 动词锚定（不要求显式主语手名词，覆盖「我牵起她的手」「牵起她的手」这类主语隐含写法）；
+    # 宾语必须显式「她的／他的」手 ⇒ 反向动作「她牵起我的手」不中（宁漏不编）。
+    # ⚠ 词干口径必须一致（2026-11-13 补）：首版 `牵`/`挽` 收裸词干、`握/攥/扣/勾` 只收
+    #   「住」形 ⇒ 「着」形全漏，真机原句「我**拽**着她的手腕」整条产不出事实（30 形漏 17）。
+    #   一律收**裸词干**（体态由后面的间隙吸收），并补齐拉拽族 `拽/拉/拖/扯`。
+    #   已登记边界：「十指相扣」这类**互易式**无「她的手」宾语 ⇒ 不收（宁漏不编）。
+    (rf"(?:牵|握|攥|扣|勾|挽|拽|拉|拖|扯)"
+     rf"{_HOLD_GAP}(?:她的|他的){_HELD_HAND}",
+     "hands holding her hand"),
+    # 第 136 刀：把字句握乳（「把那只乳房整个握在手里」）与「握不住＋指缝/肉」
+    # 补语形（真机镜 19 锚点「一只手掌根本握不住，从指缝里挤出来的肉…」）。
+    # 句级门槛（_hand_facts）挡第三人称领有（「她把乳房握在手里」不认）。
+    (rf"把[^。！？!?\n]{{0,12}}{_BREAST_NOUN}[^。！？!?\n]{{0,10}}(?:握|抓|攥|捏|揉)",
+     "hands grabbing her breasts"),
+    (rf"{_BREAST_NOUN}[^。！？!?\n]{{0,12}}握不住|握不住[^。！？!?\n]{{0,12}}(?:指缝|肉)",
+     "hands grabbing her breasts"),
+    # 第 136 刀：把字句抓腰（「我把她的腰抓稳」）——单主体帧通道（`_narrator_limb_facts`）；
+    # 多主体帧走 `_SCENE_CONTACT_RULES` 的同形规则。句级门槛（_hand_facts）挡第三人称领有
+    # （「她把自己的腰抓稳」不认）。措辞以 hands 开头（见上方 ⚠⚠ 锁）。
+    (r"把[^。！？!?\n]{0,12}(?:腰肢|腰)[^。！？!?\n]{0,6}(?:抓|握|搂|抱|扶|按)",
+     "hands gripping her waist"),
 )
 
 
@@ -1385,6 +1593,19 @@ _THIRD_PARTY_RE = re.compile(r"她|他")
 _NARRATOR_LIMB_FACT_TEXTS = frozenset(
     phrase for *_rest, phrase in (*_NARRATOR_LIMB_RULES, *_NARRATOR_HAND_RULES)
 )
+
+
+# 第 108 刀：手/臂类**子集**（器官类不在内）。用途有二：
+#   ① 首行追加「归属＋伸出手」限定（器官类自带动态动词，且第 65 刀那批锁全用器官类）；
+#   ② 通用动作通道合流的判据（本帧确有叙事者的手在动 ⇒ 无归属的裸 `reaching` 不得下发）。
+_FP_HAND_FACT_TEXTS = frozenset(phrase for *_rest, phrase in _NARRATOR_HAND_RULES)
+
+
+# 第 108 刀：通用动作通道里**无归属的「伸手」串**。两个来源两个串：
+#   `_SCENE_ACTION_RULES` 产 `reaching out`；英文底座 `_ANIMA_ACTION_RE` 逐词产 `reaching`。
+# ⚠ 只在「第一人称 ＋ 本帧确有叙事者手类事实」时剔（见 `_scene_action_tags`）——
+#   不是禁词表：第三人称、或第一人称但伸手的是画面里那位角色 ⇒ 逐字保留。
+_FP_UNOWNED_REACH_TAGS = frozenset({"reaching out", "reaching"})
 
 
 def _hand_facts(clause: str) -> list[str]:
@@ -1456,6 +1677,14 @@ def _narrator_limb_facts(scene: Mapping[str, object]) -> list[str]:
     if not _contract_subject_names(scene):
         return []
     narrative = image_prompt_extract.restore_jailbreak(str(scene.get("narrative") or ""))
+    # 第 112 刀（用户实锤「三只手」）：肢体事实按【本帧落点】锚点句时序收敛。
+    # 原文「我拽着她的手腕」在锚点**之前**，走廊锚点句是「她一手提裙一手扶墙」——
+    # 双手动作隐含拽已松开；旧实现扫全窗口把前句拽手当本帧事实 ⇒ 被拽＋提裙＋扶墙
+    # 三只手。【本帧落点】合同本就要求「姿态/动作只取锚点这一句」，这里贯彻到事实源。
+    # 无锚点标记（非逐镜调用）⇒ 逐字旧行为（扫全文）。
+    anchor_match = re.search(r"锚点：([^\n]+)", narrative)
+    if anchor_match:
+        narrative = anchor_match.group(1)
     facts: list[str] = []
     for clause in re.split(r"[。！？!?；;\n]", narrative):
         if not clause.strip():
@@ -1718,6 +1947,12 @@ def _missing_visual_facts(prompt: str, scene: Mapping[str, object]) -> list[str]
         phrase for phrase in _missing_event_facts(prompt, scene) if phrase not in missing
     )
     return missing
+
+
+# T172（2026-11-24）：“中文外貌漏项判定”与“中文锚点段验收”两个校验已随交付语言切换
+# 到 en 而**删除**（moss 布局 JSON 一律英文）：中文稿现在本身就是语言错误，为它留一条
+# fail-open 的专用判定＝保留“死但看起来是活的”判据。英文侧同一职责由
+# `_visual_fact_errors`（漏项）与 `_unsourced_contact_errors`（无出处接触）承担。
 
 
 def _visual_fact_errors(prompt: str, scene: Mapping[str, object]) -> list[str]:
@@ -2238,8 +2473,14 @@ _VIEW_FACE_CONTACT_RE = re.compile(
     # ⚠ `口`／`唇` **保留但加负向后顾**（首版把裸字整个删掉 ⇒ 真机/既有锁双双回归：
     #   「压在她**唇**上」「朱**唇**饱满」是**真上半身接触**，删掉就丢召回）。
     #   要排除的只是**下身复合词**：穴口／缝口／伤口／创口／裂口／门口／洞口、阴唇。
+    # ⚠ 第 71 刀 ② 补（2026-11-13 真机）：还要排除**「口＋子」的破洞/开口处名词**。
+    #   「白纱被木刺勾出一道**口子**」的「口」不是嘴 —— 它让一个**走廊全身跟拍镜**被判
+    #   「上半身近身帧」⇒ `first_person_frame_filter` 把白丝袜剔掉（生产 build_shot_requests）。
+    #   受控实验：「一道口子」→「一道破洞」⇒ upper_frame 由 True 翻 False。
+    #   与第 56 刀「裸单字＝量词/常用词」同族；此处沿用本表既定修法＝**扩排除面**，
+    #   不删裸字（删掉会丢「他吻住她的口」的真召回，第 71 刀 ② 已实锤）。
     r"(?:嘴|嘴角|嘴唇|唇角|口腔|口交|口水|"
-    r"(?<!穴)(?<!缝)(?<!伤)(?<!创)(?<!裂)(?<!门)(?<!洞)口|"
+    r"(?<!穴)(?<!缝)(?<!伤)(?<!创)(?<!裂)(?<!门)(?<!洞)口(?!子)|"
     r"(?<!阴)唇|"
     r"舌|脸颊|脸|面部|面容|面颊|"
     r"鼻|下颌|下巴|颈|脖子|锁骨|胸|乳|肩|咽喉|喉)",
@@ -2307,6 +2548,58 @@ _VIEWPOINT_BYSTANDER_ONLY = (
 _VIEWPOINT_WIDE_ONLY = (
     "full body", "wide shot", "long shot", "full shot", "medium wide shot",
 )
+
+
+# ── 第一人称方向判定（2026-11-23 用户实锤）────────────────────────────────────
+# 旧禁表把 `from behind` / `rear view` / `from above` 一律当第三方旁观 ⇒ 第一人称
+# 后入/背后视角的提示词被机械剔掉，模型只能猜机位（真机 -13-2 变侧视）。
+# 口径：**方向词描述的是叙事者眼睛的方向**——camera_position 判在身后/上方时，
+# 这些词必须**允许并要求**；只有叙事者不在那个位置（右后/左前/肩后/床尾/贴地）时
+# 才是第三方旁观、才该剔。
+_POV_CAMERA_REAR_MARKS = (
+    "身后", "后方", "背后", "背面", "背对", "后侧",
+    "from behind", "rear view", "back view", "behind",
+)
+_POV_CAMERA_FRONT_MARKS = (
+    "面前", "正面", "前方", "面对", "from the front", "front view", "facing viewer",
+)
+_POV_CAMERA_ABOVE_MARKS = (
+    "上方", "俯视", "俯拍", "from above", "looking down", "high angle",
+)
+_POV_CAMERA_SIDE_MARKS = (
+    "侧面", "侧前方", "侧后方", "side view", "three-quarter",
+)
+# 这些机位是**明确站到角色外部**的旁观位（哪怕写着「后方」）⇒ 不按 POV 方向放行。
+_POV_BYSTANDER_CAMERA_RE = re.compile(
+    r"(?:她|他)(?:的)?(?:右|左)(?:后|前)方|肩后|床尾|贴地|厂房上方|柱脚前"
+)
+_VIEWPOINT_POV_BACK_TERMS = (
+    "from behind", "three-quarter back view", "rear view", "back view",
+)
+_VIEWPOINT_POV_OVERHEAD_TERMS = ("looking down at face", "from above")
+
+
+def _pov_camera_direction(scene: Mapping[str, object]) -> str:
+    """camera_position → 叙事者眼睛的**相对方向**（rear/above/front/side/observer/空）。
+
+    只读 `camera_position`：没有它就不猜（回空串 ⇒ 沿用旧禁表，宁缺勿猜）。
+    `她右后方/肩后/床尾/贴地` 是明确的外部旁观位 ⇒ `observer`，不放行方向词。
+    """
+    text = str(scene.get("camera_position") or "").strip()
+    if not text:
+        return ""
+    if _POV_BYSTANDER_CAMERA_RE.search(text):
+        return "observer"
+    low = text.lower()
+    if any(mark in low for mark in _POV_CAMERA_REAR_MARKS):
+        return "rear"
+    if any(mark in low for mark in _POV_CAMERA_ABOVE_MARKS):
+        return "above"
+    if any(mark in low for mark in _POV_CAMERA_FRONT_MARKS):
+        return "front"
+    if any(mark in low for mark in _POV_CAMERA_SIDE_MARKS):
+        return "side"
+    return ""
 
 
 # 「纯风景 / 环境帧」的确定性判据（第 56 刀）：**没有人体接触**但**有环境陈设词**。
@@ -2393,17 +2686,32 @@ _FP_LOWER_BODY_RE = re.compile(
     r"腰腹|小腹|腹部|腹股沟|腰侧|腰肢|腰间|腰|髋|"
     r"白袜|白丝|裤袜|丝袜|长袜|袜)",
 )
+# 第 150 刀（2026-11-23 审计 §48）：全局分镜的 `image_facts` 是判据直出的**英文**短语
+# （`white silk stockings` / `heavy wide hips`），中文表匹配不到 ⇒ 上半身帧必须同步用
+# 这张英文表筛，否则字段账本会把下半身事实补回 tags 行（真机 -13-5 实锤）。
+# 口径对齐 `_FP_LOWER_BODY_RE`：部位 + 裤袜/吊带；⛔ 不收 `kneeling` 这类**承重姿势**
+# （那是姿势事实，不是装不下的身体部位）。
+_FP_LOWER_BODY_EN_RE = re.compile(
+    r"\b(?:buttocks?|butt|hips?|thighs?|legs?|knees?|calves?|ankles?|feet|foot|"
+    r"groin|crotch|waist|abdomen|belly|stockings?|pantyhose|tights|garter|"
+    r"thigh-highs?|lower body|lower frame)\b",
+    re.I,
+)
 
 
 # 字段内的**片段分隔符**（外貌/服装都是顿号/逗号/分号串起来的中文短语）。
 _FP_SEGMENT_SPLIT_RE = re.compile(r"[、，,；;\n]+")
 
 
-def _strip_lower_body(text: str) -> tuple[str, list[str]]:
+def _strip_lower_body(
+    text: str, *, keep_if_all_removed: bool = True,
+) -> tuple[str, list[str]]:
     """按**片段**剔掉含下半身部位/裤袜的短语。返回 `(保留文本, 被剔片段)`。
 
     只按分隔符切、只丢整条命中片段 ⇒ **不改写、不重组**保留下来的文字（逐字不变）。
-    被剔片段非空但保留文本为空 ⇒ 放弃本次剔（宁缺勿猜，见模块注释的「剔空保护」）。
+    被剔片段非空但保留文本为空 ⇒ 默认放弃本次剔（宁缺勿猜，见模块注释的「剔空保护」）。
+    `keep_if_all_removed=False`（`wardrobe_anchor` 这类**可选**事实源）：整条都是下半身时
+    返回空串——否则「丝袜裆部撕开」会原样留下，字段账本又把它当 required 补回。
     """
     raw = text or ""
     if not raw.strip():
@@ -2418,8 +2726,10 @@ def _strip_lower_body(text: str) -> tuple[str, list[str]]:
             removed.append(segment.strip())
         else:
             kept.append(segment)
-    if not removed or not kept:
+    if not removed:
         return raw, []
+    if not kept:
+        return (raw, []) if keep_if_all_removed else ("", removed)
     return "、".join(kept), removed
 
 
@@ -2429,19 +2739,42 @@ def first_person_frame_filter(scene: Mapping[str, object]) -> dict:
     返回 `{"applied": bool, "scope": str, "appearance": str, "wardrobe": str,
     "removed": [str, ...]}`；`applied=False` 时 `appearance`/`wardrobe` **原样返回调用方的值**
     （调用方据此判断「没动过」⇒ 逐字节等于旧行为）。
+
+    第 150 刀（2026-11-23 审计 §48）：上半身帧同时筛 `wardrobe_anchor`（中文状态服装）与
+    `image_facts`（判据英文事实）——这两个键是全局分镜在筛分之后才写入的，旧实现里由
+    字段账本当 required 补回，第一人称筛分等于没做（真机 -13-5 `depicted with stockings`）。
     """
     appearance = str(scene.get("appearance") or "")
     wardrobe = str(scene.get("wardrobe") or "")
+    raw_facts = scene.get("image_facts")
+    image_facts = (
+        [str(item).strip() for item in raw_facts if str(item).strip()]
+        if isinstance(raw_facts, list) else None
+    )
     # `dict`（不带参数）⇒ 值按 Any 处理，免得为一次内部返回值引入 TypedDict。
     untouched: dict = {
         "applied": False, "scope": "", "removed": [],
         "appearance": appearance, "wardrobe": wardrobe,
     }
+    if "wardrobe_anchor" in scene:
+        untouched["wardrobe_anchor"] = str(scene.get("wardrobe_anchor") or "")
+    if "scene_anchor" in scene:
+        untouched["scene_anchor"] = str(scene.get("scene_anchor") or "")
+    if image_facts is not None:
+        untouched["image_facts"] = image_facts
     if str(scene.get("viewpoint") or "").strip() != "first_person":
         return untouched
     sources: list[str] = []
-    for key in ("narrative", "appearance", "wardrobe", "draft_prompt"):
-        value = scene.get(key)
+    # 第 150 刀（审计 §48）：编译器用的是 `_scene_for_facts`（protected_narrative 优先），
+    # 筛分必须同源——否则「筛分看 narrative、取景上限看 protected」两套输入，仍会
+    # 出现「POV 判上半身、筛分没剔」。
+    protected = scene.get("protected_narrative")
+    narrative = (
+        str(protected) if isinstance(protected, str) and protected.strip()
+        else str(scene.get("narrative") or "")
+    )
+    for value in (narrative, scene.get("appearance"), scene.get("wardrobe"),
+                  scene.get("draft_prompt")):
         if isinstance(value, str) and value.strip():
             sources.append(image_prompt_extract.restore_jailbreak(value))
     blob = "\n".join(sources)
@@ -2462,13 +2795,39 @@ def first_person_frame_filter(scene: Mapping[str, object]) -> dict:
         return untouched
     new_appearance, removed_appearance = _strip_lower_body(appearance)
     new_wardrobe, removed_wardrobe = _strip_lower_body(wardrobe)
-    if not removed_appearance and not removed_wardrobe:
+    new_anchor, removed_anchor = _strip_lower_body(
+        str(scene.get("wardrobe_anchor") or ""), keep_if_all_removed=False,
+    )
+    # 场景锚点也是会进提示词的事实源：上半身帧里若残留「臀部/大腿/丝袜」这类空间句，
+    # 字段账本会把它补回成稿（2026-11-23 用户实锤「场景锚点从槽2开始卡死」的漏筛面）。
+    new_scene_anchor, removed_scene_anchor = _strip_lower_body(
+        str(scene.get("scene_anchor") or ""), keep_if_all_removed=False,
+    )
+    kept_facts: list[str] = []
+    removed_facts: list[str] = []
+    for fact in image_facts or []:
+        if _FP_LOWER_BODY_EN_RE.search(fact):
+            removed_facts.append(fact)
+        else:
+            kept_facts.append(fact)
+    removed = [
+        *removed_appearance, *removed_wardrobe, *removed_anchor,
+        *removed_scene_anchor, *removed_facts,
+    ]
+    if not removed:
         return untouched
-    return {
+    verdict: dict = {
         "applied": True, "scope": "upper_body",
         "appearance": new_appearance, "wardrobe": new_wardrobe,
-        "removed": [*removed_appearance, *removed_wardrobe],
+        "removed": removed,
     }
+    if "wardrobe_anchor" in scene:
+        verdict["wardrobe_anchor"] = new_anchor
+    if "scene_anchor" in scene:
+        verdict["scene_anchor"] = new_scene_anchor
+    if image_facts is not None:
+        verdict["image_facts"] = kept_facts
+    return verdict
 
 
 def _first_person_camera_ban(scene: Mapping[str, object]) -> tuple[str, ...]:
@@ -2484,9 +2843,20 @@ def _first_person_camera_ban(scene: Mapping[str, object]) -> tuple[str, ...]:
     framing = _first_person_framing(scene)
     if not framing:
         return ()
-    if "不设近景上限" in framing:
-        return _VIEWPOINT_BYSTANDER_ONLY
-    return _VIEWPOINT_FORBIDDEN_CAMERA
+    # 2026-11-23 类型标注（纯注解，不改行为）：条件表达式会把 `base` 收窄成两个**定长**
+    # tuple 的联合，随后又被赋一个变长 `tuple(...)` ⇒ mypy 报 2837/2838 两处 assignment。
+    # 显式声明为 `tuple[str, ...]` 即消除；运行期逐字节不变。
+    base: tuple[str, ...] = (
+        _VIEWPOINT_BYSTANDER_ONLY if "不设近景上限" in framing else _VIEWPOINT_FORBIDDEN_CAMERA
+    )
+    # 2026-11-23：camera_position 已判叙事者在身后/上方 ⇒ 方向词不是旁观矛盾，必须放行。
+    # 例：`她身后·俯视` 下 `from behind`/`rear view`/`from above` 都是第一人称眼睛的方向；
+    # 剔掉它们只会让模型退回第三人称侧视。`observer`/空/正面/侧面仍走旧全表（宁缺勿猜）。
+    direction = _pov_camera_direction(scene)
+    if direction in ("rear", "above"):
+        base = tuple(item for item in base if item not in _VIEWPOINT_POV_BACK_TERMS)
+        base = tuple(item for item in base if item not in _VIEWPOINT_POV_OVERHEAD_TERMS)
+    return base
 
 
 def _strip_camera_tags(tag_line: str, banned: tuple[str, ...]) -> str:
@@ -2494,6 +2864,9 @@ def _strip_camera_tags(tag_line: str, banned: tuple[str, ...]) -> str:
 
     剔空保护（与 57 刀 `_strip_lower_body` 同族）：整行都是禁词 ⇒ 返回原串，
     避免清空首行后下游质量行与内容 tag 全数丢失。
+    第 135 刀：只剔**纯机位 tag**——内容 tag 含禁词子串（`penetrative thrusting
+    from behind` 含 `from behind`）不得整条误剔（真机婚纱回镜 47 显式动作被吃实锤）。
+    判据＝tag 的每个词都属机位/取景 stop words；残留内容词 ⇒ 保留。
     """
     if not banned:
         return tag_line
@@ -2504,12 +2877,21 @@ def _strip_camera_tags(tag_line: str, banned: tuple[str, ...]) -> str:
         if not tag:
             continue
         if any(re.search(rf"\b{re.escape(item)}\b", tag, re.I) for item in banned):
-            dropped += 1
-            continue
+            words = re.findall(r"[a-z']+", tag.lower())
+            if words and all(word in _CAMERA_TAG_STOP_WORDS for word in words):
+                dropped += 1
+                continue
         kept.append(tag)
     if not dropped or not kept:
         return tag_line
     return ", ".join(kept)
+
+
+_CAMERA_TAG_STOP_WORDS = frozenset(
+    "view shot angle camera perspective composition body full wide long medium "
+    "three quarter rear back from behind above down at face looking god's bird's "
+    "eye environmental slight high low".split()
+)
 
 
 def _strip_bystander_camera_tags(tag_line: str, scene: Mapping[str, object]) -> str:
@@ -2805,22 +3187,50 @@ _FP_LIMB_ENTRY_TAG = "entering from the lower frame edge"
 _FP_LIMB_ENTRY_MARK = "lower frame edge"
 
 
+# 第 108 刀（2026-11-13 用户判据「第一人称下有没有**用户伸出手**，即镜头处伸出手牵镜头前
+#   女角色手的提示词」）：手/臂类事实**再补一条「归属＋伸出手」**。
+#
+# 为什么第 65 刀不够：`entering from the lower frame edge` 是一个**进入位置**，不是
+#   **伸出动作**——冻结事实集 8 条全是静态接触（`reach|extend|outstretch` 零命中），
+#   于是「从镜头伸出手去牵她」被一路降维成「有一只手在画面下缘、握着 her hand」。
+#   本地模型全链真跑按四件量：A 归属 ❌／B 起点 ✅／C 伸出手 ❌（图片首行）。
+# 为什么归属必须写成**英文**：中文条款 → profile LLM → 英文两行 → ComfyUI，
+#   生图模型只看英文两行；第 90 刀的归属主句是中文且只在视频① ⇒ 图片侧永远拿不到。
+# ⚠ 措辞 `viewer's own hand`：`viewer` 在**首行 tag** 不是禁词（`_FP_VIEW_TAG_RE` 本就认
+#   `viewer pov`／`male viewer pov`）；第 68 刀的元语言禁令**只作用于散文行**，两者不冲突。
+#   刻意不用 `his hand`（会注入性别，踩 FP7）、也不发明 `pov hands` 这类未经证实的 tag。
+# ⚠ 朝向**不重复写**：目标（她的手）已由事实串 `hands holding her hand` 自带，
+#   起点已由第 65 刀那条自带 ⇒ 本条只补「谁的手 ＋ 在伸」这两件缺的（RC4b 同口径）。
+# ⚠ 仍是**追加式**：原串保留为连续子串 ⇒ 账本 `expected` 零影响、43／47／65 刀锁全绿；
+#   且本串**不含** `frame edge`、不在冻结集里 ⇒ 视频 `frame_limb_facts` 读不到它（逐字节不变）。
+_FP_HAND_REACH_TAG = "viewer's own hand reaching out"
+
+
+_FP_HAND_REACH_MARK = "viewer's own hand"
+
+
 def _first_person_limb_entry_phrasing(head: str, scene: Mapping[str, object]) -> str:
-    """第一人称下给「叙事者部位事实」补一条**从画面下缘进入**的呈现限定（第 65 刀 · **追加式**）。
+    """第一人称下给「叙事者部位事实」补**呈现形态**限定（第 65 刀 ＋ 第 108 刀 · **追加式**）。
 
     用户定性：「第一人称就是在内容的基础上**用第一人称去进行取舍或修改**使其符合第一人称
-    情况下的特色」。第 62 刀做了「取舍」；本刀补「修改」的**机械保证**（不再只靠指令自觉）。
+    情况下的特色」。第 62 刀做了「取舍」；本函数补「修改」的**机械保证**（不再只靠指令自觉）。
+
+    两条限定：
+      · 第 65 刀 `entering from the lower frame edge` —— **起点**（全部位事实）；
+      · 第 108 刀 `viewer's own hand reaching out` —— **归属＋伸出手**（只手/臂类）。
 
     ⚠⚠ **刻意不做「改写」，只做「追加」**（复核后定案）：
       · **改写**（插进原有短语中间）会让字段账本的 `expected` 与成稿形态**不一致** ——
         模型写短形态就判不 `covered` ⇒ **新增假红面**（红线 72 的「永不消失的假红」）；
         且会打红 43／47 刀 **12 处**特征锁（那些锁断言的正是这些精确串）。
-      · **追加**（原串**保留**并补一条限定）⇒ 原串**仍是成稿的连续子串** ⇒ 账本判据零影响、
-        既有锁全绿，而画面语义完全达成（`entering from the lower frame edge` 就是
-        `_viewpoint_clause` 既有的「局部从画面下缘进入」措辞）。
+      · **追加**（原串**保留**并补限定）⇒ 原串**仍是成稿的连续子串** ⇒ 账本判据零影响、
+        既有锁全绿，而画面语义完全达成。
 
     ⚠ 判据＝**精确匹配 `_NARRATOR_LIMB_FACT_TEXTS`**（43／47 刀的固定产出集）⇒ 零误伤；
-    ⚠ 幂等：已有下缘进入字样 ⇒ 逐字节返回原串；非第一人称／无部位事实 ⇒ 逐字节返回原串。
+    ⚠ 第 110 刀第二触发：首行已含归属 tag（`viewer's own hand`，模型听条款自写、
+      未必带冻结事实 tag）⇒ 起点同样机械保证（真跑镜5：gemma4 只写归属漏起点）。
+    ⚠ 幂等：各自已有对应字样 ⇒ 不重复追加；两条都不需要补 ⇒ **逐字节返回原串**
+      （非第一人称／无部位事实同样逐字节返回）。
     """
     if str(scene.get("viewpoint") or "").strip() != "first_person":
         return head
@@ -2828,12 +3238,171 @@ def _first_person_limb_entry_phrasing(head: str, scene: Mapping[str, object]) ->
     if not raw.strip():
         return head
     tags = [tag.strip() for tag in raw.split(",")]
-    if not any(tag in _NARRATOR_LIMB_FACT_TEXTS for tag in tags):
-        return head
-    if any(_FP_LIMB_ENTRY_MARK in tag.lower() for tag in tags):
+    has_reach_tag = any(_FP_HAND_REACH_MARK in tag.lower() for tag in tags)
+    if not any(tag in _NARRATOR_LIMB_FACT_TEXTS for tag in tags) and not has_reach_tag:
         return head
     kept = [tag for tag in tags if tag]
-    kept.append(_FP_LIMB_ENTRY_TAG)
+    changed = False
+    if not any(_FP_LIMB_ENTRY_MARK in tag.lower() for tag in kept):
+        kept.append(_FP_LIMB_ENTRY_TAG)
+        changed = True
+    if (any(tag in _FP_HAND_FACT_TEXTS for tag in tags)
+            and not any(_FP_HAND_REACH_MARK in tag.lower() for tag in kept)):
+        kept.append(_FP_HAND_REACH_TAG)
+        changed = True
+    if not changed:
+        return head
+    return ", ".join(kept)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 第 109 刀（2026-11-13 用户实报「镜5 第一人称牵手图把女角色画成背对镜头」）：
+#   **叙事者在前牵/拽主体移动 + 主体入画 ⇒ 主体正面朝镜头**（共享契约 · 追加式 · 零回归）。
+#
+# 用户朝向口径（原话推导）：第一人称 ＋「我拽着她的手腕往仓库后面走」⇒ 叙事者(镜头)在前、
+#   女角色在后跟随；镜头又要求拍到她 ⇒ 叙事者回头看；她跟着走、面朝前 ⇒ 回头看到的是她的
+#   **正面**。⇒ 判据＝**原文空间链**「第一人称 + 叙事者在前牵/拽/拉/挽＋移动(走/往/向/跑)
+#   + 主体入画」，**不是**硬编码接触类型预设。触发依据是原文有没有这种「正面朝镜头倾向」。
+# ⚠ 宁缺勿猜：不命中 ⇒ False ⇒ 首行闸逐字节返回原串（非第一人称/无主体/无空间链同样）。
+# ⚠ 与 `_narrator_limb_facts` 同源：narrative 经 `restore_jailbreak` 还原后再判。
+# ⚠ 动词前锚定「我」⇒ 反向「她拽着我走」不命中（叙事者不是在前牵的一方）。
+_NARRATOR_LEADS_PULL_RE = re.compile(
+    r"我.{0,16}(?:拽|牵|拉|拖|挽|携).{0,24}(?:走|往|向|跑|奔|去)"
+)
+_NARRATOR_LEADS_PULL_ZHE_RE = re.compile(
+    r"我.{0,16}(?:拽|牵|拉|拖)着.{0,16}(?:走|往|向|跑)"
+)
+
+
+def _narrator_leads_subject_facing(scene: Mapping[str, object]) -> bool:
+    """第一人称下「叙事者在前牵/拽主体移动、主体入画」⇒ 回头看 ⇒ 主体正面朝镜头（第 109 刀）。
+
+    ⚠ 只读、纯函数；`viewpoint` 非 `first_person` / 无画面主体 / 无空间链 ⇒ `False`（零回归锁）。
+    ⚠ 判据锚定「我」在牵/拽动词之前 ⇒ 反向「她拽着我」不命中（宁缺勿猜，不做接触类型预设）。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return False
+    if not _contract_subject_names(scene):
+        return False
+    narrative = image_prompt_extract.restore_jailbreak(str(scene.get("narrative") or ""))
+    if not narrative.strip():
+        return False
+    return bool(
+        _NARRATOR_LEADS_PULL_RE.search(narrative)
+        or _NARRATOR_LEADS_PULL_ZHE_RE.search(narrative)
+    )
+
+
+# 第 109 刀首行闸：检测器成立 ⇒ ① 幂等追加 `facing viewer`；② 剔掉首行里 back view/
+#   from behind/three-quarter back view/rear view **整条 tag**（只作用首行 tag，不动散文）。
+# ⚠ 追加式：原串其余 tag 逐字保留；检测器不成立/非第一人称/空串 ⇒ **逐字节返回原串**。
+_FP_FACING_TAG = "facing viewer"
+_FP_FACING_EQUIV_RE = re.compile(
+    r"\b(?:facing\s+(?:the\s+)?viewer|front\s+view)\b", re.I,
+)
+_FP_BACK_VIEW_TAGS = ("back view", "from behind", "three-quarter back view", "rear view")
+
+
+def _pure_back_view_tag(tag: str) -> bool:
+    """第 137 刀：与 135 刀 `_strip_camera_tags` 同口径——命中背影禁词且**每个词都属
+    机位 stop words** 才算纯机位 tag。显式动作含 `from behind` 子串
+    （`penetrative thrusting from behind`）残留内容词 ⇒ 不算 ⇒ 不整条误剔。"""
+    if not any(re.search(rf"\b{re.escape(banned)}\b", tag, re.I)
+               for banned in _FP_BACK_VIEW_TAGS):
+        return False
+    words = re.findall(r"[a-z']+", tag.lower())
+    return bool(words) and all(word in _CAMERA_TAG_STOP_WORDS for word in words)
+
+
+def _ensure_first_person_lead_facing(head: str, scene: Mapping[str, object]) -> str:
+    """叙事者在前牵主体移动 ⇒ 首行幂等补 `facing viewer` 并剔整条背影 tag（第 109 刀）。
+
+    ⚠ 零回归锁：`_narrator_leads_subject_facing` 不成立 / 非第一人称 / 空串 ⇒ 逐字节返回原串。
+    ⚠ 幂等：已有 `facing viewer`/`front view` 等价声明 ⇒ 不重复追加。
+    ⚠ 只作用**首行 tags**（逗号分段）：第二行是自由散文，机械剔词必然误伤，刻意不碰。
+    """
+    if not _narrator_leads_subject_facing(scene):
+        return head
+    raw = head or ""
+    if not raw.strip():
+        return head
+    tags = [tag.strip() for tag in raw.split(",") if tag.strip()]
+    # 第 137 刀：只剔**纯机位**背影 tag（与 135 刀 `_strip_camera_tags` 同口径）；
+    # 显式动作 tag 含 `from behind` 子串不得整条误剔（真机婚纱回镜 47 实锤）。
+    kept = [tag for tag in tags if not _pure_back_view_tag(tag)]
+    changed = len(kept) != len(tags)
+    if any(_FP_FACING_EQUIV_RE.search(tag) for tag in kept):
+        return ", ".join(kept) if changed else head
+    kept.append(_FP_FACING_TAG)
+    return ", ".join(kept)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 取景层收口 FIX B（2026-11-17 用户「收口取景层，按第一人称口径落刀」）：
+#   **原文侧位 ⇒ 主体侧视**（共享契约 · 首行 tag · 零回归）。
+#
+# 用户实锤镜19：「第一人称在侧边看女角色并握女角色乳房……图片提示词的效果视角……不对」。
+#   原文「我松开牵引绳，绕到侧面，把那只乳房整个握在手里」⇒ 叙事者(镜头)位置移到她侧面
+#   ⇒ 看到的是她的**侧面**。【本帧落点】允许「锚点之前的动作只用于确定场景、服装、光线
+#   与**人物位置**」——侧位正是人物位置 ⇒ 据此定视角合法（不画锚点前的动作本身）。
+# ⚠ 判据锚**原文空间链**（我 + 绕到/从/在 + 侧面/侧边/侧方），不是固定接触类型预设
+#   （memory feedback-viewpoint-derive-from-prose）；「我」锚在动词前 ⇒ 反向「她绕到侧面」
+#   不命中；裸「侧过头」（转头）/「一侧乳房」（量词）无侧位词 ⇒ 不命中（宁缺勿猜）。
+# ⚠ 只作用**首行 tags**：把 three-quarter view 换成 side view（覆盖模型自写输出），
+#   无 three-quarter view 则追加；第二行自由散文刻意不碰。
+_FP_SIDE_VIEW_TAG = "side view"
+_FP_SIDE_VIEW_EQUIV_RE = re.compile(
+    r"\b(?:side\s+view|from\s+side|profile\s+view|profile)\b", re.I,
+)
+# 只认「three-quarter view」（含嵌入串 close medium three-quarter view）；
+# 「three-quarter back view」中间隔了 back ⇒ 不匹配（背影由禁词闸另剔，不在本闸替换面）。
+_FP_THREE_QUARTER_VIEW_RE = re.compile(r"\bthree[-\s]quarter\s+view\b", re.I)
+_FP_SIDE_POSITION_RE = re.compile(
+    r"我.{0,16}(?:绕到|走到|移到|来到|凑到|闪到|从|在|到|往).{0,12}(?:侧面|侧边|侧方|侧旁)"
+)
+
+
+def _narrator_views_from_side(scene: Mapping[str, object]) -> bool:
+    """第一人称下「叙事者移到/位于主体侧面」⇒ 主体侧视（取景层收口 FIX B）。
+
+    ⚠ 只读、纯函数；`viewpoint` 非 `first_person` / 无画面主体 / 无侧位空间链 ⇒ `False`
+      （零回归锁）。判据锚「我」在侧位动词之前 ⇒ 反向「她绕到侧面」不命中。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return False
+    if not _contract_subject_names(scene):
+        return False
+    narrative = image_prompt_extract.restore_jailbreak(str(scene.get("narrative") or ""))
+    if not narrative.strip():
+        return False
+    return bool(_FP_SIDE_POSITION_RE.search(narrative))
+
+
+def _ensure_first_person_side_view(head: str, scene: Mapping[str, object]) -> str:
+    """原文侧位 ⇒ 首行把 three-quarter view 换成 side view（无则追加），幂等（FIX B）。
+
+    ⚠ 零回归锁：`_narrator_views_from_side` 不成立 / 非第一人称 / 空串 ⇒ 逐字节返回原串。
+    ⚠ 幂等：已有 side view/from side/profile 等价声明 ⇒ 不重复追加。
+    ⚠ 只作用**首行 tags**（逗号分段）：第二行是自由散文，机械剔词必然误伤，刻意不碰。
+    """
+    if not _narrator_views_from_side(scene):
+        return head
+    raw = head or ""
+    if not raw.strip():
+        return head
+    tags = [tag.strip() for tag in raw.split(",") if tag.strip()]
+    if any(_FP_SIDE_VIEW_EQUIV_RE.search(tag) for tag in tags):
+        return head
+    kept: list[str] = []
+    replaced = False
+    for tag in tags:
+        if _FP_THREE_QUARTER_VIEW_RE.search(tag):
+            kept.append(_FP_THREE_QUARTER_VIEW_RE.sub(_FP_SIDE_VIEW_TAG, tag))
+            replaced = True
+        else:
+            kept.append(tag)
+    if not replaced:
+        kept.append(_FP_SIDE_VIEW_TAG)
     return ", ".join(kept)
 
 
@@ -2865,10 +3434,22 @@ _JSON_RESIDUE_NOISE_RE = re.compile(r"[\"']\s*[,:\]\[]|[,:\[\{]\s*[\"']")
 
 
 def _json_residue_hits(text: str) -> list[str]:
-    """成稿里的 **JSON 残留**特征（空列表＝干净）。第 67 刀，只服务「判死」这一个用途。"""
+    """成稿里的 **JSON 残留**特征（空列表＝干净）。第 67 刀，只服务「判死」这一个用途。
+
+    2026-11-18：已登记内容宏（{{user}}/{{char}}/{{lastUserMessage}}/{{lastCharMessage}}，
+    ST 卡标准语义）**豁免**——卡文本虽经 `prompt_clean.resolve_card_macros` 解析 user/char，
+    但 {{lastUserMessage}} 等仍可能原样进稿，裸 `{`/`}` 判死会把整稿陪葬（真机 appearance
+    含 {{user}} 判空 deterministic_fallback 的既有缺陷）。剥宏用单一属主
+    `preset_store.strip_content_macros`；未登记宏（{{random_macro}}）仍按残留判死。
+    """
     body = text or ""
     hits: list[str] = []
-    if "{" in body or "}" in body:
+    try:
+        from app.services import preset_store
+        without_macros = preset_store.strip_content_macros(body)
+    except Exception:  # noqa: BLE001 - 属主不可用不改变闸行为（宁可照旧判死）
+        without_macros = body
+    if "{" in without_macros or "}" in without_macros:
         hits.append("花括号")
     match = _JSON_RESIDUE_SCHEMA_RE.search(body)
     if match:
@@ -2974,8 +3555,8 @@ def _first_person_prose_meta_guard(prose: str, scene: Mapping[str, object]) -> s
 
 
 def _first_person_head_guards(head: str, scene: Mapping[str, object]) -> str:
-    """第一人称「首行 tags」统一收口：**剔旁观机位词 → 补下缘进入限定 → 补身高差仰拍
-    → 补 POV 声明**（第 60／61／63／65 刀 ＋ 2026-10-23 身高差仰拍）。
+    """第一人称「首行 tags」统一收口：**剔旁观机位词 → 补下缘进入限定 → 补正面朝镜头
+    → 补身高差仰拍 → 补 POV 声明**（第 60／61／63／65／109 刀 ＋ 2026-10-23 身高差仰拍）。
 
     ⚠ 与 `_normalize` 的 anima 分支**同序同语义**（那几行因接线锁必须显式留在 `_normalize` 里
       —— 见 `test_第60刀_闸已接进anima归一化收口`／`test_第61刀_接线锁_闸与补都接在归一化收口`）。
@@ -2984,15 +3565,327 @@ def _first_person_head_guards(head: str, scene: Mapping[str, object]) -> str:
     head = _first_person_strip_camera_direction_tags(head, scene)
     head = _strip_bystander_camera_tags(head, scene)
     head = _first_person_limb_entry_phrasing(head, scene)
+    # 第 109 刀：叙事者在前牵主体移动 ⇒ 补正面朝镜头、剔背影 tag（与三处收口同序）。
+    head = _ensure_first_person_lead_facing(head, scene)
+    # 取景层收口 FIX B：原文侧位 ⇒ 侧视（与 lead_facing 同序其后，三处收口一致）。
+    head = _ensure_first_person_side_view(head, scene)
     head = _ensure_first_person_height_angle(head, scene)
     return _ensure_first_person_view_tag(head, scene)
 
 
+# ── 第 147 刀（2026-11-22 用户定案「所有提示词模版都要能套第一人称」）────────────
+# 第 60～65 刀的 POV 守卫只落在**有 tag 首行**的档（anima_tags／krea2／niji_sections）。
+# `moss_caption`（MOSS-Image 官方布局 JSON）与 `natural_language`（单段散文）**没有 tag 行
+# 可注入** ⇒ 过去只有 `_viewpoint_clause` 的指令，模型在前缀写一句 `First-person view`
+# 照样能交付一张**第三人称侧视图**（真机 -13-2：`first person view: the camera sits at the
+# height of her reclining upper body`，成图是侧躺全景）。
+#
+# ⚠ 本层**只审模型自己的成稿**，绝不据段落关键词反推机位（用户 2026-11-22 已否决：
+#   段落级扫描会以偏概全）。所以这里只做三件确定性的事：
+#     ① 封闭词表命中的**旁观机位措辞** ⇒ 确定性剔除（`pov_local_repair`）；
+#     ② 散文档要求一个**正向 POV 声明**（无 tag 行可注入，只能在文字里留一句）；
+#     ③ `camera` 这类元语言**不本地改写**（剔词会伤句法）⇒ 记 violation 交上游 repair 重写。
+#
+# 禁表分区与 `_VIEWPOINT_FORBIDDEN_CAMERA` 同源：身份矛盾那一半恒禁，取景矛盾那一半
+# 只在近身帧禁（风景帧要放行全景，第 56 刀用户原话）。
+_POV_ALWAYS_FORBIDDEN = (
+    "god's eye view", "bird's eye view", "environmental composition",
+    # 侧视／俯视属**身份矛盾**（＝外部观察者在看），风景帧也不放行：
+    # 用户 2026-11-22 真机 -13-2「首帧写成 first person、成图是侧躺全景」正是这一类。
+    "side view", "from the side", "profile view", "from above",
+    "looking down at face",
+)
+# 方向词：**只在成稿没声明第一人称时**才禁。声明了 POV 的稿里
+# `first person view from behind` / `looking from behind at her back` 是**正确方向**
+# （叙事者在她身后看向她的背）——第 149 刀的 moss 条款明确要求这么写，本层必须对齐，
+# 否则图片侧刚写对、审计又把它剔掉。
+_POV_DIRECTION_TERMS = (
+    "from behind", "three-quarter back view", "rear view", "back view",
+)
+# 兼容旧引用：未声明 POV 时的全表。
+_POV_SOFT_FORBIDDEN = _POV_ALWAYS_FORBIDDEN + _POV_DIRECTION_TERMS
+_POV_NEAR_FORBIDDEN = (
+    "full body", "wide shot", "long shot", "full shot", "medium wide shot",
+)
+# 悬空分词：删掉「from behind」后留下的 `seen,` / `viewed from above,` 残句起头。
+_POV_DANGLING_PARTICIPLE_RE = re.compile(
+    r"\b(?:seen|viewed|shot|framed|shown|photographed)\s*(?=[,;.])", re.I)
+# 「镜头是第三方」的元语言（模型解释机位时最爱写）——**只判不改**，交 repair。
+_POV_META_LANGUAGE_RE = re.compile(
+    r"\bthe\s+camera\b|\bcamera\s+(?:sits|is\s+positioned|is\s+placed|holds)\b", re.I)
+_POV_DECLARED_RE = re.compile(
+    r"first[-\s]?person|\bpov\b|point\s*of\s*view", re.I)
+# 有 tag 首行的档：守卫已在 `_first_person_head_guards` 落过 ⇒ 本层只复核。
+_POV_TAG_LINE_PROFILES = frozenset({"anima_tags", "krea2", "niji_sections"})
+# 散文档：没有 tag 行，POV 声明必须以文字形式出现在成稿里。
+_POV_PROSE_PROFILES = frozenset({"natural_language", "moss_caption"})
+
+
+_POV_REPAIR_LEADING_STOPWORDS = frozenset({
+    "of", "in", "on", "at", "with", "and", "to", "for", "from", "by", "while",
+})
+
+
+def _pov_repair_is_viable(repaired: str, original: str) -> bool:
+    """剔词后仍是**像样的句子**才交付（第 147 刀）。
+
+    真机反例：`full body shot from behind` 剔完只剩 `shot`、`wide shot of the hall`
+    剔完只剩 `of the hall`——这类残句比原句更糟（模型会把 `shot` 当构图指令）。
+    判据只做结构健康检查：词数不能塌陷到原来的 1/3 以下、首词不能是悬空虚词。
+    ⚠ 不可行 ⇒ 调用方回退原串，再由 `pov_violations` 报出来交 repair 重写。
+    """
+    words = repaired.split()
+    if not words:
+        return False
+    if len(words) < max(3, len(original.split()) // 3):
+        return False
+    return words[0].strip(",;:.").lower() not in _POV_REPAIR_LEADING_STOPWORDS
+
+
+def _pov_forbidden_terms(
+    scene: Mapping[str, object], *, pov_declared: bool = False,
+) -> tuple[str, ...]:
+    """本帧该禁的机位词：风景帧只禁「身份矛盾」那一半（与 `_first_person_framing` 同源判据）。
+
+    `pov_declared`＝成稿已经声明第一人称 ⇒ **方向词放行**（它是 POV 的方向，不是旁观机位）。
+    """
+    framing = _first_person_framing(scene)
+    terms = list(_POV_ALWAYS_FORBIDDEN)
+    if not pov_declared:
+        terms.extend(_POV_DIRECTION_TERMS)
+    if "不设近景上限" not in framing:
+        terms.extend(_POV_NEAR_FORBIDDEN)
+    return tuple(terms)
+
+
+_POV_DIRECTION_SHIELD_CHAR = "\u0001"
+_POV_DIRECTION_SHIELD_RE = re.compile(
+    r"(first[-\s]?person(?:\s+view)?[^,.;]{0,30}?)\b(from behind|rear view|back view)\b",
+    re.I,
+)
+
+
+def _shield_pov_directions(text: str) -> str:
+    """**合法 POV 方向**先挡起来，免得被当旁观机位剔掉（第 147 刀 × 第 149 刀对齐）。
+
+    `first person view from behind` / `pov: looking from behind at her back` 里的
+    `from behind` 是**正确**的——它说的是「镜头（叙事者）在她身后，看向她的背」。
+    真正该剔的是没有 POV 修饰的 `from behind`（＝画面外还有个旁观者）。
+
+    挡法：把方向词内部的空格换成哨兵字符（`from␁behind`）⇒ 剔词正则的 `\\b…\\b`
+    再也匹配不到它，还原时把哨兵换回空格。⚠ 必须在剔词**之前**挡、之后还原。
+    ⚠ 反向顺序（`from behind, first person view`）不保护——保守剔掉，
+       由 `pov_violations` 报出来让模型重写。
+    """
+    return _POV_DIRECTION_SHIELD_RE.sub(
+        lambda match: (
+            match.group(1)
+            + match.group(2).lower().replace(" ", _POV_DIRECTION_SHIELD_CHAR)
+        ),
+        text)
+
+
+def _unshield_pov_directions(text: str) -> str:
+    return text.replace(_POV_DIRECTION_SHIELD_CHAR, " ")
+
+
+def pov_local_repair(text: str, scene: Mapping[str, object]) -> str:
+    """确定性剔掉与「镜头＝叙事者眼睛」直接矛盾的机位短语（第 147 刀）。
+
+    只做**封闭词表剔除**，不重写句子、不发明机位：命中短语连同其前后一个连接词删掉，
+    再清掉因剔除而悬空的分词（`seen,`）与重复标点；句子其余部分逐字保留。
+    ⚠ 零回归锁：非第一人称／空串／零命中 ⇒ 逐字节返回原串。
+    ⚠ 被 POV 声明修饰的方向词**不是**旁观机位（见 `_shield_pov_directions`）。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return text
+    body = str(text or "")
+    if not body.strip():
+        return text
+    terms = _pov_forbidden_terms(
+        scene, pov_declared=bool(_POV_DECLARED_RE.search(body)))
+    if not any(
+        re.search(r"\b" + re.escape(term) + r"\b", body, re.I) for term in terms
+    ):
+        return text          # 零命中 ⇒ 逐字节原串（零回归锁）
+    guarded = _shield_pov_directions(body)
+    for term in terms:
+        pattern = re.compile(r"[\s,;，；]*\b" + re.escape(term) + r"\b", re.I)
+        guarded = pattern.sub("", guarded)
+    guarded = _unshield_pov_directions(guarded)
+    if guarded == body:
+        return text
+    guarded = _POV_DANGLING_PARTICIPLE_RE.sub("", guarded)
+    guarded = re.sub(r"[ \t]{2,}", " ", guarded)
+    guarded = re.sub(r"\s+([,;.])", r"\1", guarded)
+    guarded = re.sub(r"([,;])\s*([,;])", r"\1", guarded)
+    guarded = re.sub(r"[,;]\s*\.", ".", guarded)
+    guarded = re.sub(r"^\s*[,;]\s*", "", guarded)
+    guarded = re.sub(r"\s{2,}", " ", guarded).strip()
+    if not _pov_repair_is_viable(guarded, body):
+        return text
+    return guarded
+
+
+def pov_ensure_declaration(text: str, scene: Mapping[str, object]) -> str:
+    """散文档成稿必须带一个正向 POV 声明（第 147 刀；幂等）。
+
+    为什么必须：tag 档的 `first person view` 是**模型能读的结构信号**；散文档没有 tag 行，
+    模型不写这一句就没有任何东西告诉渲染器「镜头在哪」。真机 -13-2 的成图是第三人称，
+    而前缀恰好有 `first person view` —— 说明「有声明」还不够，但「没有声明」必然更糟。
+    ⚠ 只补**一句声明**，不加机位描述、不改画面事实；非第一人称／已有声明 ⇒ 原串。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return text
+    body = str(text or "")
+    if not body.strip():
+        return text
+    if _POV_DECLARED_RE.search(body):
+        return text
+    return "First-person view. " + body
+
+
+def pov_violations(profile: str, text: str, scene: Mapping[str, object]) -> list[str]:
+    """成稿级 POV 审计（第 147 刀）：返回**必须交上游重写**的问题串（空表＝通过）。
+
+    只报两类**确定性**问题，不报「我觉得机位不对」：
+      ① `pov_finalize` 的确定性改写后仍残留 `the camera …` 类第三方镜头元语言；
+      ② 散文档没有正向 POV 声明（本地已补，仍缺说明补不上）。
+    非第一人称／空稿返回空表；命中项供上游诊断，生产路径不额外调用 LLM。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return []
+    body = str(text or "")
+    if not body.strip():
+        return []
+    found: list[str] = []
+    # 被 POV 声明修饰的方向词是**合法**的（`first person view from behind`），不算残留。
+    shielded = _shield_pov_directions(body)
+    lingering = [
+        term for term in _pov_forbidden_terms(
+            scene, pov_declared=bool(_POV_DECLARED_RE.search(body)))
+        if re.search(r"\b" + re.escape(term) + r"\b", shielded, re.I)
+    ]
+    if lingering:
+        found.append(
+            "第一人称成稿仍含旁观机位措辞：" + "、".join(lingering)
+            + "——镜头就是叙事者的眼睛，不得写成外部机位")
+    if _POV_META_LANGUAGE_RE.search(body):
+        found.append(
+            "第一人称成稿出现第三方镜头元语言（`the camera…`）——镜头就是叙事者的眼睛，"
+            "不得把机位写成外部观察者")
+    if profile in _POV_PROSE_PROFILES and not _POV_DECLARED_RE.search(body):
+        found.append("第一人称成稿缺少 `first person view` 正向声明")
+    return found
+
+
+def _pov_meta_repair(text: str, scene: Mapping[str, object]) -> str:
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return text
+    repaired = str(text or "")
+    replacements = (
+        (r"\b(?:(her|his|their)\s+)?back\s+toward\s+the\s+camera\b",
+         lambda match: f"{match.group(1) + ' ' if match.group(1) else ''}back toward me"),
+        # T175 修（2026-11-26）：`away from the camera` / `the eye of the camera` 原先不在表里
+        # ⇒ 真机 1/15 镜仍残留 `head tipped away from the camera`（第一人称把镜头当第三方）。
+        # ⚠ 长模式必须排在短的 `from the camera` 之前，否则只会被剔一半（`away ` 残留）。
+        (r"\b(?:away|off)\s+from\s+the\s+camera\b", "away from me"),
+        (r"\bthe\s+eye\s+of\s+the\s+camera\b", "my eye"),
+        (r"\bfrom\s+the\s+camera\b", "from me"),
+        (r"\b(?:toward|towards|to)\s+the\s+camera\b", "toward me"),
+        (r"\bthe\s+camera\s+holds\s+on\b", "My gaze rests on"),
+    )
+    for pattern, replacement in replacements:
+        repaired = re.sub(pattern, replacement, repaired, flags=re.I)
+    subjects = {
+        "looks": "look", "watches": "watch", "observes": "observe",
+        "follows": "follow", "faces": "face", "points": "point",
+        "moves": "move", "pans": "pan", "tracks": "track", "tilts": "tilt",
+        "sits": "sit", "holds": "hold", "remains": "remain", "stays": "stay",
+        "glides": "glide", "drifts": "drift", "zooms": "zoom", "is": "am",
+    }
+    repaired = re.sub(
+        r"\bthe\s+camera\s+(" + "|".join(subjects) + r")\b",
+        lambda match: f"I {subjects[match.group(1).lower()]}",
+        repaired, flags=re.I,
+    )
+    original = str(text or "")
+    if repaired == original:
+        return original
+    errors = replacement_readability_errors(original, repaired)
+    if errors:
+        _LOG.warning("pov_meta_repair_restored errors=%s", errors)
+        return original
+    return repaired
+
+
+def pov_finalize(text: str, scene: Mapping[str, object]) -> str:
+    """第一人称成稿的**统一出口**——按输出形态分派，**不看 profile 名单**（第 148 刀）。
+
+    用户定案（2026-11-22）：「不只是 moss，所有模版（包括用户后续自己编造的）都要能套
+    第一和第三人称」。`prompt_template_store` 的自建模版＝任意 `system_text` ＋ 一个已有
+    `kind`；`PROFILE_IDS` 将来还可能新增 ⇒ 收口必须挂在**形态**上。挂在名单上就必然要维护
+    一张「谁还没接」的欠债表——第 66～147 刀已经证明那种表会真的漏掉用户当前在用的档。
+
+    三种形态：
+    · **两行 tag 稿**（首行 tag run ＋ 次行散文）⇒ `_first_person_head_guards`（与 anima
+      同序同语义；幂等：已有 `first person view`／零命中 ⇒ 逐字节原串）；
+    · **其余纯文本／散文稿** ⇒ `pov_local_repair` ＋ `pov_ensure_declaration`；
+    · **`{` 开头的 JSON 稿** ⇒ 递归只改写字符串值，保留键与结构；每个字符串独立过
+      `replacement_readability_errors`，不通过即恢复该字符串。
+
+    ⚠ 非第一人称／空稿 ⇒ 逐字节返回原串（零回归锁）。
+    """
+    if str(scene.get("viewpoint") or "").strip() != "first_person":
+        return text
+    body = str(text or "")
+    if not body.strip():
+        return text
+    if body.lstrip().startswith("{"):
+        import json
+
+        def repair_values(value):
+            if isinstance(value, str):
+                return _pov_meta_repair(value, scene)
+            if isinstance(value, list):
+                return [repair_values(item) for item in value]
+            if isinstance(value, dict):
+                return {key: repair_values(item) for key, item in value.items()}
+            return value
+
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return text
+        repaired = repair_values(parsed)
+        if repaired == parsed:
+            return text
+        return json.dumps(repaired, ensure_ascii=False)
+    lines = body.splitlines()
+    if len(lines) >= 2 and _looks_like_tag_run(lines[0]):
+        repaired = "\n".join([_first_person_head_guards(lines[0], scene), *lines[1:]])
+    else:
+        repaired = pov_ensure_declaration(pov_local_repair(body, scene), scene)
+    return _pov_meta_repair(repaired, scene)
+
+
+def pose_finalize(text: str, scene: Mapping[str, object]) -> str:
+    """第 149 刀：成稿出口的**姿势事实仲裁**——剔掉与 `scene["pose_facts"]` 冲突的英文短语。
+
+    与 `pov_finalize` 同口径：挂在 `complete_field_coverage` 的出口、**按形态自守**——
+    JSON 稿一律不动（结构归该域），无 `pose_facts` ⇒ 逐字节原串（零回归锁）。
+    正文层的中文矛盾已由 `_wb_comfy_scene_spec` 的仲裁器改写；这里只处理
+    「模型自己又写了 `hands and knees` / `facing the viewer`」这类英文复发。
+    """
+    return _pose_facts.strip_conflicts(str(text or ""), scene.get("pose_facts"))
+
+
 # 第 60～65 刀已把 POV 保证与禁词闸覆盖到 `anima_tags`／`krea2`／`niji_sections`
-# （按各自输出结构落点）。下面这张表是**已知未覆盖**的 profile —— **白名单式**：
-# 只对它告警，不给空值/未知 profile 制造噪音。
-# ⚠ 将来新增 profile 时必须回来评估：做了机械层就不必登记，没做就在这里加一项。
-_FP_UNCOVERED_PROFILES = frozenset({"natural_language", "moss_caption"})
+# （按各自输出结构落点）。第 147 刀把**成稿级审计**补齐到全部 profile
+# （`pov_local_repair`／`pov_ensure_declaration`／`pov_violations`）⇒ 这张表**清空**。
+# 第 148 刀进一步把收口改成**按形态分派**（`pov_finalize`），所以「未覆盖」不再是一种
+# 可以登记的状态：新增形态要么被 `pov_finalize` 认出来，要么以 JSON 形态自带域守卫。
+_FP_UNCOVERED_PROFILES: frozenset[str] = frozenset()
 
 
 def viewpoint_coverage_warning(profile: str, scene: Mapping[str, object]) -> str:
@@ -3012,6 +3905,73 @@ def viewpoint_coverage_warning(profile: str, scene: Mapping[str, object]) -> str
         f"profile `{profile}` 在第一人称下**没有 POV 机械保证**"
         "（无 POV 声明注入、无旁观机位词剔除）；详见技术手册 "
         "`A-roleplay-illustration/03` §5 红线 79 ④"
+    )
+
+
+def _pov_writing_chain(who: str) -> str:
+    """第一人称「先推链、再写句」合同（2026-11-23 用户定案）。
+
+    用户要把机位当成结论而不是自由参数：剧情从 POV 角色视角写，先由姿态/接触面
+    推出叙事者相对位置，再决定提示词里的方向词。示例全部用中性动作，不引用露骨桥段。
+    """
+    return (
+        f"【视角·第一人称·先推链再写句（不可跳步）】"
+        f"① 场景与分镜：先确认本镜所在场景、前后镜各要交代什么，别把不同场景塞进同一帧；"
+        f"② 人物与位置：从正文读出双方姿态、朝向、接触面/受力方向——对方背对{who}、"
+        f"身体朝向远离镜头、或动作从后方接触 ⇒ {who}在对方身后；面对面才在正面；"
+        f"只有正文写侧面才在侧面；"
+        f"③ 眼位：按{who}的站/跪/坐/躺定眼高与距离（站立≈1.6–1.8m，跪坐/躺下相应降低）；"
+        f"④ 可见性：先在内部列全第三人称完整事实，再只保留该眼位看得见的部分"
+        f"（视锥/遮挡/裁切）；看不见的丢弃，**不换机位**去凑构图；"
+        f"⑤ 成句：机位在身后 ⇒ 首行 tag 写 `first person view from behind`（或 `pov, from behind`），"
+        f"散文行只写可见事实 `her back and shoulders fill the frame, her face turned away`；"
+        f"{who}的手入画写 `a hand entering from the lower frame edge`；"
+        f"在正面写 `first person view from the front`，在侧面写 `first person view from the side`。"
+        f"⛔ 不写 `a man behind her`/`he stands behind her`，不写{who}的全身/面部。"
+        f"示例只演示写法与方向，事实一律按本镜正文替换。"
+    )
+
+
+def _pov_direction_clause(who: str, direction: str) -> str:
+    """按 camera_position 判出的方向，给**允许/禁止**的方向词（2026-11-23）。"""
+    if direction == "rear":
+        return (
+            f"【视角·第一人称·方向与措辞】camera_position 判定{who}的眼睛在对方**身后** ⇒ "
+            f"提示词必须写后向第一人称：`first person view from behind`、`looking from behind at her back`、"
+            f"`her back facing away`；`from behind`/`rear view`/`back view` 在这里是**眼睛的方向**，"
+            f"不是第三方旁观，必须允许并要求。仍禁止 `bird's eye view`/`god's eye view`/`overhead` "
+            f"这类脱离眼位的俯视，以及 `full body`/`wide shot`/`long shot`/`environmental composition` "
+            f"这类把镜头拉远的取景；禁止把{who}写成画面里的完整人物。"
+        )
+    if direction == "above":
+        return (
+            f"【视角·第一人称·方向与措辞】camera_position 判定{who}在**上方并向下看** ⇒ "
+            f"允许 `from above`/`looking down`，但必须与{who}的眼高一致（站姿俯看他人才成立）；"
+            f"仍禁止 `bird's eye view`/`god's eye view`/`overhead` 这类脱离眼位的俯视，"
+            f"以及与人眼方向矛盾的 `from behind`/`rear view`；禁止把{who}写成画面里的完整人物。"
+        )
+    if direction == "front":
+        return (
+            f"【视角·第一人称·方向与措辞】camera_position 判定{who}在**正面** ⇒ "
+            f"写 `first person view from the front`/`facing the viewer`；"
+            f"禁止 `from behind`/`rear view`/`back view`/`three-quarter back view`（与机位矛盾）。"
+        )
+    if direction == "side":
+        return (
+            f"【视角·第一人称·方向与措辞】camera_position 判定{who}在**侧面** ⇒ "
+            f"写 `first person view from the side`；禁止与侧面矛盾的 `from behind`/`rear view`/`back view`。"
+        )
+    if direction == "observer":
+        return (
+            f"【视角·第一人称·方向与措辞】camera_position 是明确站到角色外部的旁观位 ⇒ "
+            f"**不得**把它写成第一人称；先按正文姿态改判{who}站得住的位置（身后/正面/侧面/上方），"
+            f"再写对应方向，拿不准用中性眼位；禁止 `from behind`/`rear view`/`from above` 直接提交。"
+        )
+    return (
+        f"【视角·第一人称·方向与措辞】camera_position 未给出可判定的{who}位置 ⇒ "
+        f"先按正文的姿态/接触面推链（背对/后方接触 ⇒ 身后），再写方向；"
+        f"拿不准就用中性第一人称视角，**不得**默认正面或另选旁观位；"
+        f"禁止没有依据地写 `from behind`/`rear view`/`from above`。"
     )
 
 
@@ -3072,6 +4032,8 @@ def _viewpoint_clause(scene: Mapping[str, object]) -> str:
     #   不得据正文叙述人称推翻」＋「第三人称点名主人公仍是第一人称、主人公＝镜头」
     #   ＋「请按语境认出他」。⚠ 零回归锁不变（`viewpoint` 缺失/非法 ⇒ 空串）。
     framing = _first_person_framing(scene)
+    camera_position = str(scene.get("camera_position") or "").strip()
+    pov_direction = _pov_camera_direction(scene)
     # ⚠ 三态分流（第 56 刀）：
     #   · `framing` 为空（无接触、也无环境词）⇒ 整个取景块不写，避免出现
     #     「取景上限以上一条为准」这种**指向空条款**的悬空引用（零回归锁）。
@@ -3092,15 +4054,9 @@ def _viewpoint_clause(scene: Mapping[str, object]) -> str:
         f"旁观机位 ⇒ **不得**用「内容装不下就把镜头推远」来解决（那是第三人称的做法）；"
         f"③ **最后筛分镜头里该保留的东西**——按上一条给出的取景上限，**只有真正看得见的**"
         f"才写进画面，凡超出该视野的画面事实一律**不进画面**（不是删剧情，是**这一帧看不见**）。"
-        f"【视角·第一人称·禁用机位】本帧**禁止**第三方全景机位与旁观视角措辞——包括 "
-        f"`from behind`、`three-quarter back view`、`rear view`、`full body`、`wide shot`、"
-        f"`long shot`、`environmental composition`、`bird's eye view`，以及"
-        f"**`looking down at face`/`from above` 这类俯视**（俯视隐含「有一个站在上方看的人」"
-        f"＝旁观者，与「镜头＝{who}的眼睛」矛盾）。若剧情确需表现某个背向部位，"
-        f"改用**该部位本身＋当前姿态**的措辞（如 `her bare back arched, facing away, "
-        f"spine and shoulder blades visible`），"
-        f"**不得**把整个镜头搬到她背后。"
-        f"【视角·第一人称·叙事者从画面下缘进入】{who}的身体局部**从画面下缘/下侧边缘进入**"
+        + _pov_direction_clause(who, pov_direction)
+        + _pov_writing_chain(who)
+        + f"【视角·第一人称·叙事者从画面下缘进入】{who}的身体局部**从画面下缘/下侧边缘进入**"
         f"（`enters from the lower frame edge`／`cropped at the bottom edge`），"
         f"**只看见接触所需的那一小段**——例如「压在{who}的面上」写成"
         f"「器官从画面下缘进入、压在她唇上」，**不写**它的根部、躯干、腿，"
@@ -3109,8 +4065,16 @@ def _viewpoint_clause(scene: Mapping[str, object]) -> str:
         f"故**永远不出现**他的躯干与面部。"
         )
     height_clause = _first_person_height_clause(scene, who)
+    camera_lock = (
+        f"【视角·第一人称·叙事者眼位】{camera_position}——镜头只能从这只眼睛的位置与朝向"
+        "看出去；先在内部列全第三人称完整事实，再只保留该眼位看得见的部分；"
+        "不得另选与 camera_position 矛盾的旁观机位（在身后就写身后，不在才禁），"
+        "不得把叙事者写成画面里的完整人物。"
+        if camera_position else ""
+    )
     return (
         f"【视角·第一人称】镜头就是{who}的眼睛，{who}本人**不入画**。"
+        + camera_lock
         # ═══ 2026-09-24 第 55 刀：第一人称的**三步因果**（用户定案原话）═══════════════
         # 「如果是第一人称，那就是**先内容优先，再判断第一人称的数据视野朝向，
         #   最后筛分镜头里面应该保留的东西**。」
@@ -3123,6 +4087,9 @@ def _viewpoint_clause(scene: Mapping[str, object]) -> str:
         #   **不是推翻第 38 刀**，而是补它的**人称分支**。
         # ⚠ `scope` 为空（无接触证据）⇒ 只保留「不入画」底款 ⇒ 零回归锁。
         + scope
+        # 无接触/环境证据（`framing` 空）时取景块整体不写，但方向与写法仍要给：
+        # camera_position 已判在身后/上方时，模型必须知道 from behind/from above 可以写。
+        + ("" if framing else _pov_direction_clause(who, pov_direction))
         # 2026-10-23：画面事实写明对方比叙事者高 ⇒ 眼高 ＋ 轻微仰拍（无证据 ⇒ 空串）。
         + height_clause
         + f"【视角·第一人称·谁是{who}】本帧人称由**用户手选**确定＝第一人称，"
@@ -3157,12 +4124,26 @@ def _viewpoint_clause(scene: Mapping[str, object]) -> str:
         f"两种形态（**仅在输入画面事实写明时才写**，没写一律不写）："
         f"①**撬开／推动肢体**——事实写了把她的腿拨开、架起或压向某处 ⇒ 写成"
         f"`a hand prying her leg open`／`her leg lifted and pressed aside by a hand`"
-        f"（只写手与腿，**不写这只手的主人**，也不写它从哪来）；"
+        f"（只写手与腿）；"
         f"②**隔着衣物的接触**——事实写了器官贴上去隔着布磨蹭、布面洇湿 ⇒ 写成"
         f"`the shaft pressed against her through the damp fabric`／"
         f"`the wet cloth clinging translucent to the skin`，"
         f"⚠ **只写衣物本身可见的状态**（湿透、透出底色、被顶起、贴出形状），"
         f"**不得**补写衣物之下的器官形态或内部构造。"
+        # 第 108 刀（2026-11-13 用户判据「第一人称下有没有**用户伸出手**」）：**撤销**旧
+        # 「不写这只手的主人，也不写它从哪来」半句 —— 那半句主动禁掉了用户要的归属与起点，
+        # 而第 90 刀的归属主句是**中文、且只在视频①** ⇒ 生图模型（只看英文两行）拿不到归属，
+        # 把入画的手读成画面里那位角色自己的手。保留的仍是「不写脸／全身／第二个人」。
+        # ⚠ 归属标记只落**首行 tag**：散文行受第 68 刀 `_FP_PROSE_NO_META_CLAUSE` 约束
+        #   （明禁 `viewer`）⇒ 这里必须自己说清分工，否则两条指令自相矛盾（第 73 刀同族病灶）。
+        # ⚠ 仍不引任何机位词（第 69 刀红线，`test_第69刀_例子不引任何机位词` 逐字锁）。
+        f"⚠ **入画肢体必须写明归属与起点**——这只手属于**镜头后面那一位本人**，"
+        f"不是画面里那位角色自己的手；它**从画面下缘伸进来、朝对方伸过去**。"
+        f"**首行 tag**（anima／tags 档）写成 `viewer's own hand reaching out`"
+        f"（归属＋伸出手的动作），再配 `entering from the lower frame edge` 说明起点；"
+        f"**散文行**仍按上一条禁元语言，只写具体部位与它的运动"
+        f"（`a hand reaching out from the lower frame edge`）。"
+        f"只写这一段肢体，**不写**它的根部、躯干、腿。"
         f"不得写{who}的脸或全身，也不得把{who}写成画面里的第二个人；画面主体数只算其他角色。"
         # 2026-09-21 第 31 刀（当时定案「第一人称＝看向镜头」）：镜头就是叙事者的眼睛 ⇒
         # 剧情写「看向叙事者」时翻译成「看向镜头」；把叙事者另写成画面里的第三方人物
@@ -3193,6 +4174,13 @@ def _english_scene_details(scene: Mapping[str, object]) -> list[str]:
         _current_visual_source(scene), scene.get("locale"),
         scene.get("camera"), scene.get("composition"), scene.get("draft_prompt"),
     ]
+    # 第 119/122 刀：判据直出的英文可见事实＝内容事实主路径——moss/natural/niji
+    # 的分句结构同样消费（各模板形状由各自装配保证）。
+    image_facts = scene.get("image_facts")
+    if isinstance(image_facts, list):
+        candidates.extend(
+            str(item).strip() for item in image_facts if str(item).strip()
+        )
     subjects = scene.get("subjects")
     actors = scene.get("actors")
     actor_names = {
@@ -3230,7 +4218,13 @@ def _english_scene_details(scene: Mapping[str, object]) -> list[str]:
 def _concrete_scene_facts(
     scene: Mapping[str, object], *, include_draft_prompt: bool = True,
 ) -> list[str]:
-    """统一事实底座：只收人物、当前服装、动作、道具、地点与空间关系。"""
+    """统一事实底座：只收人物、当前服装、动作、道具、地点与空间关系。
+
+    第 109 刀（根因 A2）：中文 `wardrobe_anchor`/`wardrobe` 经 `_FALLBACK_WARDROBE_RULES`
+    保守翻成英文 tag 注入（婚纱→white wedding gown 等），`scene_anchor` 的空间地标经
+    `_ANCHOR_SPATIAL_RULES` 带进兜底 ⇒ 零 LLM 兜底稿不再丢本镜服装/背景。
+    ⚠ 锚点没写的一律不补（宁缺勿猜）；既有 ASCII 注入与既有词表锁逐字不动。
+    """
     direct_facts: list[str] = []
     for key in ("appearance", "wardrobe"):
         value = _subject_scoped_appearance(scene) if key == "appearance" \
@@ -3238,14 +4232,42 @@ def _concrete_scene_facts(
         detail = " ".join(value.split()).strip(" ,.;")
         if detail and detail.isascii() and re.search(r"[A-Za-z]{3}", detail):
             direct_facts.append(detail)
-    facts = [*direct_facts, *_mapped_visual_facts(scene), *_scene_action_tags(scene),
+    # 第 109 刀：中文服装锚点 → 英文 tag（只映已写出的词，不做同义扩写）。
+    anchor_wardrobe = _mapped_anchor_facts(
+        " ".join((str(scene.get("wardrobe_anchor") or ""), str(scene.get("wardrobe") or ""))),
+        _FALLBACK_WARDROBE_RULES,
+    )
+    facts = [*direct_facts, *anchor_wardrobe, *_mapped_visual_facts(scene),
+             *_scene_action_tags(scene),
              *_evidenced_visual_facts(scene), *_required_event_facts(scene),
-             *_narrator_limb_facts(scene)]
+             *_narrator_limb_facts(scene),
+             # 第 111 刀：锚点动作进兜底底座（与账本动作槽同源）。
+             *_anchor_action_facts(scene)]
     locations = [
         phrase for pattern, phrase in _LOCATION_RULES
         if re.search(pattern, str(scene.get("locale") or ""))
     ]
     facts.extend(locations)
+    # 第 109 刀：场景锚点的空间地标也带进兜底（与字段账本 `_ANCHOR_SPATIAL_RULES` 同源）。
+    # 第 132 刀：locale 已给出地点时，锚点 venue 级地标只保留**与 locale 同指**的
+    # （locale 文本经同一张 `_ANCHOR_SPATIAL_RULES` 也能映出该 venue）；判据抄来的全局
+    # 异地 venue（卧室镜里的仓库/红毯）剔除，物件级地标（门框/纱幔）一律保留。
+    # ⚠ 同指保留是为了不伤「locale=旧仓库走廊 + 锚点=旧仓库门框」这类本就一致的写法
+    #   （第 109 刀锁）；只有 locale 与锚点 venue **冲突**时才互斥。
+    anchor_spatial = _mapped_anchor_facts(
+        str(scene.get("scene_anchor") or ""), _ANCHOR_SPATIAL_RULES,
+    )
+    if locations:
+        locale_text = str(scene.get("locale") or "")
+        locale_venues = {
+            phrase for pattern, phrase in _ANCHOR_SPATIAL_RULES
+            if re.search(pattern, locale_text)
+        }
+        anchor_spatial = [
+            phrase for phrase in anchor_spatial
+            if phrase not in _ANCHOR_VENUE_PHRASES or phrase in locale_venues
+        ]
+    facts.extend(anchor_spatial)
     subjects = scene.get("subjects")
     actors = set(_character_names({"actors": scene.get("actors", [])}))
     if isinstance(subjects, list):
@@ -3271,6 +4293,11 @@ def _concrete_scene_facts(
         detail = " ".join(raw_detail.split()).strip(" ,.;")
         if _CJK_RE.search(detail):
             detail = " ".join(detail.encode("ascii", "ignore").decode("ascii").split()).strip(" ,.;:-")
+        # 第 120 刀：ASCII 残段里只剩**角色卡宏/花括号**（如「比 {{user}} 高一个头」
+        # 被剔中文后剩 "{{user}}"）⇒ 不是可画事实，不得进底座——否则原样进提示词
+        # 触发第 67 刀花括号闸 ⇒ 整稿判空（DeepSeek 真机 18/19 镜空稿实锤）。
+        if detail and ("{" in detail or "}" in detail):
+            continue
         if detail and re.search(r"[A-Za-z]{3}", detail) and detail not in facts:
             facts.append(detail)
     return list(dict.fromkeys(fact for fact in facts if fact.strip()))
@@ -3297,6 +4324,17 @@ def _scene_camera_tag(scene: Mapping[str, object]) -> str:
         )
         if match:
             tag = match.group(0).lower()
+    # 取景层收口 FIX A（2026-11-17）：生产里 `camera`＝anchor.camera_motion（中文运动），
+    # 显式景别其实在 `composition`＝anchor.framing（中文景别）⇒ camera 英文认不出时，
+    # 再认 composition 的中文景别（只认景别，不认俯视/仰视/侧视等角度——角度另由禁词闸/
+    # 侧视闸处理）。缺 composition ⇒ 跳过 ⇒ 逐字节退回 narrative 正则（零回归）。
+    if not tag:
+        composition = str(scene.get("composition") or "").strip()
+        if composition:
+            for pattern, size in _SHOT_SIZE_RULES:
+                if re.search(pattern, composition):
+                    tag = size
+                    break
     if not tag:
         if re.search(r"亲吻|眼睛|瞳|嘴唇|内裤|局部|特写|脸部", source):
             tag = "close-up"
@@ -3413,12 +4451,30 @@ _FIELD_PATTERNS = {
 
 _LOCATION_RULES = (
     (r"寝殿|卧室", "bedchamber"),
+    (r"挤奶室|挤奶房", "a milking room"),
     (r"天牢|牢房|囚室|禁闭室", "confinement cell"),
     (r"长廊|走廊", "corridor"),
     (r"栏杆", "railing"),
     (r"山门", "mountain gate"),
     (r"孤儿院.{0,8}门|门.{0,8}孤儿院", "orphanage entrance"),
     (r"森林|树林", "forest"),
+)
+
+# 取景层收口 FIX A（2026-11-17）：中文景别 → 英文景别 tag（只认景别，不认角度）。
+# 生产 `composition`＝anchor.framing（景别/角度），景别词命中即作显式景别来源。
+# ⚠ 最长/最具体优先：大特写先于特写、中近景先于近景/中景（否则被短词截胡）。
+# ⚠ 刻意不收「俯视/仰视/侧视/平视」等角度词：俯视按「明禁旁观」定案由禁词闸处理，
+#   侧视由 FIX B 从原文侧位推导，不在本表放开。
+_SHOT_SIZE_RULES = (
+    (r"大特写", "extreme close-up"),
+    (r"中近景", "medium close-up"),
+    (r"特写", "close-up"),
+    (r"近景", "close-up"),
+    (r"中景", "medium shot"),
+    (r"全景", "full shot"),
+    (r"远景", "long shot"),
+    (r"全身", "full shot"),
+    (r"半身", "medium shot"),
 )
 
 # 连续锚点专用词表（2026-11-12）：只服务 `scene_anchor` / `wardrobe_anchor`，
@@ -3434,6 +4490,13 @@ _ANCHOR_SPATIAL_RULES = (
     (r"帷幔|纱幔|白纱", "white drapery"),
     (r"卧室|寝殿", "a bedchamber"),
 )
+# 第 132 刀：venue 级地标（房间/场地）。per-shot locale 已映射出地点时，
+# 全局 scene_anchor 里的 venue 级地标不得再叠加（判据常把开场仓库/红毯抄进每镜，
+# 真机婚纱回「卧室镜渲染成仓库」实锤）；物件级地标（门框/纱幔/台子）保留。
+_ANCHOR_VENUE_PHRASES = frozenset({
+    "a warehouse interior", "a hall interior", "a bedchamber",
+    "a corridor", "a red carpet",
+})
 _ANCHOR_WARDROBE_RULES = (
     (r"婚纱", "a wedding dress"),
     (r"头纱|面纱", "a wedding veil"),
@@ -3452,10 +4515,53 @@ _ANCHOR_WARDROBE_RULES = (
 )
 
 
+# 第 109 刀：零 LLM 兜底专用「中文服装锚点 → 英文 tag」**保守**映射。
+# 与 `_ANCHOR_WARDROBE_RULES` 分工：那张服务**字段账本验收**（婚纱→a wedding dress，有词表锁，
+#   ⛔ 不动它）；本张服务**兜底事实底座注入**（婚纱→white wedding gown，带上「白色」语义），
+#   治「中文 wardrobe_anchor/appearance 一律不翻译不注入 ⇒ 兜底稿丢婚纱」（根因 A2）。
+# ⚠ 只映有把握的词、宁缺勿猜；锚点没写的一律不补。⚠ 不改既有 ASCII 注入与既有词表锁。
+_FALLBACK_WARDROBE_RULES = (
+    (r"婚纱", "white wedding gown"),
+    (r"头纱|面纱", "bridal veil"),
+    (r"裙摆勾破|勾破|勾出一道口子", "torn hem"),
+    (r"蚕丝白袜|白丝袜|白色丝袜|白丝", "white silk stockings"),
+    (r"白色高跟|白高跟", "white high heels"),
+)
+
+
 def _mapped_anchor_facts(source: str, rules) -> list[str]:
     """锚点文本 → 可验收英文短语；只映已写出的词，不做同义扩写。"""
     return list(dict.fromkeys(
         phrase for pattern, phrase in rules if re.search(pattern, source or "")
+    ))
+
+
+# 第 111 刀（用户定案 2026-11-13）：锚点就是该时间点的分镜 ⇒ 锚点写出的动作必须
+# 对标进图片提示词，否则成图动作不符（镜5「一手提着裙摆一手扶着墙」整句丢失实锤）。
+# 与服装/空间锚点规则同口径：只映锚点句**明确写出**的动作，宁缺勿猜；短语 ≤5 词
+# （probe 格式守卫的 tag 上限），且用静态措辞（【本帧落点】合同：stands/holds 类，
+# 不用 walking/entering 这类位移词）。
+_ANCHOR_ACTION_RULES = (
+    (r"提着裙摆", "hand holding up her hem"),
+    (r"扶着墙", "other hand bracing the wall"),
+    (r"高跟鞋", "high heels"),
+    (r"头纱拖在", "veil trailing behind her"),
+)
+
+# 第 112 刀 C（2026-11-13 真机实锤）：按词拆兜底把 "high heels" 判成已覆盖——
+# high+heels 阈值 1 词，质量头 tags `high contrast / high resolution` 的 high 冒充命中
+# ⇒ 收口不补 ⇒ 成图丢高跟鞋。锚点事实给严格 output_pattern（接受 high-heeled 变体）。
+_ANCHOR_ACTION_COVERAGE = (
+    ("high heels", r"\bhigh[- ]heels?\b|\bhigh[- ]heeled\b"),
+)
+
+
+def _anchor_action_facts(scene: Mapping[str, object]) -> list[str]:
+    """本帧叙事里锚点写出的动作 → 静态英文事实；没写 ⇒ 空表（零回归）。"""
+    narrative = image_prompt_extract.restore_jailbreak(str(scene.get("narrative") or ""))
+    return list(dict.fromkeys(
+        phrase for pattern, phrase in _ANCHOR_ACTION_RULES
+        if re.search(pattern, narrative)
     ))
 
 
@@ -3484,6 +4590,9 @@ def _expected_present(prompt: str, phrase: str) -> bool:
     for _source_pattern, known_phrase, output_pattern in (*_VISUAL_FACT_RULES, *_EVENT_FACT_RULES):
         if known_phrase == phrase:
             return bool(re.search(output_pattern, prompt, re.I))
+    for known_phrase, output_pattern in _ANCHOR_ACTION_COVERAGE:
+        if known_phrase == phrase:
+            return bool(re.search(output_pattern, prompt, re.I))
     words = [word for word in re.findall(r"[a-z]{3,}", phrase.lower())
              if word not in {"with", "into", "from", "that", "this", "very", "adult"}]
     if not words:
@@ -3510,20 +4619,40 @@ def prompt_field_ledger(prompt: str, scene: Mapping[str, object]) -> dict[str, d
     wardrobe_anchor = str(fact_scene.get("wardrobe_anchor") or "").strip()
     scene_terms = _mapped_anchor_facts(scene_anchor, _ANCHOR_SPATIAL_RULES)
     wardrobe_anchor_terms = _mapped_anchor_facts(wardrobe_anchor, _ANCHOR_WARDROBE_RULES)
+    # 第 109 刀（根因 A2 同源）：兜底保守服装映射也并入账本期望 ⇒ **字段补全**（离线重放
+    # 走的 complete_field_coverage 路径）同样携带「白色婚纱→white wedding gown」等中文锚点
+    # 服装。⚠ 与 `_ANCHOR_WARDROBE_RULES` **追加合并**（⛔ 不改既有词表锁：婚纱→a wedding
+    # dress 仍在），只补「白色」语义更明确、且不会被散文泛词 dress 判成已覆盖的那条。
+    wardrobe_anchor_terms = list(dict.fromkeys([
+        *wardrobe_anchor_terms,
+        *_mapped_anchor_facts(wardrobe_anchor, _FALLBACK_WARDROBE_RULES),
+    ]))
     subjects = fact_scene.get("subjects")
     subject_visuals = "\n".join(
         str(item.get("description") or "") for item in subjects
         if isinstance(item, Mapping)
     ) if isinstance(subjects, list) else ""
-    wardrobe_source = "\n".join((
-        appearance_source,
-        str(fact_scene.get("wardrobe") or ""),
-        wardrobe_anchor,
-        str(fact_scene.get("narrative") or "") if re.search(
-            r"衣|裙|袍|袜|dress|robe|skirt|stocking", str(fact_scene.get("narrative") or ""), re.I,
-        ) else "",
-        subject_visuals,
-    ))
+    # 第 111 刀（用户定案 2026-11-13）：服装以当前状态为准。状态服装（wardrobe_anchor）
+    # 在场 ⇒ 卡服装（appearance/主体描述）只作信息补充，不进验收期望 ⇒ 收口不补卡服装、
+    # 不与状态服装融合；状态空 ⇒ 逐字旧行为（卡服装作补充期望）。narrative 服装变化
+    # 以剧情为准（动态），两档都保留。
+    narrative_clothing = str(fact_scene.get("narrative") or "") if re.search(
+        r"衣|裙|袍|袜|dress|robe|skirt|stocking", str(fact_scene.get("narrative") or ""), re.I,
+    ) else ""
+    if wardrobe_anchor:
+        wardrobe_source = "\n".join((
+            str(fact_scene.get("wardrobe") or ""),
+            wardrobe_anchor,
+            narrative_clothing,
+        ))
+    else:
+        wardrobe_source = "\n".join((
+            appearance_source,
+            str(fact_scene.get("wardrobe") or ""),
+            wardrobe_anchor,
+            narrative_clothing,
+            subject_visuals,
+        ))
     appearance_expected = [
         fact for fact in _mapped_facts_from(appearance_source)
         if fact not in _mapped_wardrobe_facts_from(appearance_source)
@@ -3534,9 +4663,13 @@ def prompt_field_ledger(prompt: str, scene: Mapping[str, object]) -> dict[str, d
     # 这种 `isascii()` 判假、旧实现整段漏掉的情形）；无段落头才走旧的整块拆分。
     scoped_groups = _subject_appearance_fact_groups(fact_scene)
     if scoped_groups:
+        # 第 111 刀：旧排除判据 `_mapped_wardrobe_facts_from(fact)` 拿**英文事实**扫中文
+        # 规则 ⇒ 恒空 ⇒ 卡服装（红裙/白丝）从 appearance 槽漏进期望，状态服装在场时
+        # 收口照样补卡服装。改与非 scoped 分支同口径：按**源文本**判服装事实。
+        appearance_wardrobe_facts = set(_mapped_wardrobe_facts_from(appearance_source))
         appearance_expected.extend(
             fact for facts in scoped_groups.values() for fact in facts
-            if fact not in _mapped_wardrobe_facts_from(fact)
+            if fact not in appearance_wardrobe_facts
         )
     elif appearance_source.isascii():
         appearance_expected.extend(
@@ -3557,9 +4690,16 @@ def prompt_field_ledger(prompt: str, scene: Mapping[str, object]) -> dict[str, d
     # 不再只靠模型自觉。归**动作槽**而非状态槽：它是本帧的决定性动作，且状态槽会被
     # `_anima_content_description` 复述成 `The primary adult woman is depicted with … penis …`
     # 这种「主语不是器官持有者」的病句（第 27/29 刀同族）。
+    # 第 149 刀：pose_facts（单一属主）的手部事实进动作槽、承重/朝向进视觉槽。
+    # 动作短语以 `both hands …` 开头，与 `_ACTION_FACT_LEAD_RE` 同形 ⇒ 漏写时补在 tags 行；
+    # 判据没给 ⇒ 两个空表（零回归锁）。
+    pose_visual, pose_actions = _pose_facts.hard_fact_groups(fact_scene.get("pose_facts"))
     actions = list(dict.fromkeys([
         *_scene_action_tags(fact_scene),
         *_narrator_limb_facts(fact_scene),
+        # 第 111 刀：锚点写出的动作进**动作期望** ⇒ 模型漏写时收口机械补进首行。
+        *_anchor_action_facts(fact_scene),
+        *pose_actions,
     ]))
     visual_facts = list(dict.fromkeys([
         *_evidenced_visual_facts(fact_scene),
@@ -3567,6 +4707,7 @@ def prompt_field_ledger(prompt: str, scene: Mapping[str, object]) -> dict[str, d
         # 若只认它，`required` 会恒为 False ⇒ 这类事实零校验零补充（真机实锤）。
         # 并进同一槽位 ⇒ 既进 `required`、又进 `expected`，由 `complete_field_coverage` 补写。
         *_required_event_facts(fact_scene),
+        *pose_visual,
     ]))
     locale = str(fact_scene.get("locale") or "")
     locations = [phrase for pattern, phrase in _LOCATION_RULES if re.search(pattern, locale)]

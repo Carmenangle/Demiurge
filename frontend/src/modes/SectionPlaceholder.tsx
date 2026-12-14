@@ -10,7 +10,21 @@ export function SectionPlaceholder({
   subView: string | null;
 }) {
   if (section === "home") return null;
-  const items = SECTION_SUBNAV[section];
+  // 🔴 插件栏目可能**还没注册**：直接访问 `#/<插件section>/...` 时，
+  // SectionPlaceholder 会在 bootstrapPluginViews() 完成前就渲染，
+  // 那时 SECTION_SUBNAV[section] 还是 undefined——裸调 .find 会整页崩溃
+  // （2026-12-01 实测 `#/freepool/panel` 白屏 + React 报错）。
+  const items = SECTION_SUBNAV[section] ?? [];
+  if (items.length === 0) {
+    return (
+      <div className="section-content">
+        <div className="section-empty">
+          <p>正在载入「{section}」…</p>
+          <small>如果长时间停在这里，请刷新页面或检查插件是否已启用。</small>
+        </div>
+      </div>
+    );
+  }
   const current = items.find((i) => i.id === subView) ?? items[0];
   return (
     <div className="section-content">

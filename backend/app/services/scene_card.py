@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Iterable, Sequence
 
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
 
@@ -280,10 +280,56 @@ def _merge_entries(entries: list[dict]) -> list[dict]:
     return list(merged.values())
 
 
+_ACTOR_SPLIT_RE = re.compile(r"[、,，;；/]")
+_ACTOR_NOTE_RE = re.compile(r"[（(][^）)]*[）)]")
+_PRESENT_MARKER = "[在场]"
+
+
+def _actors_present(
+    window: str, known_actors: Sequence[str] = (), scene_subjects: Sequence[str] = (),
+) -> list[str]:
+    """本场**出场角色集**（第 162 刀 · T4 唯一的新增事实）。
+
+    三个证据源，全部**限本场景**（⛔ 不用全局 roster——每场都一样就是「场景锚卡死」同款错误）：
+
+    1. `scene_subjects`：本场景**各镜判据直出的 `subjects` 并集**。真机正文里人物多写成
+       「她」「我」，窗口文本里根本没有名字 ⇒ 只靠窗口扫名会**全空**；判据的 `subjects`
+       是逐帧、指名、场景内的证据，最可靠。
+    2. `known_actors` 里**在窗口正文出现**的名字（同 `filter_anchor_subjects` 的姓名口径）。
+    3. 窗口内的 `[在场]` 括注（状态块名单；先剥「（白色婚纱）」这类括注再按分隔符切）。
+
+    ⚠ **边界（宁缺勿猜）**：只以代词出现的人（#08「她的背」）**不算在场**——按名字判会漏人，
+    但按代词判会把「他/她」误配到任意角色。没有证据 ⇒ 空 list，不猜。
+    """
+    names: list[str] = []
+    for name in scene_subjects:
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+    for actor in known_actors:
+        text = str(actor or "").strip()
+        if text and text in window and text not in names:
+            names.append(text)
+    for match in re.finditer(re.escape(_PRESENT_MARKER) + r"([^\n]*)", window):
+        # 先剥括注（「甲（白色婚纱、丝袜）」里的顿号不是分隔符），再按分隔符切。
+        line = _ACTOR_NOTE_RE.sub("", match.group(1))
+        for part in _ACTOR_SPLIT_RE.split(line):
+            text = part.strip(" 　。；;、")
+            if text and text not in names:
+                names.append(text)
+    return names
+
+
 def extract_scene_card(
     window: str, *, scene_key: str = "", locale: str = "", framing: str = "",
+    known_actors: Sequence[str] = (), scene_subjects: Sequence[str] = (),
 ) -> dict:
-    """从场景窗口抽 scene_card（确定性；无证据的项留空/标 inferred）。"""
+    """从场景窗口抽 scene_card（确定性；无证据的项留空/标 inferred）。
+
+    **主从关系（⛔ 别造第二个真源）**：`scene_anchor`（字符串）是给提示词的**交付形态**，
+    本卡片是它的**解析产物**——同一份场景事实的两面。字符串改了本卡片会跟着变，
+    所以**禁止为了卡片好看去改字符串**（`；同场景地标：` 尾巴是被反向解析的）。
+    """
     landmarks: list[str] = []
     if _LANDMARK_MARKER in window:
         # `scene_anchor` 末尾拼的是「同场景地标：木门框、木板台…」，那是召回提示，
@@ -416,6 +462,7 @@ def extract_scene_card(
             "depth": "deep",
         },
         "landmarks": landmarks,
+        "actors_present": _actors_present(window, known_actors, scene_subjects),
         "do_not_change": do_not_change,
         "missing": missing,
         "inferred": inferred,

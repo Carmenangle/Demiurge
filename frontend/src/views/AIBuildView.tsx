@@ -19,6 +19,29 @@ import {
   cancelWorkflowBuild, enqueueWorkflowBuild, subscribeWorkflowBuildActivities,
   type WorkflowBuildActivity,
 } from "../lib/workflowBuildActivity";
+import {
+  activeSessionBuilds, enqueueBuildMessage, nextBuildMessage, removeBuildMessage,
+  sessionBuildQueue, shouldQueueBuild, type QueuedBuildMessage,
+} from "../lib/buildMessageQueue";
+
+const BUILD_QUEUE_KEY = "laf_build_queue";
+
+function loadQueuedBuilds(): QueuedBuildMessage[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BUILD_QUEUE_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((item: unknown): item is QueuedBuildMessage => {
+      if (!item || typeof item !== "object") return false;
+      const row = item as Partial<QueuedBuildMessage>;
+      return typeof row.id === "string" && typeof row.sessionId === "string"
+        && typeof row.need === "string" && typeof row.createdAt === "number";
+    }).map((item) => ({
+      ...item, advisor: !!item.advisor, direct: !!item.direct, incremental: !!item.incremental,
+    }));
+  } catch {
+    return [];
+  }
+}
 
 // 一轮对话消息（左栏）。pendingNeed 非空=这是顾问模式的方案消息，带「同意执行/编辑/取消」按钮。
 // pendingNeed=点同意时真正搭建用的需求(原需求+方案)；planText=纯方案文本，供「编辑」填回输入框改。
@@ -70,6 +93,12 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
   const buildRuntime = buildRuntimeRef.current;
   const abortRef = useRef<AbortController | null>(null);   // 正在跑的搭建请求，供“停止”按钮中止
   const [activities, setActivities] = useState<WorkflowBuildActivity[]>([]);
+  // 未提交给后端的排队消息：只在这里等待，当前 active 任务终态后才自动发出。
+  const [queuedBuilds, setQueuedBuilds] = useState<QueuedBuildMessage[]>(loadQueuedBuilds);
+  const queuedBuildsRef = useRef(queuedBuilds);
+  queuedBuildsRef.current = queuedBuilds;
+  const submittingRef = useRef(false);   // readGraph/建会话期间也算忙，防两次发送并发
+  const dispatchingRef = useRef(false);  // 自动发队首时防重入
 
   // 版本历史：每次成功写画布/载入底座都压一版，可撤销/重做（graph 存在前端，撤销即重载回画布）
   type GraphVer = { graph: Record<string, unknown>; label: string; at: number };
@@ -123,6 +152,9 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
 
   const src = fullUrl(settings.comfyuiUrl);
   const canSend = input.trim().length > 0 && !busy && !!chat.modelName && ready;
+  const sessionKey = sessionId || "draft";
+  const activeBuilds = activeSessionBuilds(activities, sessionKey);
+  const queuedForSession = sessionBuildQueue(queuedBuilds, sessionKey);
 
   // 收子帧 ready（画布可用）。依赖 frameKey：iframe 重挂后重新补 ping 重握手。
   useEffect(() => {
@@ -169,13 +201,20 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
 
   useEffect(() => subscribeWorkflowBuildActivities(setActivities), []);
 
+  useEffect(() => {
+    localStorage.setItem(BUILD_QUEUE_KEY, JSON.stringify(queuedBuilds));
+  }, [queuedBuilds]);
+
   // 后端已把终态消息和 graph 写入会话；当前页只重新载入，避免前后端各追加一次。
   useEffect(() => {
     if (!ready) return;
     const key = sessionId || "draft";
     for (const activity of buildRuntime.claimTerminal(activities, key)) {
       if (activity.id.startsWith("pending-")) {
-        setMsgs((current) => [...current, { id: crypto.randomUUID(), role: "assistant", text: `请求失败：${activity.error || "未知错误"}` }]);
+        const text = activity.status === "cancelled"
+          ? "已停止本次搭建，未改动画布，可修改要求后重新发送。"
+          : `请求失败：${activity.error || "未知错误"}`;
+        setMsgs((current) => [...current, { id: crypto.randomUUID(), role: "assistant", text }]);
         buildRuntime.completeActivity(key, activity.id);
         continue;
       }
@@ -383,25 +422,113 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
     return sessionCreationRef.current;
   };
 
-  const doSend = async () => {
-    const need = input.trim();
-    if (!need || !ready || !chat.modelName) return;
-    setInput("");
-    const history: BuildTurn[] = msgs.map(({ role, text }) => ({ role: role as BuildTurn["role"], text }));
+  type SubmitOptions = {
+    baseMsgs?: Msg[];
+    freshHistory?: boolean;
+    advisor?: boolean;
+    direct?: boolean;
+    incremental?: boolean;
+  };
+
+  // 真正提交一条搭建要求：先落用户消息，再读画布/建会话/入后端队列。
+  const submitBuild = async (need: string, opts: SubmitOptions = {}): Promise<boolean> => {
+    let baseMsgs = opts.baseMsgs ?? msgs;
+    if (opts.freshHistory && sessionIdRef.current) {
+      try {
+        const saved = await getBuildSession(sessionIdRef.current);
+        if (Array.isArray(saved.msgs)) baseMsgs = saved.msgs as Msg[];
+      } catch { /* 读不到会话就沿用内存历史 */ }
+    }
     const userMsg: Msg = { id: crypto.randomUUID(), role: "user", text: need };
-    const nextMsgs = [...msgs, userMsg];
+    const nextMsgs = [...baseMsgs, userMsg];
     setMsgs(nextMsgs);
     try {
       const current = await readGraph();
       const targetSessionId = await ensureSessionForTask(current, nextMsgs);
-      const hasNodes = Object.keys(current).length > 0;
-      const mode = advisor ? "plan" : direct ? "direct" : incremental && hasNodes ? "module" : "workflow";
-      enqueueWorkflowBuild({ need, mode, sessionId: targetSessionId, chat, embed: resolvedEmbedModel(settings), comfyUrl: settings.comfyuiUrl, workflowDir: settings.workflowDir, currentGraph: current, history, direct, incremental });
-      setNote("已加入搭建队列；离开此页面后仍会继续运行。右下角活动入口可查看进度。");
+      const useAdvisor = opts.advisor ?? advisor;
+      const useDirect = opts.direct ?? direct;
+      const useIncremental = opts.incremental ?? incremental;
+      const mode = useAdvisor ? "plan" : useDirect ? "direct"
+        : useIncremental && Object.keys(current).length ? "module" : "workflow";
+      const history: BuildTurn[] = baseMsgs.map(({ role, text }) => ({
+        role: role as BuildTurn["role"], text,
+      }));
+      enqueueWorkflowBuild({
+        need, mode, sessionId: targetSessionId, chat, embed: resolvedEmbedModel(settings),
+        comfyUrl: settings.comfyuiUrl, workflowDir: settings.workflowDir,
+        currentGraph: current, history, direct: useDirect, incremental: useIncremental,
+      });
+      setNote("已提交搭建请求，对话区会显示排队/思考状态；离开此页面后仍会继续运行。");
+      return true;
     } catch (e) {
       push("assistant", "请求失败：" + (e as Error).message);
+      return false;
     }
   };
+
+  const doSend = async () => {
+    const need = input.trim();
+    if (!need || !ready || !chat.modelName) return;
+    setInput("");
+    const key = sessionId || "draft";
+    const mustWait = shouldQueueBuild(activities, key, submittingRef.current)
+      || sessionBuildQueue(queuedBuildsRef.current, key).length > 0;
+    if (mustWait) {
+      setQueuedBuilds((prev) => enqueueBuildMessage(prev, {
+        id: crypto.randomUUID(), sessionId: key, need,
+        advisor, direct, incremental, createdAt: Date.now(),
+      }));
+      setNote("已加入排队；当前搭建完成后会自动发送这条要求。");
+      return;
+    }
+    submittingRef.current = true;
+    try {
+      await submitBuild(need);
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  const removeQueuedBuild = (id: string) => {
+    setQueuedBuilds((prev) => removeBuildMessage(prev, id));
+    setNote("已从排队移除，不会发送。");
+  };
+
+  // 引导修改＝中断当前 active，等停止落进会话后立刻发送这条排队要求。
+  const guideQueuedBuild = (item: QueuedBuildMessage) => {
+    setQueuedBuilds((prev) => removeBuildMessage(prev, item.id));
+    const active = activeSessionBuilds(activities, sessionId || "draft");
+    setNote(active.length ? "正在中断当前搭建，随后发送这条要求…" : "立即发送这条要求。");
+    submittingRef.current = true;
+    void Promise.all(active.map((one) => cancelWorkflowBuild(one.id)))
+      .then(() => submitBuild(item.need, {
+        freshHistory: true, advisor: item.advisor, direct: item.direct, incremental: item.incremental,
+      }))
+      .then((ok) => {
+        setNote(ok ? "已中断当前搭建，这条要求已发出。" : "已中断当前搭建，但这条要求发送失败，见上方提示。");
+      })
+      .finally(() => { submittingRef.current = false; });
+  };
+
+  // 当前 active 终态后自动发队首；只认当前会话，其他会话的排队原样保留。
+  useEffect(() => {
+    if (!ready) return;
+    const key = sessionId || "draft";
+    if (submittingRef.current || dispatchingRef.current) return;
+    if (activeSessionBuilds(activities, key).length > 0) return;
+    const next = nextBuildMessage(queuedBuildsRef.current, key);
+    if (!next) return;
+    dispatchingRef.current = true;
+    setQueuedBuilds((prev) => removeBuildMessage(prev, next.item.id));
+    submittingRef.current = true;
+    void submitBuild(next.item.need, {
+      freshHistory: true, advisor: next.item.advisor,
+      direct: next.item.direct, incremental: next.item.incremental,
+    }).finally(() => {
+      submittingRef.current = false;
+      dispatchingRef.current = false;
+    });
+  }, [activities, ready, sessionId, queuedBuilds]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 真正生成并写入画布（直接模式直接调；顾问模式由「同意执行」按钮调）
   // signal 为空时自建一个 AbortController 并登记，让“停止”按钮也能中止这些内部入口
@@ -676,11 +803,11 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
                 </div>
               </div>
             ))}
-            {activities.some((item) => item.sessionId === (sessionId || "draft") && item.status === "running") && (
+            {activeBuilds.length > 0 && (
               <div className="ai-build-msg assistant">
                 <div className="avatar"><Sparkles size={14} /></div>
                 <div className="bubble" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span>思考中…</span>
+                  <span>{activeBuilds.some((item) => item.status === "running") ? "思考中…" : "排队中…"}</span>
                   <button className="btn" style={{ padding: "2px 10px", fontSize: 12 }}
                     title="停止本次搭建请求" onClick={stopBuild}>
                     停止
@@ -689,16 +816,17 @@ function AIBuildViewDesktop({ onInstallNode }: { onInstallNode?: (q: string) => 
               </div>
             )}
           </div>
-          {activities.filter((item) => (item.sessionId === (sessionId || "draft") || item.sessionId === "draft") && (item.status === "queued" || item.status === "running")).length > 0 && (
+          {queuedForSession.length > 0 && (
             <div className="ai-build-activity-list">
-              {activities.filter((item) => (item.sessionId === (sessionId || "draft") || item.sessionId === "draft") && (item.status === "queued" || item.status === "running")).map((item) => (
+              {queuedForSession.map((item) => (
                 <div className="ai-build-activity" key={item.id}>
-                  <span className="ai-build-activity-status">{item.status === "running" ? "思考中" : "排队中"}</span>
+                  <span className="ai-build-activity-status">排队中</span>
                   <span className="ai-build-activity-text">{item.need}</span>
-                  <button className="btn" onClick={() => { cancelWorkflowBuild(item.id); setInput(item.need); setNote("已停止该条搭建，修改要求后可重新发送。"); }}>
+                  <button className="btn" title="中断当前搭建，立刻发送这条要求"
+                    onClick={() => guideQueuedBuild(item)}>
                     引导修改
                   </button>
-                  <button className="icon-btn" title="取消这条搭建" onClick={() => cancelWorkflowBuild(item.id)}>×</button>
+                  <button className="icon-btn" title="从排队移除，不发送" onClick={() => removeQueuedBuild(item.id)}>×</button>
                 </div>
               ))}
             </div>

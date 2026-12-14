@@ -69,6 +69,27 @@ def _knowledge_catalog_text() -> str:
               "拉取全文并照其结构与质量标准执行；拿不准是否相关也应先加载核对，"
               "禁止凭目录一句话另搞一套。")
 
+    # 技能扩展契约技能（2026-11-17 第③刀）：启用且带 whenToUse/tools 的才进目录，
+    # 经 skill.load 按需装载（与固化技能同机制）；纯提示词技能仍只走对话注入。
+    try:
+        from app.services import skills_store
+        ext_skills = skills_store.enabled_contract_skills()
+    except Exception:  # noqa: BLE001 - 扩展库不可用不阻断固化目录
+        ext_skills = []
+    if ext_skills:
+        ext_lines = []
+        for s in ext_skills:
+            trigger = str(s.get("whenToUse") or "").strip()
+            name = str(s.get("name") or s.get("id") or "?")
+            ext_lines.append(f"- {name}（skill={s.get('id')}）"
+                             + (f"：{trigger}" if trigger else ""))
+        parts.append(
+            "【技能扩展】以下是用户安装并启用的带契约技能扩展，按触发场景按需装载：\n"
+            + "\n".join(ext_lines)
+            + "\n接到与某个技能触发场景相符的任务时，先调用 skill.load(name=技能名称) "
+              "拉取全文并照其执行；装载后其 tools 声明会解锁进本轮可见清单"
+              "（审批与路径域合同不变）。")
+
     legacy_texts: list[str] = []
     appended = 0
     for meta in legacy:
@@ -277,7 +298,8 @@ def _history_summarizer(context: RunContext):
     return _summarize
 
 
-def _fabric_capabilities(intent_text: str, configured: set[str]) -> list[dict]:
+def _fabric_capabilities(intent_text: str, configured: set[str],
+                         *, force_delivery: bool = False) -> list[dict]:
     """自由循环能力清单：卡/书/文档交付任务（固化02/03/04）按白名单过滤；
     其余（批量生图等确定性任务走计划编译，不走自由循环）保持全量。
 
@@ -286,16 +308,24 @@ def _fabric_capabilities(intent_text: str, configured: set[str]) -> list[dict]:
     再按意图按需叠加两个可选通道（都要求用户显式说出口，默认关闭）：
     - FABRIC_TOOLING_OPS：写脚本/跑命令/排错（自建工具通道）；
     - FABRIC_WEB_OPS：联网检索 + 受控下载（链路①+②，内置安全链而非裸脚本联网）。
+
+    force_delivery（2026-11-17 技能斜杠调用）：显式调用技能时强制走交付白名单面，
+    不依赖本轮 rest 文本命中交付强命令（短 rest 如「这本小说」判不出交付意图）；
+    技能声明的工具随后由 _fabric_run_args 经 skill_unlock_payload 补进面（可超白名单）。
     """
     from app.services import capability_registry as _cr
     caps = _cr.with_availability(configured)
-    if not plan_compiler.is_doc_delegation_intent(intent_text):
+    if not force_delivery and not plan_compiler.is_doc_delegation_intent(intent_text):
         return caps
     allowed = set(_cr.FABRIC_DOC_DELIVERY_OPS)
     if plan_compiler.wants_tooling_intent(intent_text):
         allowed |= _cr.FABRIC_TOOLING_OPS
     if plan_compiler.wants_web_material_intent(intent_text):
         allowed |= _cr.FABRIC_WEB_OPS
+    # MCP 受控能力（2026-11-17）：用户在设置里启用服务器 = 显式意图，交付任务也可见；
+    # 执行仍走 durable 逐项审批 + 路径域闸门，可见不等于免批。
+    allowed |= {str(c.get("operation") or "") for c in caps
+                if str(c.get("operation") or "").startswith("mcp.")}
     return [c for c in caps if c.get("operation") in allowed]
 
 
@@ -545,6 +575,21 @@ def _fabric_knowledge_history(ctx: Any, user_text: str,
     knowledge = _knowledge_catalog_text()
     if knowledge:
         history_text = (history_text + "\n\n" + knowledge).strip()
+    # 技能斜杠调用（2026-11-17）：用户显式 `/技能名` 命中 → 把技能全文预装载进历史，
+    # 本轮任务必须按它执行（确定性装载，不等模型语义触发 load_doc）。技能属可安装外部
+    # 内容，过 instruction_provenance 低信任块（与 skill.load / 扩展片段注入同口径）；
+    # 工具解锁另由 _fabric_run_args 走能力面，技能正文不得自行扩权。
+    _invoked = ctx.get("_invoked_skill")
+    if _invoked:
+        from app.services import instruction_provenance, skill_invocation
+        _body = skill_invocation.load_body(_invoked)
+        if _body:
+            _label = str(_invoked.get("label") or _invoked.get("name") or "技能")
+            history_text = (history_text + "\n\n" + instruction_provenance.wrap(
+                f"已装载技能：{_label}",
+                "【用户显式调用技能】下方技能全文已由用户斜杠调用装载，"
+                f"本轮任务必须按它执行：\n{_body}",
+            )).strip()
     flow_hint = _flow_doc_hint(ctx, user_text)
     if flow_hint:
         history_text = (history_text + "\n\n" + flow_hint).strip()
@@ -638,9 +683,10 @@ def _fabric_run_args(ctx: Any, *, intent: str, history: str,
     若用本轮原文判定，能力面收窄与前序产出扫描都会落空（实锤场景）。
     """
     _delivery = delivery_intent if delivery_intent is not None else intent
+    _invoked = ctx.get("_invoked_skill")
     work_brief = ""
     try:
-        if plan_compiler.is_doc_delegation_intent(_delivery):
+        if plan_compiler.is_doc_delegation_intent(_delivery) or _invoked:
             from app.services import fabric_work
             # 缓存不是无脑读取（2026-09-07 用户定案）：前序产出档案的注入量受
             # 上下文预算约束——取有效上下文预算的 20%；2026-11-12 移除 4000 字封顶，
@@ -656,9 +702,18 @@ def _fabric_run_args(ctx: Any, *, intent: str, history: str,
                 output_dir, repo_id, max_chars=_brief_budget)
     except Exception:  # noqa: BLE001 - 档案生成失败不阻断 run
         work_brief = ""
+    # 技能斜杠调用（2026-11-17）：强制交付白名单面 + 把技能声明的已注册工具解锁进面
+    # （① 刀同款 skill_unlock_payload，时点从「模型 load_doc 后」提前到「开局第 0 步」）。
+    # 解锁工具直接进 messages[0] 静态头 manifest，本 run 逐字节稳定、不写回（前缀缓存铁律）；
+    # 未注册名 fail-closed 不显形。解锁≠免批：durable/expensive 仍走 authorize 审批。
+    caps = _fabric_capabilities(_delivery, configured, force_delivery=bool(_invoked))
+    if _invoked:
+        from app.services import fabric_loop
+        fabric_loop.skill_unlock_payload(
+            {"tools": list(_invoked.get("tools") or [])}, caps, configured)
     return dict(
         intent=intent, history=history,
-        capabilities=_fabric_capabilities(_delivery, configured),
+        capabilities=caps,
         access_mode=access_mode, lease_id=lease_id,
         output_dir=output_dir, repo_id=repo_id,
         configured_models=configured,
@@ -877,8 +932,24 @@ def _approval_grant_hash(cp: dict, operation: str) -> str:
     return str(cp.get("pending_action_hash") or "") if binds_action else ""
 
 
-_APPROVAL_SECRET_KEYS = ("chat_key", "api_key", "apikey", "secret", "password", "authorization")
+# 审批卡展示层的密钥隐蔽（2026-11-29 审计 R4 P3-4 同款缺口）：旧表只认 snake_case，
+# `apiKey`/`hfToken` 这类 camelCase 在审批卡上会**明文显示**给用户看。
+# 归一化复用 `run_trace._norm_key`（trace 与审批卡两处必须按同一口径判定，否则
+# 「落盘盖住了、屏幕没盖住」这种半脱敏最难察觉）。
+_APPROVAL_SECRET_KEYS = ("chat_key", "api_key", "apikey", "secret", "password", "authorization",
+                         "token", "credential")
+_APPROVAL_SECRET_SUFFIXES = ("token", "apikey", "secret", "password", "credential")
 _APPROVAL_VALUE_LIMIT = 240
+
+
+def _approval_is_secret_key(key: object) -> bool:
+    norm = run_trace._norm_key(str(key or ""))
+    if not norm:
+        return False
+    if norm in {run_trace._norm_key(k) for k in _APPROVAL_SECRET_KEYS}:
+        return True
+    return any(norm.endswith(suffix) for suffix in _APPROVAL_SECRET_SUFFIXES)
+
 # 命令类参数必须完整可见：脚本被截断=用户批了一条自己没看全的命令，审批失去意义。
 _APPROVAL_FULL_TEXT_KEYS = ("command",)
 
@@ -891,7 +962,7 @@ def _approval_param_preview(params: dict) -> dict:
     """
     preview: dict = {}
     for key, value in (params or {}).items():
-        if str(key).lower() in _APPROVAL_SECRET_KEYS and isinstance(value, str) and value:
+        if _approval_is_secret_key(key) and isinstance(value, str) and value:
             preview[key] = "***（密钥已隐藏）"
             continue
         if isinstance(value, str) and len(value) > _APPROVAL_VALUE_LIMIT:
@@ -1050,6 +1121,10 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
     # 续跑沿用启动时的判定文本（旧断点无此字段 → 回退 intent），保证能力面/前序产出
     # 档案与首次启动一致（2026-09-10）。
     cp_delivery = str(cp.get("delivery_intent") or cp_intent)
+    # 技能斜杠调用续跑（2026-11-17）：批准词本轮不带斜杠，从断点恢复技能标记，
+    # 保证 _fabric_run_args 解锁的工具与断点 messages[0] manifest 一致（否则 dispatch 拒）。
+    if cp.get("invoked_skill"):
+        ctx["_invoked_skill"] = cp.get("invoked_skill")
 
     def _cp_fn(step: int, msgs: list, steps: list, status: str) -> None:
         fabric_checkpoint.save({
@@ -1060,6 +1135,7 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
             "lease_id": cp_lease, "pending_tool": "",
             "output_dir": output_dir, "repo_id": cp_repo,
             "thread_id": str(ctx.get("thread_id") or ""),
+            "invoked_skill": cp.get("invoked_skill"),
         })
 
     args = _fabric_run_args(
@@ -1099,6 +1175,7 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
             "lease_id": cp_lease, "pending_tool": "",
             "output_dir": output_dir, "repo_id": cp_repo,
             "thread_id": str(ctx.get("thread_id") or ""),
+            "invoked_skill": cp.get("invoked_skill"),
         })
     return _fabric_finalize(outcome, cp_intent, trace, ctx, output_dir)
 
@@ -1136,6 +1213,9 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
     if _cp is not None:
         resume = {"messages": list(_cp.get("messages") or []),
                   "steps": list(_cp.get("steps") or [])}
+        # 续跑沿用断点里的技能标记（本轮无斜杠时），保证能力面解锁与断点 manifest 一致。
+        if not ctx.get("_invoked_skill") and _cp.get("invoked_skill"):
+            ctx["_invoked_skill"] = _cp.get("invoked_skill")
     def _cp_fn(step: int, msgs: list, steps: list, status: str) -> None:
         fabric_checkpoint.save({
             "id": cp_id, "status": status,
@@ -1144,6 +1224,7 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
             "messages": msgs, "steps": steps,
             "lease_id": lease["id"], "pending_tool": "",
             "output_dir": output_dir, "repo_id": repo_id, "thread_id": thread_id,
+            "invoked_skill": ctx.get("_invoked_skill"),
         })
     outcome: Any = None
     _auto = 0
@@ -1179,6 +1260,7 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
             "pending_params": dict(outcome.pending_params),
             "pending_action_hash": outcome.pending_action_hash,
             "output_dir": output_dir, "repo_id": repo_id, "thread_id": thread_id,
+            "invoked_skill": ctx.get("_invoked_skill"),
         })
         return {"result_text": _fabric_approval_text(outcome),
                 "trace": trace + ["🧵 智能编造等待审批"]}

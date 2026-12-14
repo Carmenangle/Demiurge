@@ -25,6 +25,22 @@ export function isSoloNodeGraph(payload: unknown, nodeId: string): boolean {
   return String(nodes[0]?.id) === String(nodeId);
 }
 
+// 共享画布保留完整拓扑；至少必须具备模板的全部节点及所选节点，不能只看节点数量。
+export function isSharedWorkflowGraph(
+  payload: unknown,
+  requiredNodes: readonly { id: unknown; type?: unknown }[],
+  selectedNodeIds: readonly string[],
+): boolean {
+  const nodes = (payload as any)?.workflow?.nodes;
+  if (!Array.isArray(nodes)) return false;
+  const byId = new Map(nodes.filter((node: any) => node?.id != null).map((node: any) => [String(node.id), node]));
+  for (const required of requiredNodes) {
+    const actual = byId.get(String(required.id));
+    if (!actual || String(actual.type || actual.comfyClass || "") !== String(required.type || "")) return false;
+  }
+  return selectedNodeIds.every((id) => byId.has(String(id)));
+}
+
 // 校验 node_size 回传的尺寸是不是本节点的（防止拿别的节点尺寸改本卡比例）。
 // 老版本扩展不回传 id → 放行，避免守卫把正常流程卡死。
 export function isNodeSizeFor(payload: unknown, nodeId: string): boolean {

@@ -86,4 +86,36 @@ describe("workflow LoRA data proposal", () => {
       "3": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "base.safetensors" } },
     })).toEqual([record.lora_name]);
   });
+
+  it("reads dynamic slots of a group node and skips disabled ones", () => {
+    expect(workflowLoraNames({
+      "1": { class_type: "Power Lora Loader (rgthree)", inputs: {
+        model: ["2", 0],
+        lora_1: { on: true, lora: "a.safetensors", strength: 1 },
+        lora_2: { on: false, lora: "b.safetensors", strength: 0.8 },
+        lora_10: { lora: "c.safetensors", strength: 0.5 },
+      } },
+    })).toEqual(["a.safetensors", "c.safetensors"]);
+  });
+
+  it("proposes triggers for group-node LoRAs without rewriting slot objects", () => {
+    const plain: LoraTriggerItem = { ...record, lora_name: "a.safetensors", suggested_prompt: "" };
+    const graph = {
+      "1": { class_type: "Power Lora Loader (rgthree)", inputs: {
+        lora_1: { on: true, lora: "a.safetensors", strength: 1 },
+      } },
+      "2": { class_type: "CLIPTextEncode", inputs: { text: "1girl", clip: ["1", 0] } },
+      "3": { class_type: "KSampler", inputs: { positive: ["2", 0] } },
+    };
+
+    const proposal = buildWorkflowLoraProposal(graph, [plain]);
+
+    expect(proposal).toMatchObject({
+      loraNames: ["a.safetensors"], weightChanges: 0, promptChanges: 1,
+    });
+    // 槽权重是对象里的 strength，PortOp.value 只能装标量 ⇒ 只注触发词，不动权重
+    expect(proposal?.ops).toEqual([
+      { node_id: "2", input: "text", action: "set_widget", value: "NJSW33T\n1girl" },
+    ]);
+  });
 });

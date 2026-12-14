@@ -14,6 +14,11 @@ export const TAG_MODES: { value: string; label: string }[] = [
   { value: "desc", label: "视觉描述（只写描述）" },
   { value: "tipo", label: "TIPO 描述（标签→自然语）" },
 ];
+/** 中央「反推」按钮的模式档（2026-11-18 用户定案「拆按钮」）：GBC 场景图与纯视觉描述
+ *  各自挪到详情面板标题旁的专属按钮，不再挤在标签反推下拉里。其余打标/描述档照旧。
+ *  TAG_MODES 仍是完整目录（label/hint/单图 job 名都按它查），这里只是下拉可见子集。 */
+export const TAG_BUTTON_MODES: { value: string; label: string }[] =
+  TAG_MODES.filter((m) => m.value !== "gbc" && m.value !== "desc");
 export const TAG_MODE_HINT: Record<string, string> = {
   vlm: "反推（两段式）：质量+内容 tag 行 + 自然语言描述——标签存快照，描述写回资产",
   wd14: "反推（WD14 本地）：只出 danbooru 标签，快、不动描述",

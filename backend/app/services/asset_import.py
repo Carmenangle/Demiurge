@@ -13,6 +13,12 @@
 `generation.embeddedPrompt`），并随图存一份同名 txt（图被改名成 `x_2` 时 txt 也存成 `x_2.txt`）。
 ⛔ 禁止按磁盘扫描找 txt：那样后一批的 `0001.txt` 会套到前一批的 `0001.png` 上。
 
+重拖更新（2026-11-20 用户定案）：同名同字节命中已有记录时，txt 非空且与主表 prompt 不同
+⇒ **仅更新提示词**（写列 + 建一版快照可切回 + 标待补索引 + 磁盘 txt 原位重写），图文件、
+缩略图、标签、描述一律不动；txt 相同/缺失/为空 ⇒ 仍静默跳过（幂等，不建版不重嵌）。
+⛔ 匹配键保持「同名 + 同字节」：异名同字节不触发更新（0827/0824 定案），否则 0824 的新 txt
+会刷到 0827 上。⛔ 比较对象是主表 prompt 列（真源）不是磁盘 txt（版本切回后副本会滞后）。
+
 入库顺序：先 `asset_store.upsert_asset`（主表是真源，列表读它），路由层再把这批的
 `index` 字段整批交给 `rag_store.index_generations` 补向量（批量嵌入；失败不影响导入成功）。
 
@@ -172,19 +178,19 @@ class ImportSession:
         return str(path) in self._written
 
 
-def _revive_index_fields(row: dict) -> dict:
-    """回收站复活后要补的语义索引字段（软删时向量已摘除，按记录原值重建）。"""
-    return {
-        "prompt": row.get("prompt") or "",
-        "image_url": row.get("image_url") or "",
-        "created_at": int(row.get("created_at") or 0),
-        "model_name": row.get("model_name") or "",
-        "lora_names": row.get("lora_names") or "",
-        "media_type": row.get("media_type") or "image",
-        "source": row.get("source") or "",
-        "source_meta": row.get("source_meta") or "",
-        "replace": True,
-    }
+def _refresh_duplicate_prompt(hit: Path, row: dict, sidecar_prompt: str) -> tuple[dict, bool]:
+    """同名同字节命中已有记录时的 txt 支路（2026-11-20 用户定案：图一致、txt 不一致＝仅更新提示词）。
+
+    txt 非空且与主表 prompt 不同 ⇒ 写列 + 建版 + 标待补（asset_store.update_prompt），
+    磁盘同名 txt 原位重写（图名没变）；图文件/缩略图/标签/描述不动。相同/空 txt ⇒ 不动。
+    ⛔ 比较对象是主表 prompt 列（真源）不是磁盘 txt：版本切回后磁盘副本会滞后。
+    返回 (最新行, 是否真的更新了)。
+    """
+    sidecar = (sidecar_prompt or "").strip()
+    if not sidecar or not asset_store.update_prompt(str(row["id"]), sidecar):
+        return row, False
+    (hit.parent / f"{hit.stem}.txt").write_text(sidecar, encoding="utf-8")
+    return asset_store.get_row(str(row["id"])) or row, True
 
 
 def import_media(
@@ -197,12 +203,13 @@ def import_media(
     session: ImportSession | None = None,
     on_conflict: str = "rename",
 ) -> dict:
-    """导入单个媒体文件 → {item, duplicate, promptFromSidecar, index}。
+    """导入单个媒体文件 → {item, duplicate, revived, promptFromSidecar}。
 
     文件类型不支持抛 ValueError（路由层转 400，其余文件照常导入）。
     `sidecar_prompt` 是同批里与它同名的 txt 内容（由路由配对），非空时作提示词。
     `session` 是同一请求内共享的上下文（仓库根缓存 + 去重索引）；缺省时自建。
-    `index` 是交给路由层整批补语义索引的字段（重复文件为 None）。
+    语义索引不在这里交字段副本：主表行写完即置 `indexed_at=0`（待补），由
+    asset_index_queue 按主表游标补齐——副本与真源劈叉过（2026-11-17）。
     同字节文件已存在 ⇒ `duplicate=True`，复用原记录/原文件，不再落一份副本。
     `on_conflict` 只在「同名、内容不同」时生效：`ask` 返回 `{conflict: True}` 不落盘；
     `overwrite` 原位替换（文件/记录/txt/缩略图/向量，见模块 docstring）；`rename` 追加 `_2`。
@@ -239,27 +246,30 @@ def import_media(
             hit_url = view_urls.local_view(str(hit))
             hit_row = asset_store.get_row(rag_store.generation_doc_id(repo_id, hit_url))
             if hit_row is not None and hit_row.get("deleted_at") is None:
-                # 同名 txt 在首次导入时已随图存档，这里不重复写、也不覆盖记录
+                # 图同字节：txt 非空且不同 ⇒ 仅更新提示词；否则静默跳过（不重复落盘）
                 tmp.unlink()
+                row, prompt_updated = _refresh_duplicate_prompt(hit, hit_row, sidecar_prompt)
                 return {
-                    "item": asset_store._row_to_item(hit_row),
+                    "item": asset_store._row_to_item(row),
                     "duplicate": True,
                     "revived": False,
                     "promptFromSidecar": False,
-                    "index": None,
+                    "promptUpdated": prompt_updated,
                 }
             if hit_row is not None:
                 # 记录在回收站、文件还在：用户把同一份文件重新拖进来＝显式恢复。
-                # 复用盘上文件，清软删标记；向量在删除时已摘掉，交后台队列按原字段补回。
+                # 复用盘上文件，清软删标记；向量在删除时已摘掉 ⇒ 标待补，交索引队列重建。
                 tmp.unlink()
                 asset_store.restore(str(hit_row["id"]))
+                asset_store.mark_unindexed([str(hit_row["id"])])
                 row = asset_store.get_row(str(hit_row["id"])) or hit_row
+                row, prompt_updated = _refresh_duplicate_prompt(hit, row, sidecar_prompt)
                 return {
                     "item": asset_store._row_to_item(row),
                     "duplicate": True,
                     "revived": True,
                     "promptFromSidecar": False,
-                    "index": _revive_index_fields(row),
+                    "promptUpdated": prompt_updated,
                 }
             # 文件在、记录不在（彻底删除过但文件留下）⇒ 走下面的冲突流程，由用户决定
         if candidate.exists() and not index.written_this_request(candidate):
@@ -350,23 +360,12 @@ def import_media(
         # 文件被删过、记录还在回收站：重导落盘后要让它回到可见区。
         # upsert 自身保留 deleted_at（防重入复活），只有这里——显式导入——才恢复。
         asset_store.restore(doc_id)
+        asset_store.mark_unindexed([doc_id])   # 软删时向量已摘除 ⇒ 待补
         row = asset_store.get_row(doc_id) or row
     return {
         "item": asset_store._row_to_item(row) if row else record,
         "duplicate": False,
         "revived": revived,
         "promptFromSidecar": bool(sidecar),
-        # 语义索引不在导入路径里等：只把字段交给路由层排队，后台批量补写
-        "index": {
-            "prompt": prompt,
-            "image_url": image_url,
-            "created_at": created_at,
-            "model_name": model,
-            "lora_names": ",".join(loras),
-            "media_type": kind,
-            "source": "import",
-            "source_meta": source_meta,
-            # 覆盖/复活时旧向量必须删了再写（Chroma add 对同 id 是静默忽略）
-            "replace": overwritten or revived,
-        },
+        "promptUpdated": False,
     }

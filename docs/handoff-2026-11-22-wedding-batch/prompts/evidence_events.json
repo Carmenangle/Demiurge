@@ -1,0 +1,506 @@
+[
+  {
+    "ts": "2026-11-22T19:40:04.160+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-5",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2463
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.240+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-5",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "599d5bba-87c2-4f29-b3d9-f34bc8e61a78",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"Vertical illustration, waist-up framing held close on a kneeling woman beside a small bandstand. She is Friedrich der Große: nearly two meters tall, long dark-yellow hair falling around gentle rational brows, dark-yellow eyes lifted toward a huddle of small round plush birds clutching their instruments, an enormous overflowing bust straining a soaked translucent bodice, deep cleavage, a wasp waist and heavy wide hips, black suspender stockings on her lowered legs. She rests in a kneeling crawl, palms and knees planted on the floor, lower back sunk, hips lifted, the pose carried over from the previous beat. Behind her runs a row of long benches lined with champagne bottles; the hall is a warehouse conversion, dim and high-ceilinged. Warm interior ambience, wet cloth glinting, exhibitionistic quiet heat. Palette: #2B2118 (warehouse brown), #C9A227 (dark-yellow hair), #F2E3D0 (soaked translucent fabric), #7A1F2B (champagne bottle glass), #101014 (black stockings), #E8B84B (warm hall light). Characters: Friedrich der Große — nearly two meters tall, long dark-yellow hair, dark-yellow eyes, gentle rational brows, huge overflowing bust in a soaked translucent bodice with bare lactating tips visible through the wet cloth, wasp waist, heavy wide hips, black suspender stockings, no underwear. In-frame text: none. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Friedrich der Große: long dark-yellow hair, dark-yellow eyes, gentle rational brows, nearly two meters tall, enormous overflowing bust pressing through a soaked translucent bodice, wasp waist and heavy wide hips. She rests in a kneeling crawl beside the little bandstand, palms and knees planted, lower back sunken, hips lifted, head raised toward the huddled plush birds and their instruments.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Black suspender stockings on her lowered lower body, thin straps crossing bare thighs, garter bands cutting into the flesh above the knee, no underwear beneath the skirt hem, the wet fabric of the bodice hanging above the waistband in the lower band of the frame.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"The hall of a warehouse conversion: a row of long wooden benches lined with champagne bottles, a squat bandstand where small round plush birds huddle over their instruments, dim warm ambience across the high industrial ceiling and bare floor planks in the background band.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2829,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.466+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-6",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2583
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.543+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-6",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "da1d0b3e-3613-4213-9b54-c430a17f4156",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"first person view, standing eye height, waist-up bust framing, vertical 9:16. Inside an IB031 harbor warehouse refitted as a ceremonial hall, a woman nearly two meters tall sits dropped back and settled, facing away, her long dark yellow hair loose over both shoulder blades, gentle rational eyes caught in profile as her head angles aside, mature serene features calm above a heavy bust and narrow waist. A ribbon runs taut across her torso, drawn back; the soaked translucent front of her gown clings darkened to her curves, the breast patches gone, and her hips have landed between the lap cropped at the lower frame edge. Behind and above her the hall rises: riveted steel trusses, high gridded windows, stacked crates, a draped platform, bare bulbs on cables. Late afternoon daylight slants through the windows, dust in the shafts, warm amber on her hair against cold grey steel. Cinematic still, muted realism, quiet tension. No text in frame.\\nPalette: #C8A35A (dark yellow hair), #2A2118 (warehouse shadow), #6B7B8C (cold steel grey), #E8D9C0 (skin and damp cloth), #8C6B3F (ribbon and crates).\\nCharacters: 腓特烈 — nearly two meters tall, long dark yellow hair, dark amber eyes, gentle rational features, mature serene bearing, heavy bust, narrow waist, soaked translucent gown front, ribbon across torso. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. A woman nearly two meters tall with long dark yellow hair, gentle rational eyes in dark amber, mature serene features, a heavy bust and a narrow waist; she sits dropped back and settled, facing away, spine and shoulder blades readable through the taut damp gown, her head angled into profile, a ribbon drawn tight across her torso, her hips landed between the lap cropped at the lower frame edge.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Along the lower band, the loose end of the taut ribbon hangs down beside a fold of the soaked translucent gown bunched where her seat has dropped, the fabric darkened and clinging, black stocking straps just glimpsed at the very bottom edge of the frame.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Above her rises the warehouse refitted into a ceremonial hall: riveted steel roof trusses, high gridded windows letting daylight through, stacked crates pushed back against corrugated walls, a draped platform edge, cables and bare bulbs strung overhead.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2791,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.671+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-7",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2678
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.754+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-7",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "e458b3d1-8a93-4242-bd41-b179092388e8",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"What it is: an anime-style visual-novel illustration of a tall blonde female military officer standing still in a dim second-floor corridor, her boot heels come to rest on the bare concrete floor. Composition and view: full-body side-front framing seen in first person view, tall vertical 9:16 canvas, the corridor receding behind her toward a single lamp burning at the far end while the middle stretch stays black. Subject: the officer is drawn mid-pause with her weight settled, shoulders squared, red-black cape falling behind her, cap brim shading her pale blue eyes, her open-collar Iron Blood uniform straining across a voluptuous chest, skirt cut short over mature hips and long legs sheathed in military boots. Scene and background: concrete walls, a coil of old cable heaped against the baseboard, a half-open communications-room door with a work lamp glowing through the gap. Light: one weak overhead lamp at the corridor end, a warm rectangle spilling from the doorway, deep shadow in between. Color and mood: cold iron greys, dried-blood reds, muted gold hair, quiet late-night stillness with an undercurrent of pressure. Text: none. Palette: #12121A（走廊暗部） #8E2B33（披风红黑） #D9C089（金发） #C7CDD6（水泥地反光） #F2C879（工作灯暖光） Characters: Bismarck — blonde hair, pale blue eyes, tall, military cap, high-collar open-chest Iron Blood uniform, red-black cape, skirt, boots.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Bismarck: blonde hair, pale blue eyes, tall voluptuous frame, black-red military cap pulled low, high-collar open Iron Blood uniform over a straining chest, short skirt, red-black cape, military boots. She stands still in the corridor, side-front to the view, weight settled on both boot heels, cape hanging straight down behind her, one faint rectangle of door light along her cheek.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Lower frame band: the military skirt hem across her hips, long legs in dark military boots, heels grounded flat on the bare concrete, the red-black cape's lower edge hanging behind her calves and brushing near the baseboard, faint reflections of the door lamp on the boot leather.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Upper frame band: the second-floor corridor of the administrative building in the IB031 port district, concrete walls fading into black mid-corridor, a single lit lamp at the far end, a heap of old cable against the wall base, and a half-open communications-room door with a work lamp glowing through the gap.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2669,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.879+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-8",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2624
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.947+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-8",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "43fb290d-e0d5-4e9d-bda2-33bcfdfcfe75",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"An illustration of a tense command-authority standoff at a naval port registry desk. First person view, close-up composition in a vertical 9:16 frame, the camera anchored at the narrator's eye level with only a sliver of the desk edge entering from the lower frame border. Subject: Bismarck, a tall blonde woman with pale blue eyes, a peaked military cap pulled low over her brow, a high-collared black-and-red iron-blood uniform, a crimson-black cape hanging down her back, standing at the counter, her cold gaze dropped onto the open ledger before her, the fingers of one bare hand pinched tight on the paper's edge. Background: a warehouse converted into an assembly hall at IB031 port — corrugated iron wall panels, exposed steel roof trusses, stacked wooden crates, a hanging industrial work lamp. Light: low amber industrial light from above, hard shadow thrown across the desk surface. Palette and mood: desaturated iron grey, rust red, dull brass; restrained, cold, edged with pressure. In-frame text: the ledger page carries a printed signature column left blank and a small pencil annotation written alongside it, faint ruled print lines crossing the sheet. Palette: #2B2F35 (iron-grey uniform cloth), #8C1F24 (rust-red cape), #D9C9A3 (lamp-lit paper), #6E7A8A (cold blue shadow), #C8A24A (brass lamp glow), #1A1A1C (deep shadow). Characters: Bismarck — long blonde hair, pale blue eyes, tall full-figured build, peaked military cap, high-collared iron-blood uniform, crimson-black cape, military boots.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Bismarck: long blonde hair, pale blue eyes, tall and full-figured, peaked military cap pulled low, high-collared black-and-red iron-blood uniform, crimson-black cape behind her. She stands at the counter in the center of the frame, upper body visible, her pale gaze fixed down on the open ledger at the lower edge, the fingers of one hand pinched tight on the paper's corner.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"The uniform's lower band at the bottom of the frame: the high collar buttoned to its topmost button, taut dark cloth across the broad chest, a leather belt at the waist, the upper edge of the short uniform skirt, and a fold of the crimson-black cape hanging down behind her.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"The upper background band: a warehouse converted into an assembly hall at IB031 port — corrugated iron wall panels, exposed steel roof trusses overhead, stacked wooden crates along the wall, and a single industrial work lamp hanging from the ceiling casting a low amber glow.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"} The image also keeps consistent anatomy, stable contours, clean edges, and restrained detail.",
+      "prompt_chars": 2857,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:04.992+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-9",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2689
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.059+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-9",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "651ecaa3-faa5-42ae-822b-83d9798244be",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"A vertical single-frame illustration in first person view, the eye height of the person standing across the desk, slight low angle, no second figure drawn in frame. Upper body waist-up framing of a nearly two-meter-tall mature woman at a long wooden table inside a warehouse converted into an auditorium at IB031 port. Dark yellow long hair falling past her shoulders, yellow eyes, gentle rational eyes, a calm and knowing bearing; her enormous full bust strains the soaked translucent front of her dress, the fallen breast pad leaves the fabric clinging and see-through, a narrow waist above broad rounded hips. Both hands hold the opened registry ledger at its earliest pages, a thumb resting on the paper edge, the column of old commander stamps visible on the spread. Behind and above her the warehouse interior: steel roof trusses, crates pushed to the walls, rows of folding chairs, work lamps casting dusty shafts across concrete. Warm lamp light rakes her hair and the wet fabric, the paper glowing pale. Tone: quiet, charged, restrained visual-novel stillness. No text in image. Palette: #2B2A28 (warehouse shadow), #C9A24B (dark yellow hair), #E8DCC8 (ledger paper), #7A5E3A (desk wood), #D9CBB4 (skin candle tone), #8C9AA6 (grey damp light). Characters: Friedrich — nearly two meters tall, dark yellow long hair, yellow eyes, gentle rational eyes, mature圣母 calm, enormous full bust, narrow waist, broad rounded hips, soaked translucent dress front, fallen breast pad, black garter stockings. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Friedrich: nearly two meters tall, dark yellow long hair, yellow eyes, gentle rational eyes, calm mature bearing, enormous full bust held in a soaked translucent dress front with the breast pad fallen away, narrow waist above broad rounded hips, black garter stockings below the skirt. She stands at the wooden desk holding the registry ledger open at its earliest pages, both hands on the spread, a thumb pressed to the paper edge.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"The lower band shows the hem of her dress and the black garter stockings taut along her long legs, straps drawn against the thighs, nothing else beneath the skirt; the damp front fabric hangs close to her body, translucent where it clings, cinched narrow at the waist above broad rounded hips.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Interior of a port warehouse turned auditorium: riveted steel roof trusses overhead, wooden crates stacked against the walls, rows of folding chairs half-set, a long plain table, work lamps hung on cables throwing dusty shafts down through the air onto bare concrete.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 3070,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.076+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-10",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2286
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.153+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-10",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "8ba20e7d-3901-4e0d-b7fd-e39791b43f56",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"First-person view, upper-body bust shot, slight low angle, vertical 9:16. A key frame frozen at the instant a warehouse window swings half open: a tall woman stands at the sill with her back and shoulders turned outward, head in three-quarter profile, gentle rational eyes catching the swinging lamp, dark-yellow long hair lifted and streaming into the sea air. She stands near two metres, the damp blouse clinging translucent across an enormous bust, a deep cleavage line pressed by taut cloth, two dark spreading stains where the breast pads have slipped away, waist narrow as a wrist, hips flaring wide toward the bottom edge. One hand rests on the wooden sash. Scene: an old harbour warehouse turned assembly hall, overturned benches on bare concrete, a rusted wireless set against the wall with only one indicator light alive and a faded paper label glued beside it; beyond the glass, black water and empty docks. Light: a single work lamp swinging on a steel beam, cold blue night pushing in. Palette: #101820 deep night blue, #D9A441 lamp gold, #8C3B2E rust, #6E7B8B steel grey, #E8DCC8 hazy pale, #C99A7A skin. Mood: industrial, quiet, adult. In-image text: faded Chinese characters on the paper label, 本港区明码频道仅限接收，发送需总部中继. Characters: 腓特烈 — near two metres, dark-yellow long hair, gentle rational eyes, dark-yellow eyes, huge bust, narrow waist, wide hips, damp translucent blouse front, breast pads fallen off, black garter stockings under the skirt, no underwear. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Near two metres tall, dark-yellow long hair, gentle rational eyes, dark-yellow eyes, huge bust, narrow waist and wide hips; damp translucent blouse front, breast pads fallen off, black garter stockings, no underwear. She stands at the half-open window, back and shoulders turned outward, head in three-quarter profile, one hand resting on the wooden sash.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Lower band of the frame: the damp translucent blouse pulled taut over the wide hips and the deep inward curve of the waist, wet patches blooming darker across the chest and running toward the hem; black garter straps on bare thighs at the bottom edge. Breast pads gone, no underwear beneath the skirt.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Upper band: an old harbour warehouse turned assembly hall — steel beams, a work lamp swinging on a cord, overturned benches on bare concrete, a rusted wireless set with one indicator light burning and a faded paper label beside it; the half-open window shows black harbour water and empty docks.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 3001,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.175+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-11",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 2098
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.246+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-11",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "c2c61c75-dfca-4ada-8783-00d17992333a",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"A first-person waist-up view inside a cramped archive room off the corridor of the warehouse converted into a supply hall in IB031 harbor. Vertical 9:16 bust framing, the eye line held level and tipped into a slight low angle, since the woman in frame stands a full head taller than the one looking. Frederick fills the center of the picture: nearly two meters tall, dark-yellow hair fallen loose over her shoulders, dark-yellow eyes lowered to the folder spread open in her hands, gentle rational eyes keeping their soft motherly calm above the hard curve of her body — heavy breasts pushing the soaked front of a grey summer dress into a translucent clinging sheet, the breast covers long gone, a narrow waist cinched tight above broad rounded hips. Behind her a row of steel cabinets stands along the wall, drawer faces pasted with faded labels, the medical drawer hanging open, folders filed by month. One fluorescent tube flickers overhead in the damp air. Palette: #4A4438 (damp olive shadow), #6E6650 (yellowed steel), #8C7A5E (dyed linen), #2B2921 (under-cabinet dark), #B9A98C (pale skin light). Characters: Frederick — nearly two meters tall, dark-yellow hair, gentle rational eyes, heavy breasts, narrow waist, broad rounded hips, soaked translucent grey dress, black stockings, no undergarment. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Frederick, nearly two meters tall, dark-yellow hair and dark-yellow eyes, gentle rational brows, heavy breasts and narrow waist above broad rounded hips. She stands three-quarters toward an open medical drawer, a stack of folder pages spread open in both hands, her eyes on the page, shoulders squared. The soaked grey dress clings translucent across her chest, breast covers gone, the hem over black stockings with nothing beneath.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Lower garment band: the soaked hem of a grey summer dress falling to her thighs, the damp cloth gone darker where it takes the light, below it garter straps and black stockings drawn up the legs, no undergarment beneath the skirt, the fabric hanging loose and untouched by any hand.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Background band: a row of grey steel cabinets standing flush along a stained archive wall, drawer faces pasted with faded paper labels reading 物资, 人事, 医疗, 作战; the medical drawer pulled open and folders crammed by month. A bare fluorescent tube overhead throws cold flickering light, damp blooming on the upper wall.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2911,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.276+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-12",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 1914
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.369+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-12",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "4bbe7bb0-c7a0-49b8-9c0d-55606b63261c",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"Rain-hushed night in the IB031 port district, where a waterfront warehouse has been converted into a hall; a faint click drifts from the far end of the corridor, like a door pulled shut by the wind. The frame holds a single instant: a woman nearly two meters tall stands still beneath the narrow wooden eave, weight settled on both feet, arms quietly at her sides, head turned a little down the corridor. First person view at the eye height of someone shorter than her, slight low angle because she stands a head taller, vertical 9:16, upper-body bust framing so only what sits at eye level is shown. Mature, rational presence with gentle rational eyes, dark-yellow hair hanging damp past her shoulders, dress front soaked translucent with the pad slipped free of the fabric, black stocking tops just below the hem. Background: dripping gutter, wet plank floor, corrugated iron door of the storehouse, rain-dark timber, empty yard. Light: one bulb under the eave, cold spill off the port water, wet reflections on the planks. Palette: #1B2430（night blue） #6E5B3A（damp timber） #C8A24A（lamp amber） #E8E2D6（wet cloth glare）. Quiet, held-breath mood. No text in frame. Characters: 腓特烈 — nearly two meters tall, dark-yellow long hair, gentle rational eyes, mature rational bearing, immense strained chest, narrow waist, wide hips, soaked translucent dress front, slipped pad, black garter stockings, no underwear. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. 腓特烈, a mature woman nearly two meters tall with dark-yellow long hair and gentle rational eyes, immense breasts straining the soaked fabric, narrow waist and wide hips; she stands still at frame centre beneath the eave, damp hair resting on her shoulders, dress front soaked translucent and clinging, the pad slipped free of the cloth, weight settled on both feet, gaze angled down the corridor.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Beneath the skirt hem only black garter stockings, their tops sitting against bare skin, nothing under the skirt itself; the wet hem hangs dark and heavy across the thighs, rain beading on the stocking mesh and running down the calf, placed in the lower band of frame against wet planks.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"The IB031 port district warehouse converted into a hall: a corrugated iron door with water rushing behind it, dripping wooden eave and gutter, wet plank floorboards, rain-dark timber beams, one bare bulb under the eave and rain falling past it, the empty yard beyond; placed in the upper band of frame.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2968,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.383+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-13",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 1841
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.470+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-13",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "8376f5ea-26ba-4abe-91f8-512af31aaca7",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"An intimate close-range first-person photograph taken inside a warehouse refitted as a wedding hall, the lens set at the narrator's own eye level and framed no wider than the waist. Frederica, a woman close to two meters tall, lies on her back along a long wooden bench, her long dark yellow hair spilling over the edge of the seat, gentle rational eyes half-lidded and drifting to the side, lips parted around a breath. The front panel of her wedding gown is soaked through and clings translucent to an enormous full bust, the pasties gone, the wet cloth dragged low by its own weight into a deep cleavage. Her arms rest loose along the bench at her sides, one shoulder sagging into the wood. Behind her the warehouse chapel rises: corrugated iron walls, stacked crates, a few rows of borrowed chairs, strips of dusty daylight coming down through the high windows. Light falls soft and grey from above, warming where it crosses her hair. The palette keeps muted sepia and iron grey with a thin wine-red shadow. Painterly, quietly carnal, film-still texture, shallow depth of field. No text in frame. Palette: #1b1410 (dark bench wood) #b8862f (dark yellow hair) #efe6dd (translucent gown white) #6b5540 (corrugated iron wall) #8b1f2a (wine-red shadow) Characters: Frederica — nearly two meters tall, long dark yellow hair, dark yellow eyes, gentle rational brows, mature madonna bearing, enormous full bust, soaked translucent gown front with pasties gone, black suspender stockings, no underwear. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Frederica, nearly two meters tall with long dark yellow hair, dark yellow eyes and gentle rational brows, lies on her back on the wooden bench, her head tipped back over the seat's edge with the hair spilling down. The soaked translucent wedding-gown front clings to an enormous full bust, the pasties gone and the wet cloth dragged into a deep cleavage. Her arms lie loose at her sides and the frame is cropped at mid-torso.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"The lower band of the frame holds the gown itself: the wedding gown bunched up around her waist in soaked folds, black suspender stockings torn open from knee to hip with bare skin showing through the tear, and the broad rounded hips pressed down flat into the wooden bench, cropped at the bottom edge.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"The warehouse refitted as a wedding hall rises in the background band: corrugated iron sheeting, stacked wooden crates pushed back against the wall, a few rows of borrowed chairs, and high dusty windows letting thin grey daylight fall down across the upper frame.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 3064,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.502+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-14",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 1736
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.607+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-14",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "cd5778ee-ede6-4e78-b996-19129105bfe9",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"First person view, single still frame, vertical 9:16, waist-up framing only. She is nearly two meters tall, taller than the one holding the viewpoint, with long dark yellow hair loose across the bench and gentle rational eyes, her mature madonna-like face caught mid-breath, chin tilted back, lips parted. Her spine arches into a taut bow off the long wooden bench, both hands still gripping her own massive breasts, the soaked translucent front of her garment clinging to the heavy curve of them, patches long gone, thin runnels of milk streaking the skin. Her legs are lifted and hooked over the bench armrest, black suspender stockings taut, nothing beneath. The narrow waist and wide hips twist with the spasm, a hot rush spreading at the point of union. Behind her the harbor warehouse converted into an assembly hall: brick walls, riveted steel girders, stacked crates, cold diffuse daylight from high windows washing over flushed skin. Palette: #2B2A28 iron-grey brick, #6E5A2E dark yellow hair, #C9B79B skin in shadow, #8A3A34 flush, #D8CFC0 pale diffuse light. Characters: Friedrich — nearly two meters tall, long dark yellow hair, gentle rational eyes, madonna-like mature face, massive heavy breasts, narrow waist, wide hips, black suspender stockings. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Friedrich: nearly two meters tall, long dark yellow hair, gentle rational eyes, mature madonna-like face, massive heavy breasts, narrow waist, wide hips. She lies on her back on the long wooden bench, spine arched into a taut bow off the seat, chin lifted, throat exposed, both hands gripping her own breasts, the soaked translucent front clinging to them, milk beading on the skin, legs hooked over the armrest.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Lower frame band: her legs lifted and hooked over the bench armrest, black suspender stockings stretched taut over the calves, garter straps running up bare thighs, nothing underneath; the wet translucent hem of her garment darkened and clinging where it rides high over the hips, bench wood scuffed and damp beneath.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Background band: interior of a harbor warehouse converted into an assembly hall — exposed brick walls, riveted steel girders overhead, stacked wooden crates, folding chairs pushed aside, cold diffuse daylight from high clerestory windows, dust hanging in the air, no other people present.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2856,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.739+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-15",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 1803
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.807+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-15",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "d815fbbd-b702-4cba-8502-f936715ec4a7",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"A first-person view inside a converted warehouse hall at IB031 port, framed from the waist down at a slight low angle on a vertical 9:16 canvas. Only the woman's body below the waist stays inside the picture; her upper half and the backrest she presses her face into sit beyond the top edge. Frederica, nearly two meters tall, dark yellow hair, dark yellow eyes, gentle rational eyes, a very full bust, a narrow waist over broad rounded hips, lies collapsed sideways across a long bench, knees bent and drawn together, her legs just settled down from the armrest. Black suspender stockings are pulled taut over her thighs, her skirt bunched high at the hips, no underwear underneath, damp shining between her legs and on the bench beneath her. The warehouse-turned-assembly-hall fills the upper band: iron roof trusses, crates stacked in shadow, high windows letting dim amber light down onto her legs and the wet seat. Low, warm, worn-out afterglow. Palette: #171310 (hall shadow), #C89A5E (amber window light), #2B2320 (black stockings in gloom), #E6D3C0 (skin highlight), #8C5A3C (damp bench wood). Characters: Frederica — dark yellow hair, dark yellow eyes, gentle rational eyes, nearly two meters tall, a very full bust, broad rounded hips, black suspender stockings only, no underwear. Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Characters: 腓特烈 — dark yellow long hair, nearly two meters tall, gentle rational eyes, a very full bust, broad rounded hips. Frederica: dark yellow hair, dark yellow eyes, gentle rational eyes, nearly two meters tall, a very full bust, a narrow waist over broad rounded hips, black suspender stockings only. She lies collapsed on her side across the long bench, knees bent and drawn together, her legs just lowered from the armrest, her face buried into the backrest beyond the top edge, back and hips filling the center of the frame.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"Her lower body and its clothing in the lower band: a skirt bunched high at the hips, black suspender stockings pulled taut over her thighs, no underwear, bare skin and the damp between her drawn-together legs catching light, a wet sheen left on the bench beneath her.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"Background band, no people: the converted warehouse hall at IB031 port, iron roof trusses and stacked crates fading into shadow, high windows letting dim amber light down through the dusty air above the bench.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"}",
+      "prompt_chars": 2752,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:05.951+08:00",
+    "event": "illustration.stage",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-16",
+      "stage": "submit",
+      "status": "ok",
+      "detail": "984fb6a9bd574efc899807fd2d1fa372",
+      "elapsed_ms": 1917
+    }
+  },
+  {
+    "ts": "2026-11-22T19:40:06.011+08:00",
+    "event": "illustration.submitted",
+    "data": {
+      "message_id": "36857427-c74f-474d-845d-585ecbf6237e",
+      "slot_id": "illo-req-38edb57f-ee82-445e-b016-35be516678ff-13-16",
+      "template_id": "984fb6a9bd574efc899807fd2d1fa372",
+      "prompt_id": "06c7915d-95f7-4222-bc01-cafedc5e0c95",
+      "prompt": "{\"summary\": {\"canvas\": \"single\", \"caption\": \"first person view, waist-up bust shot, single static frame. A tall woman stands motionless under the eave of a converted warehouse, a narrow closed record book pinched between her fingers — the fourth second, everything before and after collapsed into this one held posture. The frame is held at eye level from the doorway, her figure centered and cropped at the waist, shoulders squared, cloak collar high against the wind. Behind and above her the sheet-metal eave juts out, riveted panels streaked with salt, and beyond it the harbor lies flat and grey — crane booms, mast tips, a line of low clouds. Cold overcast daylight comes in from the water side, soft and directionless, silvering the ridge of the roof and the edge of her cheek. Muted steel greys and lead blues dominate, cut by the dull ochre of old timber and the deep green-black of her cloak; the mood is quiet, watchful, a held breath between two rooms. Small handwritten entries are visible on the cover label of the book, ink faded, not legible.\\nPalette: #6E7A80 (salt-streaked sheet metal), #9AA6AC (overcast harbor light), #2E3630 (deep green-black cloak), #A8845B (dull ochre timber), #3B4550 (lead-blue distance), #C8CDC9 (pale cloud band).\\nCharacters: Bismarck — tall, stern, heavy high-collared cloak, closed record book in hand, standing under the eave.\"}, \"items\": [{\"label\": \"character\", \"caption\": \"Bismarck, a tall stern woman in a heavy high-collared cloak of deep green-black, dark hair gathered back, stands still beneath the sheet-metal eave, shoulders squared, the closed record book pinched between her fingers at hip height, cloak hem lifted at one corner by the wind, face turned slightly aside, cropped at the waist.\", \"bbox\": [-320, -360, 384, 420]}, {\"label\": \"object\", \"caption\": \"The lower edge of the frame holds the waist and clothing band: the heavy cloak falling in stiff folds, its hem caught and lifted at one corner, a leather belt strap and metal clasp at the waist, dark wool skirt beneath, all still and weighted by the wind.\", \"bbox\": [40, -140, 320, 380]}, {\"label\": \"object\", \"caption\": \"The upper band of the frame: riveted corrugated iron eave and warehouse wall behind her, salt streaks on the panels, and past the roofline the flat grey harbor — crane booms, mast tips, a band of low cloud, cold overcast light with no direct sun.\", \"bbox\": [-384, 240, -160, 680]}], \"bbox_coord_space\": \"abs_centralized\", \"bbox_format\": \"yxyx\"} The image also keeps stockings; consistent anatomy, stable contours, clean edges, and restrained detail.",
+      "prompt_chars": 2589,
+      "prompt_profile": "moss_caption",
+      "lora_name": "MOSS\\moss_nai数字厚涂.safetensors",
+      "lora_weight": 1.0,
+      "lora_mode": "single",
+      "lora_names": [
+        "MOSS\\moss_nai数字厚涂.safetensors"
+      ],
+      "latent": {
+        "width": 576,
+        "height": 1024
+      },
+      "value_keys": [
+        "225.lora_name",
+        "225.strength_model",
+        "79.value"
+      ],
+      "source": "automatic",
+      "slot_bound": true
+    }
+  }
+]

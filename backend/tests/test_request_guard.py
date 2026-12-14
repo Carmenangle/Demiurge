@@ -116,6 +116,38 @@ def test_恶意Host拒绝():
     assert verdict == "请求 Host 非本机，已拒绝（DNS rebinding 防护）"
 
 
+# ── 纯判定：第四道闸（跨站顶级导航打 /api/*，2026-11-29 审计 P3） ────────────
+def _verdict_nav(path: str, site: str, mode: str) -> str | None:
+    return request_guard.inbound_verdict(
+        client_host="127.0.0.1", origin="", host_header="127.0.0.1:8010",
+        allow_remote=False, path=path, sec_fetch_site=site, sec_fetch_mode=mode,
+    )
+
+
+def test_跨站导航打API被拒():
+    """恶意页面 location.href 到导出端点＝密钥 zip drive-by 下载进用户下载目录。"""
+    verdict = _verdict_nav("/api/config/export", site="cross-site", mode="navigate")
+    assert verdict == "跨站导航请求 API 已拒绝（drive-by 下载防护）"
+
+
+def test_非跨站组合不触发导航闸():
+    # 应用页自身导航（same-origin）、壳层 boot 导航落 "/"、vite dev 的 fetch（mode=cors）、
+    # 老浏览器不发 Sec-Fetch-* —— 全都不受影响。
+    assert _verdict_nav("/api/config/export", site="same-origin", mode="navigate") is None
+    assert _verdict_nav("/api/config/export", site="same-site", mode="navigate") is None
+    assert _verdict_nav("/", site="cross-site", mode="navigate") is None
+    assert _verdict_nav("/api/config/export", site="cross-site", mode="cors") is None
+    assert _verdict_nav("/api/config/export", site="", mode="") is None
+
+
+def test_allow_remote时导航闸也跳过():
+    verdict = request_guard.inbound_verdict(
+        client_host="192.168.1.5", origin="", host_header="evil.com", allow_remote=True,
+        path="/api/config/export", sec_fetch_site="cross-site", sec_fetch_mode="navigate",
+    )
+    assert verdict is None
+
+
 # ── 中间件接线（真实 app，伪造回环对端） ─────────────────────────────────────
 def test_健康检查默认流量放行():
     client = TestClient(app, client=_LOOPBACK_CLIENT)
@@ -203,3 +235,21 @@ def test_默认TestClient地址仍被client门拦截且文案不变():
     resp = client.get("/api/health")
     assert resp.status_code == 403
     assert resp.json()["detail"] == "仅允许本机访问（如需局域网访问请设 LAF_ALLOW_REMOTE=1）"
+
+
+def test_跨站导航中间件接线_真实失败路径():
+    """Sec-Fetch-* 从中间件真实传入第四道闸：/api/* 被拦 403，壳层 boot 导航（"/"）放行。"""
+    client = TestClient(app, client=_LOOPBACK_CLIENT)
+    nav = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "cross-site"}
+    resp = client.get("/api/health", headers=nav)
+    assert resp.status_code == 403
+    assert "drive-by" in resp.json()["detail"]
+
+    # 壳层首启 location.replace 落 "/"：同一组头必须放行（无 dist 时 404 也是「过了闸」）。
+    assert client.get("/", headers=nav).status_code != 403
+
+    # 应用页自身导航（same-origin）与 fetch（cors）不受影响。
+    assert client.get("/api/health", headers={
+        "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert client.get("/api/health", headers={
+        "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "cross-site"}).status_code == 200

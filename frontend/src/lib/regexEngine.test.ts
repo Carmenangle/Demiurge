@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  runScripts, Placement, hasNestedUnboundedQuant,
+  runScripts, Placement, hasNestedUnboundedQuant, patternProbeOk, clearRegexProbeCache,
   MAX_INPUT_CHARS, MAX_PATTERN_CHARS, MAX_SCRIPTS_PER_RUN,
   type RegexScript,
 } from "./regexEngine";
@@ -111,5 +111,59 @@ describe("regexEngine ReDoS 防护", () => {
     expect(runScripts("abc坏", Placement.AI_OUTPUT,
       [s({ findRegex: "(a+)+", replaceString: "[X]" }), s({ findRegex: "坏", replaceString: "[X]" })]))
       .toBe("abc[X]");
+  });
+});
+
+// ── 预算探测（2026-11-29 审计 R4 P3-3）──────────────────────────────────────
+// 形态启发抓不住的两类（交替歧义 / 多项式）靠固定样本实测兜底。
+// ⚠ 这几条用例**故意**包含会指数回溯的模式：若探测失效，它们会在这里真跑几十秒——
+// 那本身就是红的信号，不是需要放宽的「慢用例」。
+describe("regexEngine 预算探测（交替歧义与多项式形态）", () => {
+  it("交替歧义 (a|aa)+ 被拉黑且不冻结界面", () => {
+    clearRegexProbeCache();
+    const started = performance.now();
+    // 若探测失效，对 28 个 a 的匹配会跑十几秒以上（实测同族 65s 量级）
+    const out = runScripts("a".repeat(28), Placement.AI_OUTPUT,
+      [s({ findRegex: "(a|aa)+", replaceString: "[X]" })]);
+    const elapsed = performance.now() - started;
+    expect(out).toBe("a".repeat(28));        // 原样返回 = 该 script 被跳过
+    expect(elapsed).toBeLessThan(2000);       // 远低于「用户察觉卡住」的阈值
+  });
+
+  it("等价交替 (a|a)+ 同样被拉黑（形态启发看不见，只有实测能抓）", () => {
+    clearRegexProbeCache();
+    const started = performance.now();
+    const out = runScripts("a".repeat(28), Placement.AI_OUTPUT,
+      [s({ findRegex: "(a|a)+", replaceString: "[X]" })]);
+    expect(out).toBe("a".repeat(28));
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it("良性正则不被误杀（含真实卡常见形态）", () => {
+    clearRegexProbeCache();
+    // [pattern, replaceString, input, want]
+    const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+      ["喵+", "({{match}})", "喵喵", "(喵喵)"],
+      ["\\[(\\d+)\\]", "第$1条", "看[3]", "看第3条"],
+      ["(?:https?://)?(\\S+)", "<$1>", "http://a.b", "<a.b>"],
+      ["\\s*(\\w+)\\s*", "[$1]", "  hi  ", "[hi]"],
+      ["(?<y>\\d{4})年", "$<y>", "2026年", "2026"],
+    ];
+    for (const [pattern, repl, input, want] of cases) {
+      expect(runScripts(input, Placement.AI_OUTPUT, [s({ findRegex: pattern, replaceString: repl })]),
+        pattern).toBe(want);
+    }
+  });
+
+  it("探测结果按 pattern 缓存：同一坏模式第二次零代价", () => {
+    clearRegexProbeCache();
+    const bad = s({ findRegex: "(a|a)+", replaceString: "[X]" });
+    runScripts("a".repeat(28), Placement.AI_OUTPUT, [bad]); // 首次：付探测代价并拉黑
+    const started = performance.now();
+    for (let i = 0; i < 20; i += 1) runScripts("a".repeat(28), Placement.AI_OUTPUT, [bad]);
+    // 流式重渲染会反复触发；缓存命中后 20 次合计也应接近 0 开销
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(patternProbeOk("(a|a)+")).toBe(false);
+    expect(patternProbeOk("喵+")).toBe(true);
   });
 });

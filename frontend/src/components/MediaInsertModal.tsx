@@ -13,10 +13,14 @@ import { uploadChatBg, uploadVoice } from "../api/userState";
 import { localViewUrl, saveLocal, submitWorkflow } from "../api/comfyui";
 import { ensureComfyReady } from "../lib/comfyReadiness";
 import { openLightbox } from "./Lightbox";
-import type { MediaInsertPreset, CharacterLoraBinding, CharacterVoiceBinding } from "../stores/settings";
+import type {
+  MediaInsertPreset, CharacterLoraBinding, CharacterVoiceBinding, LoraStackEntry, StyleLoraGroup,
+} from "../stores/settings";
+import { normalizeLoraWeight } from "../stores/settings";
 import {
   isCustomPromptProfile, normalizePromptProfile, PROMPT_PROFILE_OPTIONS, workflowFieldBinding,
 } from "../lib/imagePromptProfiles";
+import { formatLoraTags, parseLoraTags, presetStyleLoraStack } from "../lib/loraStack";
 import { imageTemplateCapabilities, resolveIllustrationImageMode } from "../lib/illustrationMedia";
 import { videoTemplatesForMode } from "../lib/promptTemplates";
 import {
@@ -46,6 +50,9 @@ interface Props {
   // 2026-10-25 提示词模版：内置只读 + 我的模版（生图模式/视频模式两个选择器共用）
   promptTemplateBuiltins?: PromptTemplate[];
   promptTemplateItems?: PromptTemplate[];
+  /** 全局风格 LoRA 组库（跨作品复用）：面板里可保存/套用/覆盖/删除。 */
+  styleLoraGroups?: StyleLoraGroup[];
+  onStyleLoraGroupsChange?: (groups: StyleLoraGroup[]) => void;
   onSave: (preset: MediaInsertPreset) => void;
   // 不关面板的即时落盘（一键定妆成功即用）：底图是分钟级产物，不能因为「忘了再点保存」
   // 只留在磁盘上而从预设里丢掉（2026-11-07 埃吉尔实锤）。缺省＝旧行为，提示文案同步降级。
@@ -74,6 +81,39 @@ const BASE_DELETE_BTN_STYLE: CSSProperties = {
   border: "none", background: "#c0392b", color: "#fff", fontSize: 12, lineHeight: 1,
   padding: 0, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center",
 };
+
+/** 权重输入保留用户正在输入的原文（直接绑 number 会在输入「0.」时被弹回 0），
+ *  合法值仍即时回写调用方，标签框才能跟着实时变。 */
+function LoraWeightInput(props: {
+  value: number; onChange: (value: number) => void; style?: CSSProperties; title?: string;
+}) {
+  const [text, setText] = useState(() => String(props.value));
+  useEffect(() => {
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed) || parsed !== props.value) setText(String(props.value));
+  }, [props.value]);
+  return (
+    <input
+      type="number" step={0.05} min={0} max={2} inputMode="decimal"
+      value={text}
+      title={props.title}
+      style={props.style}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setText(raw);
+        const parsed = Number(raw);
+        if (raw.trim() !== "" && Number.isFinite(parsed)) props.onChange(normalizeLoraWeight(parsed));
+      }}
+      onBlur={() => {
+        const parsed = Number(text);
+        const next = text.trim() !== "" && Number.isFinite(parsed)
+          ? normalizeLoraWeight(parsed) : 0.8;
+        props.onChange(next);
+        setText(String(next));
+      }}
+    />
+  );
+}
 
 function loraStatusSuffix(lora: AvailableLora, characterRow = false): string {
   if (lora.trigger_status === "not_required") {
@@ -116,7 +156,7 @@ function initialVoiceRows(preset?: MediaInsertPreset, _cardNames: string[] = [])
 
 // 多元数据插入：为本作品预设剧情高潮点异步出图用的 ComfyUI 工作流模板 + 按角色 LoRA/底图。
 // 提示词由后端高潮点提取，运行时按在场角色取该角色 LoRA/底图，无则回退风格 LoRA + 风格底图。
-export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNames = [], modelsDir, repoId = "", outputDir = "", preset, focusCharacter, portraitRuntime, promptTemplateBuiltins = [], promptTemplateItems = [], onSave, onPersist, onPortraitReady, onClose }: Props) {
+export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNames = [], modelsDir, repoId = "", outputDir = "", preset, focusCharacter, portraitRuntime, promptTemplateBuiltins = [], promptTemplateItems = [], styleLoraGroups = [], onStyleLoraGroupsChange, onSave, onPersist, onPortraitReady, onClose }: Props) {
   // 三开关：剧情自动生成时按勾选类型分发。旧预设无 enable 字段 → 默认按已有配置回填。
   const [enableImage, setEnableImage] = useState(preset?.enableImage ?? true);
   const [enableVideo, setEnableVideo] = useState(
@@ -126,6 +166,14 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
   );
   const [enableAudio, setEnableAudio] = useState(preset?.enableAudio ?? !!preset?.audioTemplateId);
   const [templateId, setTemplateId] = useState(preset?.templateId || "");
+  // 槽级「启用模板」（2026-11-20 用户定案）：右侧开关 ON＝走该 ComfyUI 模板，
+  // OFF＝走设置里配置的云端模型（图片 imageModels／视频 videoModels；音频暂无云端通道）。
+  // 缺省 true，保持既有行为；关掉不丢已选模板（模板 id 仍存，只是本次不生效）。
+  const [slotTemplates, setSlotTemplates] = useState<Record<string, boolean>>(
+    preset?.slotTemplates ?? {});
+  const slotOn = (key: string) => slotTemplates[key] !== false;
+  const toggleSlot = (key: string, on: boolean) =>
+    setSlotTemplates((prev) => ({ ...prev, [key]: on }));
   // 2026-11-12 用户定案：图片模板按能力分槽。text2img 仍存 legacy `templateId`；
   // 其余三槽为空时逐镜回落 text2img（自动降级，不阻断出图）。
   const [img2imgTemplateId, setImg2imgTemplateId] = useState(
@@ -172,8 +220,11 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
   // 于是后一次自动落盘反而把前一张从预设里抹掉。rowsRef 始终指向最新行集。
   const rowsRef = useRef<CharRow[]>(rows);
   const commitRows = (next: CharRow[]) => { rowsRef.current = next; setRows(next); };
-  const [styleLora, setStyleLora] = useState(preset?.styleLora || "");
-  const [styleLoraWeight, setStyleLoraWeight] = useState(preset?.styleLoraWeight ?? 0.8);
+  const [styleLoras, setStyleLoras] = useState<LoraStackEntry[]>(() => presetStyleLoraStack(preset));
+  const [loraTagText, setLoraTagText] = useState(() => formatLoraTags(presetStyleLoraStack(preset)));
+  const [styleGroupId, setStyleGroupId] = useState("");
+  const [styleGroupName, setStyleGroupName] = useState("");
+  const [tagsCopied, setTagsCopied] = useState(false);
   const [styleBaseImage, setStyleBaseImage] = useState(preset?.styleBaseImage || "");
   const [videoTemplateId, setVideoTemplateId] = useState(preset?.videoTemplateId || "");
   // 2026-11-12：视频模板按能力分槽；未填的槽回落 legacy `videoTemplateId`。
@@ -184,12 +235,20 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
     preset?.videoTemplates?.firstlast || "",
   );
   const [smartVideo, setSmartVideo] = useState(preset?.smartVideo ?? false);
+  // 全局模式参考形态（2026-11-20；第 135 刀换 auto 真源）：auto＝按槽级通道判（模板开关全开＝纯
+  // ComfyUI，关了任一个＝云端）；local＝纯 ComfyUI；cloud＝云端。⛔ 不再按「有没有云端 key」判。
+  const [referenceForm, setReferenceForm] = useState<"auto" | "local" | "cloud">(
+    preset?.referenceForm ?? "auto");
   // 2026-10-25 视频提示词模版（按当前视频模式派发：高潮点/首尾帧各显示对应 kind）
   const [videoPromptTemplateId, setVideoPromptTemplateId] = useState(preset?.videoPromptTemplateId || "");
   // 首尾帧生成（用户定稿 2026-08-28）：旧预设按 videoMode === "firstlast" 回填
   const [firstlast, setFirstlast] = useState(preset?.firstlast ?? preset?.videoMode === "firstlast");
   // 2026-11-09 全局模式默认分镜序列；关闭回退旧整楼 firstlast 长片。
   const [shotSequence, setShotSequence] = useState(preset?.shotSequence ?? true);
+  // 第 134 刀：图片/视频槽的通道开关只在全局分镜下有消费者——后端唯一写通道标记的地方是
+  // `agency_scene_comfy.build_shot_requests`。别的模式关了也仍走 ComfyUI，所以必须禁用，
+  // 不能摆一个按了没反应的假开关。音频另有整轮闸（`comfy_audio`），任何模式都真生效。
+  const shotChannelMode = firstlast && shotSequence;
   const [audioTemplateId, setAudioTemplateId] = useState(preset?.audioTemplateId || "");
   const [voiceRows, setVoiceRows] = useState<VoiceRow[]>(() => initialVoiceRows(preset, cardNames));
   const [uploadingVoice, setUploadingVoice] = useState("");  // 正在上传音轨的行 key（""=无）
@@ -206,6 +265,63 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
   const [portraitNote, setPortraitNote] = useState<{ row: number; ok: boolean; text: string } | null>(null);
   // 提示词设置（右上角齿轮）：控制给 LLM 看的提示词。当前只开放高潮点判据一项。
   const [promptSettingsOpen, setPromptSettingsOpen] = useState(false);
+
+  // 风格 LoRA 组（2026-11-25）：栈是唯一真源，标签框只是它的实时投影（也可反向往回解析）。
+  const activeStyleLoras = styleLoras.filter((lora) => lora.name.trim() && lora.enabled !== false);
+  const commitStyleStack = (next: LoraStackEntry[]) => {
+    setStyleLoras(next);
+    setLoraTagText(formatLoraTags(next));
+  };
+  const setStyleRow = (index: number, patch: Partial<LoraStackEntry>) => {
+    commitStyleStack(styleLoras.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  };
+  const addStyleRow = () => commitStyleStack([...styleLoras, { name: "", weight: 0.8 }]);
+  const removeStyleRow = (index: number) =>
+    commitStyleStack(styleLoras.filter((_, i) => i !== index));
+  const onLoraTagChange = (text: string) => {
+    setLoraTagText(text);
+    // 正在输入半截标签时先不动栈，避免清空/跳行；粘贴完整组或删空时立刻还原。
+    if (/<lora:[^>]*$/i.test(text)) return;
+    const parsed = parseLoraTags(text, (name) => suggestedWeightForLora(loras, name));
+    if (parsed.length || text.trim() === "") setStyleLoras(parsed);
+  };
+  const applyStyleGroup = (id: string) => {
+    setStyleGroupId(id);
+    const group = styleLoraGroups.find((item) => item.id === id);
+    if (!group) return;
+    commitStyleStack(group.loras.map((lora) => ({ ...lora })));
+    setStyleGroupName(group.name);
+  };
+  const saveStyleGroup = (mode: "new" | "update") => {
+    if (!onStyleLoraGroupsChange) return;
+    const rows = styleLoras.filter((lora) => lora.name.trim());
+    if (rows.length === 0) return;
+    const picked = styleLoraGroups.find((item) => item.id === styleGroupId);
+    const name = (styleGroupName.trim() || picked?.name || "").trim();
+    if (!name) return;
+    if (mode === "update" && picked) {
+      onStyleLoraGroupsChange(styleLoraGroups.map((item) =>
+        item.id === picked.id ? { ...item, name, loras: rows } : item));
+      return;
+    }
+    const id = crypto.randomUUID();
+    onStyleLoraGroupsChange([...styleLoraGroups, { id, name, loras: rows }]);
+    setStyleGroupId(id);
+  };
+  const deleteStyleGroup = () => {
+    if (!onStyleLoraGroupsChange || !styleGroupId) return;
+    onStyleLoraGroupsChange(styleLoraGroups.filter((item) => item.id !== styleGroupId));
+    setStyleGroupId("");
+    setStyleGroupName("");
+  };
+  const copyLoraTags = () => {
+    const pending = navigator.clipboard?.writeText(loraTagText);
+    if (!pending) return;
+    void pending.then(() => {
+      setTagsCopied(true);
+      window.setTimeout(() => setTagsCopied(false), 1500);
+    }).catch(() => { /* 剪贴板无权限时保持原样 */ });
+  };
 
   useEffect(() => {
     // 提示词设置子层打开时 Esc 只关子层（与 PresetModal 的嵌套确认框同口径）。
@@ -372,7 +488,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
   const missingBase = rows.some((r) => r.name.trim()
     && (loraMode === "none" || !r.loraName)
     && !(imageMode === "img2img" && r.baseImage)
-    && (loraMode === "none" || !styleLora)
+    && (loraMode === "none" || activeStyleLoras.length === 0)
     && !(imageMode === "img2img" && styleBaseImage));
 
   // 三开关分区各自的有效性：未勾选即视为满足；勾选则需模板齐全（图片还需提示词槽）。
@@ -404,11 +520,16 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
       if (!name || !r.voiceRef) continue;  // 音轨必须已选文件才算有效绑定
       characterVoices[name] = { voiceRef: r.voiceRef };
     }
+    // 风格栈：停用行保留在预设里供下次打开继续编辑，出图侧自行过滤 `enabled:false`；
+    // 旧字段只镜像第一枚启用项，保证读旧字段的消费方（脚本/旧前端）仍有值。
+    const styleStack = loraMode === "none" ? [] : styleLoras.filter((lora) => lora.name.trim());
+    const primaryStyle = styleStack.find((lora) => lora.enabled !== false);
     // 2026-10-25：custom 模版的内置协议族（模版被删时后端按它降级，悬空引用防护）
     return {
       enableImage, enableVideo, enableAudio,
       // 图片分区（未勾选则不保留，运行时按 enable 位分发）
       templateId: enableImage ? templateId : "",
+      slotTemplates: enableImage || enableVideo || enableAudio ? slotTemplates : undefined,
       imageTemplates: enableImage ? {
         text2img: templateId || undefined,
         img2img: img2imgTemplateId || undefined,
@@ -426,8 +547,9 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
       negativePrompt: enableImage && animaFamily ? negativePrompt.trim() : undefined,
       latentLongEdge: enableImage ? latentLongEdge : undefined,
       characterLoras: enableImage && Object.keys(characterLoras).length ? characterLoras : undefined,
-      styleLora: enableImage && loraMode !== "none" ? styleLora || undefined : undefined,
-      styleLoraWeight: enableImage && loraMode !== "none" && styleLora ? styleLoraWeight : undefined,
+      styleLoras: enableImage && styleStack.length ? styleStack : undefined,
+      styleLora: enableImage && primaryStyle ? primaryStyle.name : undefined,
+      styleLoraWeight: enableImage && primaryStyle ? primaryStyle.weight : undefined,
       styleBaseImage: enableImage ? styleBaseImage || undefined : undefined,
       // 视频分区
       firstlast: enableImage ? firstlast : undefined,
@@ -440,6 +562,8 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
         firstlast: firstlastTemplateId || undefined,
       } : undefined,
       smartVideo: enableVideo ? smartVideo : undefined,
+      // 只有全局模式才需要参考形态；其它模式不污染 preset。
+      referenceForm: enableImage && firstlast ? referenceForm : undefined,
       // 2026-10-25 视频提示词模版（按模式派发；空=内置默认骨架）
       videoPromptTemplateId: enableVideo && videoPromptTemplateId ? videoPromptTemplateId : undefined,
       // 音频分区
@@ -584,8 +708,8 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
   // 第 94 刀：首尾帧视频＝参考生成（图片1/2 首尾帧，图片3、4、5… 角色参考图）。
   // 参考图来源就是上面每行的「底图」；保存前先把缺图与模板能力这两类风险摆出来。
   // 2026-11-12：按能力槽解析实际模板（首尾帧槽 → 图生视频槽 → legacy）。
-  const effectiveVideoTemplateId = (firstlast ? firstlastTemplateId : image2videoTemplateId)
-    || videoTemplateId;
+  const effectiveVideoTemplateId = (firstlast && !shotSequence
+    ? firstlastTemplateId : image2videoTemplateId) || videoTemplateId;
   const videoTpl = templates.find((item) => item.id === effectiveVideoTemplateId);
   const videoHasRefSlot = !!videoTpl?.exposed.some((field) => {
     const binding = workflowFieldBinding(field);
@@ -807,6 +931,55 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
               分镜序列（多镜头分别出片后拼接；关闭=旧整楼首尾帧长片，稳定性回退）
             </label>
           )}
+          {firstlast && (
+            <div style={{ marginTop: 8 }}>
+              <span style={{ display: "block", marginBottom: 4, fontSize: 13 }}>参考形态</span>
+              <div
+                className="lora-mode-switch"
+                role="group"
+                aria-label="参考形态"
+                style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
+              >
+                <button
+                  type="button"
+                  className={`btn${referenceForm === "auto" ? " primary" : ""}`}
+                  aria-pressed={referenceForm === "auto"}
+                  onClick={() => setReferenceForm("auto")}
+                  title="按图片/视频模板右侧的开关判：全开＝纯 ComfyUI，关了任一个（该槽改走云端模型）＝云端。本项只管参考图怎么绑，不决定这一镜用 ComfyUI 还是云端模型。每轮 trace 的 reference_form 写明形态与来源"
+                >自动</button>
+                <button
+                  type="button"
+                  className={`btn${referenceForm === "local" ? " primary" : ""}`}
+                  aria-pressed={referenceForm === "local"}
+                  onClick={() => setReferenceForm("local")}
+                  title="纯 ComfyUI：每镜只用图片1生成视频，不挂角色底图/场景图；身份与画面全靠提示词，锚点信息量要足够"
+                >纯 ComfyUI</button>
+                <button
+                  type="button"
+                  className={`btn${referenceForm === "cloud" ? " primary" : ""}`}
+                  aria-pressed={referenceForm === "cloud"}
+                  onClick={() => setReferenceForm("cloud")}
+                  title={shotSequence
+                    ? "分镜序列：图片阶段使用场景图+角色状态图；视频图片1=本镜分镜图、图片2+=出场角色身份底图"
+                    : "旧整楼首尾帧：分镜图由场景图+角色状态底图图生图产出；视频图片1/2=首尾帧、图片3+=角色底图"}
+                >ComfyUI+云端</button>
+              </div>
+              <p className="bind-hint" style={{ margin: "5px 0 0" }}>
+                {referenceForm === "auto"
+                  ? "自动：图片/视频模板右侧的开关全开判为「纯 ComfyUI」，关了任一个（该槽改走云端模型）判为「云端」。本项只决定要不要绑场景图/角色底图，不决定这一镜走哪条通道；实际形态与来源看本轮 trace 的 reference_form。"
+                  : referenceForm === "local"
+                    ? "纯 ComfyUI：每镜只有图片1（分镜图）当视频参考，不绑角色底图/场景图；身份与画面全靠锚点提示词。"
+                    : shotSequence
+                      ? "ComfyUI+云端（分镜序列）：图片阶段每镜一次，场景图+角色状态图进入 img2img/reference；视频阶段图片1=本镜分镜图、图片2+=出场角色身份底图。物料失败时图片阶段如实回落文生图。"
+                      : "ComfyUI+云端（旧整楼首尾帧）：图片1/2=首尾帧、图片3+=出场角色对应状态底图；分镜图由场景图+服装底图图生图产出。"}
+              </p>
+              {shotSequence && (
+                <p className="bind-hint" style={{ margin: "5px 0 0" }}>
+                  首尾帧已搁置：云端缺少图生图时，独立首尾帧场景难以保持一致；新分镜统一只生成一张分镜图。旧实现仅用于兼容老作品。
+                </p>
+              )}
+            </div>
+          )}
         </div>
         <label style={{ display: "block", marginBottom: 12 }}>
           <span style={{ display: "block", marginBottom: 4, fontSize: 13 }}>生图提示词模式</span>
@@ -864,6 +1037,21 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
               <option key={t.id} value={t.id}>{t.name}</option>
             ))}
           </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="text2img"
+                disabled={!shotChannelMode}
+                checked={slotOn("text2img")}
+                onChange={(e) => toggleSlot("text2img", e.target.checked)}
+              />
+              启用该 ComfyUI 模板（关闭＝用设置里的云端生图模型）
+            </label>
+            {!shotChannelMode && (
+              <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+                只在「全局模式 + 分镜序列」下生效；当前模式仍走该 ComfyUI 模板。
+              </p>
+            )}
         </label>
         {templateId && !hasPrompt && (
           <p style={{ color: "#c0392b", fontSize: 12, marginTop: -6 }}>
@@ -887,6 +1075,21 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="img2img"
+                disabled={!shotChannelMode}
+                checked={slotOn("img2img")}
+                onChange={(e) => toggleSlot("img2img", e.target.checked)}
+              />
+              启用该 ComfyUI 模板
+            </label>
+            <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+              {shotChannelMode
+                ? "全局分镜的 cloud 图片阶段：场景图进入 base_image，角色状态图进入参考图槽；关闭该 ComfyUI 槽则走云端图生图。"
+                : "只在「全局模式 + 分镜序列」下作为通道开关；其余模式仍走对应 ComfyUI 模板。"}
+            </p>
             {img2imgTemplateId && !img2imgReady && (
               <p style={{ color: "#c98a1a", fontSize: 12, marginTop: 2 }}>
                 该模板没有 base_image 槽，图生图会退化为文生图；请在模板编辑里标注底图字段。
@@ -904,6 +1107,19 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="inpaint"
+                disabled
+                checked={slotOn("inpaint")}
+                onChange={(e) => toggleSlot("inpaint", e.target.checked)}
+              />
+              启用该 ComfyUI 模板
+            </label>
+            <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+              全局分镜不消费局部重绘槽；其余模式也没有云端分流出口 ⇒ 开关暂不生效。
+            </p>
             {inpaintTemplateId && !inpaintReady && (
               <p style={{ color: "#c98a1a", fontSize: 12, marginTop: 2 }}>
                 该模板缺少 base_image + mask 槽，局部重绘无法保证保留原图。
@@ -921,6 +1137,21 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="reference"
+                disabled={!shotChannelMode}
+                checked={slotOn("reference")}
+                onChange={(e) => toggleSlot("reference", e.target.checked)}
+              />
+              启用该 ComfyUI 模板
+            </label>
+            <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+              {shotChannelMode
+                ? "全局分镜的 cloud 图片阶段：场景图在前、角色状态图在后，按参考图槽顺序注入；关闭该 ComfyUI 槽则走云端图生图。"
+                : "只在「全局模式 + 分镜序列」下作为通道开关；其余模式仍走对应 ComfyUI 模板。"}
+            </p>
             {referenceTemplateId && !referenceReady && (
               <p style={{ color: "#c98a1a", fontSize: 12, marginTop: 2 }}>
                 该模板没有 reference_image 槽，参考图不会生效。
@@ -1102,34 +1333,130 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
 
         {loraMode !== "none" && <>
           <hr style={{ border: "none", borderTop: "1px solid #eee", margin: "16px 0" }} />
-          <strong style={{ fontSize: 13, display: "block", marginBottom: 8 }}>
-            {appearanceSource === "character_card"
-              ? "全局风格 LoRA（可选）"
-              : "兜底风格 LoRA"}
-          </strong>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-          <select value={styleLora} onChange={(e) => {
-            const loraName = e.target.value;
-            setStyleLora(loraName);
-            if (loraName) setStyleLoraWeight(suggestedWeightForLora(loras, loraName));
-          }} style={{ flex: 1 }}>
-            <option value="">无风格 LoRA</option>
-            {styleLora && !loras.some((lora) => lora.lora_name === styleLora) && (
-              <option value={styleLora}>{styleLora}（当前绑定，目录列表未包含）</option>
-            )}
-            {loras.map((l) => (
-              <option key={l.lora_name} value={l.lora_name}>
-                {l.lora_name}{loraStatusSuffix(l)}
-              </option>
-            ))}
-          </select>
-          {styleLora && (
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+            <strong style={{ fontSize: 13 }}>
+              {appearanceSource === "character_card"
+                ? "全局风格 LoRA（可选）"
+                : "兜底风格 LoRA"}
+            </strong>
+            <span style={{ color: "#888", fontSize: 12 }}>
+              {activeStyleLoras.length}/{styleLoras.length} 启用
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
+            <select
+              value={styleGroupId}
+              onChange={(e) => applyStyleGroup(e.target.value)}
+              style={{ flex: 1 }}
+              title="选择已保存的风格组：选中即套用到下方列表与标签框"
+            >
+              <option value="">选择已存风格组（选中即套用）</option>
+              {styleLoraGroups.map((group) => (
+                <option key={group.id} value={group.id}>
+                  {group.name}（{group.loras.length}）
+                </option>
+              ))}
+            </select>
             <input
-              type="number" step={0.05} min={0} max={2} value={styleLoraWeight}
-              onChange={(e) => setStyleLoraWeight(Number(e.target.value))}
-              style={{ width: 80 }} title="建议权重已自动填入，可手动调整"
+              value={styleGroupName}
+              onChange={(e) => setStyleGroupName(e.target.value)}
+              placeholder="组名"
+              style={{ width: 96 }}
             />
+            <button
+              type="button" className="btn"
+              disabled={!onStyleLoraGroupsChange || activeStyleLoras.length === 0
+                || (!styleGroupName.trim() && !styleGroupId)}
+              title="把当前列表存成可跨作品套用的风格组"
+              onClick={() => saveStyleGroup("new")}
+            >另存为组</button>
+          </div>
+          {styleGroupId && (
+            <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+              <button
+                type="button" className="btn"
+                disabled={!onStyleLoraGroupsChange}
+                onClick={() => saveStyleGroup("update")}
+              >覆盖选中组</button>
+              <button
+                type="button" className="btn"
+                disabled={!onStyleLoraGroupsChange}
+                onClick={deleteStyleGroup}
+              >删除组</button>
+            </div>
           )}
+          <textarea
+            value={loraTagText}
+            onChange={(e) => onLoraTagChange(e.target.value)}
+            rows={3}
+            spellCheck={false}
+            placeholder="<lora:风格文件名:0.40> …（粘贴整组标签会自动还原成下方的行）"
+            style={{
+              width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
+              fontSize: 12, lineHeight: 1.5, marginBottom: 4,
+            }}
+          />
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+            <span className="bind-hint" style={{ margin: 0 }}>
+              标签框与下方列表实时同步；关掉的行不进标签、不参与出图。
+            </span>
+            <button
+              type="button" className="btn"
+              disabled={!loraTagText.trim()}
+              onClick={copyLoraTags}
+            >{tagsCopied ? "已复制" : "复制标签"}</button>
+          </div>
+          {styleLoras.length === 0 && (
+            <p className="bind-hint" style={{ margin: "0 0 6px" }}>
+              还没有风格 LoRA。可从上方选组，或添加一行。
+            </p>
+          )}
+          {styleLoras.map((row, i) => (
+            <div key={`${i}-${row.name}`} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
+              <input
+                type="checkbox"
+                checked={row.enabled !== false}
+                title={row.enabled === false ? "启用这枚风格 LoRA" : "停用这枚风格 LoRA（保留配置，不进标签）"}
+                onChange={(e) => setStyleRow(i, { enabled: e.target.checked })}
+              />
+              <select
+                value={row.name}
+                onChange={(e) => {
+                  const name = e.target.value;
+                  setStyleRow(i, {
+                    name,
+                    ...(name ? { weight: suggestedWeightForLora(loras, name) } : {}),
+                  });
+                }}
+                style={{ flex: 1 }}
+              >
+                <option value="">选择 LoRA</option>
+                {row.name && !loras.some((lora) => lora.lora_name === row.name) && (
+                  <option value={row.name}>{row.name}（当前绑定，目录列表未包含）</option>
+                )}
+                {loras.map((lora) => (
+                  <option key={lora.lora_name} value={lora.lora_name}>
+                    {lora.lora_name}{loraStatusSuffix(lora)}
+                  </option>
+                ))}
+              </select>
+              <LoraWeightInput
+                value={row.weight}
+                onChange={(weight) => setStyleRow(i, { weight })}
+                style={{ width: 70 }} title="权重"
+              />
+              <button
+                type="button" className="btn"
+                onClick={() => removeStyleRow(i)}
+                title="移除这枚风格 LoRA"
+              >✕</button>
+            </div>
+          ))}
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button type="button" className="btn" onClick={addStyleRow}>+ 添加风格 LoRA</button>
+            {styleLoras.length > 0 && (
+              <button type="button" className="btn" onClick={() => commitStyleStack([])}>清空</button>
+            )}
           </div>
         </>}
         {appearanceSource === "worldbook" && <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, marginBottom: 8 }}>
@@ -1165,6 +1492,26 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="video"
+                disabled={!shotChannelMode}
+                checked={slotOn("video")}
+                onChange={(e) => toggleSlot("video", e.target.checked)}
+              />
+              启用该 ComfyUI 模板（关闭＝用设置里的云端视频模型）
+            </label>
+            {!shotChannelMode && (
+              <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+                只在「全局模式 + 分镜序列」下生效；当前模式仍走该 ComfyUI 模板。
+              </p>
+            )}
+            {shotChannelMode && !slotOn("video") && (
+              <p className="bind-hint" style={{ margin: "2px 0 0" }}>
+                云端视频图片1=本镜分镜图，图片2+=出场角色身份底图；每镜统一单图参考，不生成独立尾帧。
+              </p>
+            )}
           </label>
           <div style={{ display: "grid", gap: 10, marginBottom: 12 }}>
             <label style={{ display: "block" }}>
@@ -1193,9 +1540,11 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
             </label>
           </div>
           <p className="bind-hint" style={{ marginTop: -8, marginBottom: 12 }}>
-            {firstlast
-              ? "首尾帧视频按参考生成提交：图片1／2 是首尾帧，图片3、4、5… 是在场角色的参考底图（按角色出场顺序上传）。"
-              : "高潮点视频用该角色的底图作首帧，锁定角色一致性。"}
+            {firstlast && shotSequence
+              ? "分镜视频每镜生成：图片1=本镜分镜图，图片2+=出场角色身份底图；运镜保留正文窗口，但不再生成起始帧/结束帧。"
+              : firstlast
+                ? "旧整楼首尾帧视频（仅兼容老作品）：图片1／2 是首尾帧，图片3、4、5… 是角色参考底图。新分镜请保持「分镜序列」开启。"
+                : "高潮点视频用该角色的底图作首帧，锁定角色一致性。"}
           </p>
           {firstlast && effectiveVideoTemplateId && (
             <div style={{ marginTop: -6, marginBottom: 12 }}>
@@ -1204,7 +1553,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                   角色卡模式不读取角色底图，参考图为空 ⇒ 视频模型只能猜外貌。请切到「世界书/角色条目」模式并配置角色底图。
                 </p>
               )}
-              {!videoHasRefSlot && (
+              {slotOn("video") && !videoHasRefSlot && (
                 <p style={{ color: "#c98a1a", fontSize: 12, margin: "0 0 4px" }}>
                   当前视频模板没有参考图槽（reference_image / reference_image_files），角色参考图无法上传，视频模型只能猜外貌。
                 </p>
@@ -1265,6 +1614,15 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-slot="audio"
+                checked={slotOn("audio")}
+                onChange={(e) => toggleSlot("audio", e.target.checked)}
+              />
+              启用该 ComfyUI 模板（关闭＝无云端音频通道，本轮不出音频）
+            </label>
           </label>
           {audioTemplateId && !hasVoiceText && (
             <p style={{ color: "#c0392b", fontSize: 12, marginTop: -6 }}>

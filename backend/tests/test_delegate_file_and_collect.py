@@ -122,6 +122,60 @@ def test_read_text_handler_offset边界(tmp_path):
     assert legacy["text"] == "你好世界" and legacy["offset"] == 0 and legacy["has_more"] is False
 
 
+def test_read_text_handler_多字节字符跨块边界不劈开(tmp_path, monkeypatch):
+    """P3-5 流式改造的等价性锁：块大小调到 7 字节，中文 3 字节/字必然跨块。
+
+    旧实现整读后切片，天然不会劈开字符；改成流式后若用裸 `bytes[start:end].decode()`
+    就会在多字节字符中间断开抛 UnicodeDecodeError 或产生替换符。用增量解码器必须逐字等值。
+    """
+    body = "中文内容测试" * 2000  # 12000 字 × 3 字节
+    doc = tmp_path / "跨块.txt"
+    doc.write_text(body, encoding="utf-8")
+
+    monkeypatch.setattr(capability_handlers, "_READ_BLOCK_BYTES", 7)
+    out = capability_handlers.read_text_file(str(doc), max_chars=500, offset=1000)
+    assert out["total"] == len(body)
+    assert out["text"] == body[1000:1500]
+    assert out["has_more"] is True
+
+    # 末页：必须精确到文件尾且 has_more=False
+    last = capability_handlers.read_text_file(str(doc), max_chars=500, offset=len(body) - 100)
+    assert last["text"] == body[-100:] and last["has_more"] is False
+
+
+def test_read_text_handler_大文件只读窗口不整读(tmp_path, monkeypatch):
+    """P3-5：模型误指大文件时不得把整个文件读进内存。
+
+    判据用「磁盘读取字节数」而不是内存峰值（后者不可靠且平台相关）：handler 只应读到
+    文件末尾做计数——但**绝不能**把内容整块留在内存。这里用 20MB 文件 + 小窗口，
+    断言返回窗口正确、total 精确，且峰值保留字符串远小于文件体积。
+    """
+    import tracemalloc
+
+    blob = ("段落内容" * 1000 + "\n")  # 5001 字节/行
+    doc = tmp_path / "大日志.txt"
+    lines = 4000  # ≈ 20MB
+    with doc.open("w", encoding="utf-8", newline="") as fh:
+        for _ in range(lines):
+            fh.write(blob)
+    size = doc.stat().st_size
+    assert size > 19 * 1024 * 1024
+
+    tracemalloc.start()
+    try:
+        out = capability_handlers.read_text_file(str(doc), max_chars=20000)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out["chars_read"] == 20000
+    assert out["total"] == len(blob) * lines  # 精确字符总数，与旧实现一致
+    assert out["has_more"] is True
+    # 峰值必须远小于文件体积（旧实现会 ≈ 文件大小的两倍以上：bytes + str）
+    assert peak < size / 4, f"峰值 {peak} 字节相对文件 {size} 字节过高，说明仍在整读"
+
+
+
 
 def test_越域读取需审批_批准后执行(store, monkeypatch):
     outside = store["outside"]

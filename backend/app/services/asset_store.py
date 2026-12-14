@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import uuid
 
 from app.db import get_connection, write_with_retry
 from app.services import thumbnail_store
@@ -47,6 +48,18 @@ def _json_list(raw) -> list:
 def tags_of_row(row: dict) -> list[str]:
     """主表行 → 标签列表（tags_json 解析唯一入口，跨模块读标签走这里）。"""
     return [str(tag) for tag in _json_list(row.get("tags_json"))]
+
+
+def derived_of_row(row: dict) -> list:
+    """derived_from JSON → 原样 list（派生链弱引用是 dict，不能像标签那样 stringify）。"""
+    raw = row.get("derived_from")
+    if isinstance(raw, list):
+        return raw
+    try:
+        parsed = json.loads(str(raw or "[]"))
+    except (ValueError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def _parse_json_dict(raw) -> dict:
@@ -92,8 +105,74 @@ def _row_to_item(row) -> dict:
     }
 
 
+def repair_media_path(asset_id: str, new_url: str, new_thumb_url: str = "") -> str:
+    """把一条资产的 `image_url`（及派生 `thumb_url`）就地校正到真实文件路径。
+
+    2026-11-29「错误导入导致历史记录少一层 media 目录 ⇒ 首页全裂图、清理裂图没反应」的
+    **治本**写入口：只改路径字段，不动 prompt/tags/created_at/deleted_at，也不删文件。
+
+    id 跟着换：`generation_doc_id` 是 sha1(repo_id|image_url)，URL 变了 id 必须重算，
+    否则后续写入/删除/回收站恢复都会定位不到这条记录（连带迁移 `asset_tags` 行）。
+    迁移后该行 `indexed_at=0`（待补）：向量库里的旧 doc 由调用方按新 URL 重嵌，
+    这里不假装它还新鲜。
+
+    新 id 若已被别的行占用（= 新路径早有记录）⇒ 不动，返回空串：硬改会造成两条记录
+    指向同一文件。成功返回新 id。
+    """
+    if not asset_id or not new_url:
+        return ""
+    # 延迟导入：rag_store 在模块级 import 本模块，顶层互相导入会成环
+    from app.services import rag_store
+
+    conn = get_connection()
+    try:
+        with conn:
+            row = conn.execute(
+                "select id, repo_id, image_url from assets where id = ?", (asset_id,)).fetchone()
+            if row is None or (row["image_url"] or "") == new_url:
+                return ""
+            new_id = rag_store.generation_doc_id(row["repo_id"] or "", new_url)
+            if new_id != asset_id:
+                taken = conn.execute(
+                    "select 1 from assets where id = ?", (new_id,)).fetchone()
+                if taken is not None:
+                    return ""      # 新路径已有记录：不制造重复，交给上层报告 skipped
+                conn.execute("update asset_tags set asset_id = ? where asset_id = ?",
+                             (new_id, asset_id))
+                conn.execute(
+                    """
+                    update assets set
+                        id = ?, image_url = ?,
+                        thumb_url = case when ? <> '' then ? else thumb_url end,
+                        indexed_at = 0
+                    where id = ?
+                    """,
+                    (new_id, new_url, new_thumb_url, new_thumb_url, asset_id),
+                )
+            else:
+                conn.execute(
+                    "update assets set image_url = ?,"
+                    " thumb_url = case when ? <> '' then ? else thumb_url end,"
+                    " indexed_at = 0 where id = ?",
+                    (new_url, new_thumb_url, new_thumb_url, asset_id),
+                )
+            return new_id
+    finally:
+        conn.close()
+
+
 def _placeholders(values) -> str:
     return ",".join("?" for _ in values)
+
+
+#: SQLite 变量数上限的分片大小（单条 IN 超 ~999 参数会报 too many SQL variables；
+#: 回收站全清 / limit=0 全量列表 / 客户端整批预检都可能上万条）。
+_CHUNK = 500
+
+
+def _chunked(values: list, size: int = _CHUNK):
+    for i in range(0, len(values), size):
+        yield values[i:i + size]
 
 
 # ─────────────────────────── 写入 ───────────────────────────
@@ -174,14 +253,21 @@ def replace_asset(item: dict) -> None:
     只给导入链的「同名覆盖」用（2026-11-16 用户定案：覆盖＝完全以这次拖入的文件为准）。
     `deleted_at` 一并清空——用户明确覆盖了这个文件名，记录必须回到可见区，
     否则会出现「盘上是新文件、列表里却在回收站」。其余调用方仍走 upsert_asset。
+    提示词版本（2026-11-18）：覆盖改写 prompt ⇒ 旧值在同一事务里播种进版本真源
+    （无历史时），新值成为当前版；同值不重复建版。首值（新插入的行）不建版。
     """
     tags = item.get("tags") or []
     if isinstance(tags, str):
         tags = [t for t in tags.split(",") if t.strip()]
     tags = [str(t).strip() for t in tags if str(t).strip()]
+    new_prompt = str(item.get("prompt") or "")
     conn = get_connection()
     try:
         with conn:
+            old = conn.execute("select prompt from assets where id = ?", (item["id"],)).fetchone()
+            old_prompt = str(old["prompt"]) if old is not None else None
+            prompt_state = (_read_field_state(conn, item["id"], "prompt")
+                            if old is not None else None)
             conn.execute(
                 """
                 insert into assets (
@@ -198,6 +284,10 @@ def replace_asset(item: dict) -> None:
                     template_name=excluded.template_name, model_name=excluded.model_name,
                     lora_names=excluded.lora_names, created_at=excluded.created_at,
                     deleted_at=null,
+                    -- 字节换了 ⇒ 旧向量作废，交语义索引队列按新行重建；
+                    -- 抬 revised_at 作废在途嵌入的条件盖戳（否则旧向量被钉成「已索引」）
+                    indexed_at=0,
+                    revised_at=?,
                     source_url=excluded.source_url, source_meta=excluded.source_meta,
                     derived_from=excluded.derived_from
                 """,
@@ -205,13 +295,14 @@ def replace_asset(item: dict) -> None:
                     item["id"], item.get("repo_id") or "", item.get("kind") or "generation",
                     item.get("media_type") or "image", item.get("source") or "",
                     item.get("image_url") or "", item.get("thumb_url") or "",
-                    item.get("prompt") or "", item.get("description") or "",
+                    new_prompt, item.get("description") or "",
                     json.dumps(tags, ensure_ascii=False),
                     item.get("template_name") or "", item.get("model_name") or "",
                     item.get("lora_names") or "", int(item.get("created_at") or 0),
                     item.get("deleted_at"),
                     item.get("source_url") or "", item.get("source_meta") or "",
                     item.get("derived_from") or "[]",
+                    _now_ms(),
                 ),
             )
             conn.execute("delete from asset_tags where asset_id = ?", (item["id"],))
@@ -220,6 +311,51 @@ def replace_asset(item: dict) -> None:
                     "insert or ignore into asset_tags (asset_id, tag, repo_id) values (?,?,?)",
                     [(item["id"], t, item.get("repo_id") or "") for t in tags],
                 )
+            if prompt_state is not None:
+                if old_prompt and not prompt_state["snapshots"]:
+                    prompt_state, _ = field_snapshot_append(
+                        prompt_state, old_prompt, label="覆盖导入前的原提示词")
+                if (new_prompt or prompt_state["snapshots"]) \
+                        and field_active_value(prompt_state) != new_prompt:
+                    prompt_state, _ = field_snapshot_append(
+                        prompt_state, new_prompt,
+                        model=str(item.get("model_name") or ""), label="覆盖导入")
+                    write_field_state_op(conn, item["id"], "prompt", prompt_state)
+    finally:
+        conn.close()
+
+
+def update_prompt(doc_id: str, text: str) -> bool:
+    """仅更新提示词（导入链「图同字节、txt 不同」专用，2026-11-20 用户定案）。
+
+    写 prompt 列 + 版本快照 + 标待补索引在**同一事务**：旧值无历史时播种进版本真源、
+    新值成为当前版（可切回）；抬 revised_at 作废在途嵌入的条件盖戳（语义同覆盖导入）。
+    空文本 / 同值 / 资产不存在 ⇒ 不动，返回 False（幂等：不建版、不重嵌）。
+    图文件、缩略图、标签、描述由调用方保证不动。返回是否真的改了。
+    """
+    new_prompt = str(text or "").strip()
+    if not new_prompt:
+        return False
+    conn = get_connection()
+    try:
+        with conn:
+            old = conn.execute("select prompt from assets where id = ?", (doc_id,)).fetchone()
+            if old is None:
+                return False
+            old_prompt = str(old["prompt"] or "")
+            if old_prompt == new_prompt:
+                return False
+            state = _read_field_state(conn, doc_id, "prompt")
+            if state is not None:
+                if old_prompt and not state["snapshots"]:
+                    state, _ = field_snapshot_append(state, old_prompt, label="重拖更新前的原提示词")
+                state, _ = field_snapshot_append(state, new_prompt, label="重拖更新")
+                write_field_state_op(conn, doc_id, "prompt", state)
+            conn.execute(
+                "update assets set prompt = ?, indexed_at = 0, revised_at = ? where id = ?",
+                (new_prompt, _now_ms(), doc_id),
+            )
+            return True
     finally:
         conn.close()
 
@@ -270,34 +406,398 @@ def sync_tags(doc_id: str, tags: list[str]) -> bool:
         conn.close()
 
 
-def sync_description(doc_id: str, description: str) -> bool:
-    """写描述到主表（批量描述后台任务并发写：走 write_with_retry 兜 WAL 竞态）。"""
+def sync_description(doc_id: str, description: str) -> int | None:
+    """写描述到主表并抬版本戳（描述进嵌入文本 ⇒ 必须作废在途嵌入的条件盖戳）。
+
+    返回行当前 revised_at（供描述投影路径带戳条件盖）；行不存在返回 None。
+    批量描述后台任务并发写：走 write_with_retry 兜 WAL 竞态。
+    """
+    stamp = _now_ms()
+
     def _op(conn):
         try:
             with conn:
                 cur = conn.execute(
-                    "update assets set description = ? where id = ?",
-                    (description or "", doc_id),
+                    "update assets set description = ?, revised_at = ? where id = ?",
+                    (description or "", stamp, doc_id),
                 )
             return cur.rowcount > 0
+        finally:
+            conn.close()
+    return stamp if write_with_retry(_op) else None
+
+
+# ─────────────────── 标签版本（快照真源，2026-11-17） ───────────────────
+# 语义（去重保序 / 新版即当前 / 删当前版回退最后一版）只有这一份实现：
+# 主表路径与「主表未回填的旧库」Chroma 路径都调这里的纯函数，两侧不许各写一套。
+
+def _snapshot_list(raw) -> list[dict]:
+    """snapshots_json → list[dict]；损坏 JSON / 历史裸值一律当空，绝不抛。"""
+    if isinstance(raw, list):
+        return [s for s in raw if isinstance(s, dict)]
+    try:
+        parsed = json.loads(str(raw or "[]"))
+    except (ValueError, TypeError):
+        return []
+    return [s for s in parsed if isinstance(s, dict)] if isinstance(parsed, list) else []
+
+
+def active_tags(state: dict) -> list[str]:
+    """当前版标签（没有快照 ⇒ 空表）。tags_json / asset_tags 都由它派生。"""
+    active = str(state.get("active") or "")
+    snap = next((s for s in state.get("snapshots") or [] if str(s.get("id")) == active), None)
+    return [str(t) for t in (snap or {}).get("tags") or [] if str(t).strip()]
+
+
+def snapshot_append(state: dict, tags: list[str], *, model: str = "",
+                    label: str = "", keep_active: bool = False) -> tuple[dict, dict]:
+    """追加一版 → (新 state, 新快照)。默认新版即当前；旧版保留可切回。
+
+    `keep_active=True` 且已有当前版 ⇒ 新版只入库**并存**、当前版保持生效（2026-11-18
+    批量打标「新建快照并存」：双模型对比期旧标签不被新跑顶掉）；没有可保留的当前版
+    （首次打标）时新版照常成为当前——否则 state 的标签会落空。
+    """
+    clean = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
+    snap = {"id": uuid.uuid4().hex[:12], "tags": clean, "model": model,
+            "label": label or "", "at": int(time.time())}
+    prior = str(state.get("active") or "")
+    active = prior if (keep_active and prior) else snap["id"]
+    return {"snapshots": [*(state.get("snapshots") or []), snap], "active": active}, snap
+
+
+def snapshot_activate(state: dict, snapshot_id: str) -> dict | None:
+    """切到某一版；版本不存在返回 None。"""
+    target = str(snapshot_id)
+    if not any(str(s.get("id")) == target for s in state.get("snapshots") or []):
+        return None
+    return {"snapshots": list(state.get("snapshots") or []), "active": target}
+
+
+def snapshot_remove(state: dict, snapshot_id: str) -> dict | None:
+    """删一版；删的是当前版则回退到最后一版（全删则当前版为空）。版本不存在返回 None。"""
+    target = str(snapshot_id)
+    snaps = list(state.get("snapshots") or [])
+    remaining = [s for s in snaps if str(s.get("id")) != target]
+    if len(remaining) == len(snaps):
+        return None
+    active = str(state.get("active") or "")
+    if active == target:
+        active = str(remaining[-1].get("id")) if remaining else ""
+    return {"snapshots": remaining, "active": active}
+
+
+def ids_tagged_with(ids: list[str], model: str) -> list[str]:
+    """ids 里已存在「同一 model 快照」的资产 id（同方式打过标，任意版本算数）。
+
+    asset_tag_state 主表是唯一真源；无行/无快照/查询 model 为空 ⇒ 不算——空 model
+    无法与历史快照可靠对齐，宁可多打一版也不误跳过。按入参顺序返回。
+    """
+    want = str(model or "").strip()
+    if not ids or not want:
+        return []
+    clean = list(dict.fromkeys(str(i) for i in ids if str(i)))
+    conn = get_connection()
+    try:
+        rows: list = []
+        for chunk in _chunked(clean):   # 分片：整批预检可达上万 id（SQLite IN 参数上限）
+            rows.extend(conn.execute(
+                f"select asset_id, snapshots_json from asset_tag_state"
+                f" where asset_id in ({_placeholders(chunk)})", chunk).fetchall())
+    finally:
+        conn.close()
+    tagged = {
+        str(r["asset_id"]) for r in rows
+        if any(str(s.get("model") or "") == want for s in _snapshot_list(r["snapshots_json"]))
+    }
+    return [str(i) for i in ids if str(i) in tagged]
+
+
+def tag_state(asset_id: str) -> dict | None:
+    """取标签版本状态。**资产行不存在返回 None**——调用方据此回退向量库旧路径。"""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "select s.snapshots_json, s.active from assets a"
+            " left join asset_tag_state s on s.asset_id = a.id where a.id = ?",
+            (asset_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {"snapshots": _snapshot_list(row["snapshots_json"]),
+            "active": str(row["active"] or "")}
+
+
+def write_tag_state(asset_id: str, state: dict) -> bool:
+    """写快照列表 + 当前版，并把当前版标签同步进 tags_json / asset_tags（同一事务）。"""
+    snaps = list(state.get("snapshots") or [])
+    active = str(state.get("active") or "")
+    tags = active_tags(state)
+
+    def _op(conn):
+        try:
+            with conn:
+                row = conn.execute("select repo_id from assets where id = ?", (asset_id,)).fetchone()
+                if row is None:
+                    return False
+                conn.execute(
+                    "insert into asset_tag_state (asset_id, snapshots_json, active)"
+                    " values (?,?,?) on conflict(asset_id) do update set"
+                    " snapshots_json=excluded.snapshots_json, active=excluded.active",
+                    (asset_id, json.dumps(snaps, ensure_ascii=False), active),
+                )
+                conn.execute("update assets set tags_json = ? where id = ?",
+                             (json.dumps(tags, ensure_ascii=False), asset_id))
+                conn.execute("delete from asset_tags where asset_id = ?", (asset_id,))
+                conn.executemany(
+                    "insert or ignore into asset_tags (asset_id, tag, repo_id) values (?,?,?)",
+                    [(asset_id, t, row["repo_id"]) for t in tags],
+                )
+            return True
         finally:
             conn.close()
     return bool(write_with_retry(_op))
 
 
-def delete_rows(ids: list[str]) -> int:
-    """硬删（prune/dedup 对账用——破损记录不进回收站）。"""
+def migrate_tag_state(asset_id: str, snapshots: list[dict], active: str) -> bool:
+    """存量迁移：把向量库里的历史快照搬进主表（**只在主表还没有版本行时写**）。
+
+    幂等且不覆盖：主表一旦有版本行就是真源，迁移不得把用户新打的标签盖掉。
+    标签不跟着改——当前版标签早已由 `_sync_asset_tags` 同步过。
+    """
+    if not snapshots:
+        return False
+    conn = get_connection()
+    try:
+        with conn:
+            row = conn.execute("select 1 from assets where id = ?", (asset_id,)).fetchone()
+            if row is None:
+                return False
+            cur = conn.execute(
+                "insert or ignore into asset_tag_state (asset_id, snapshots_json, active)"
+                " values (?,?,?)",
+                (asset_id, json.dumps(snapshots, ensure_ascii=False), str(active or "")),
+            )
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ─────────────── 字段版本（提示词/视觉描述/GBC 场景图，2026-11-18） ───────────────
+# 与标签快照同构的版本真源（asset_field_state 表）。activate/remove 语义与载荷形状
+# 无关，直接复用 snapshot_activate / snapshot_remove；只有「建版」因载荷是任意 JSON
+# 单独实现。铁律：**字段值必须跟当前版走**——写版本行与写 assets 列在同一事务
+# （write_field_state），gbc_scene 的值在 asset_gbc 侧表由 gbc_store.restore 还原。
+
+def field_snapshot_append(state: dict, value, *, model: str = "",
+                          label: str = "", keep_active: bool = False) -> tuple[dict, dict]:
+    """追加一版字段快照 → (新 state, 新快照)。默认新版即当前；旧版保留可切回。
+
+    value 是任意 JSON 载荷（prompt/description 为字符串，gbc_scene 为 asset_gbc
+    整行快照 dict）。keep_active 语义与 snapshot_append 一致：新版只入库并存、
+    当前版保持生效；没有可保留的当前版时新版照常成为当前。
+    """
+    snap = {"id": uuid.uuid4().hex[:12], "value": value, "model": model,
+            "label": label or "", "at": int(time.time())}
+    prior = str(state.get("active") or "")
+    active = prior if (keep_active and prior) else snap["id"]
+    return {"snapshots": [*(state.get("snapshots") or []), snap], "active": active}, snap
+
+
+def field_active_value(state: dict):
+    """当前版载荷（没有当前版/版本不存在 ⇒ None）。字段当前值由它派生。"""
+    active = str(state.get("active") or "")
+    snap = next((s for s in state.get("snapshots") or [] if str(s.get("id")) == active), None)
+    return (snap or {}).get("value")
+
+
+def field_state(asset_id: str, field: str) -> dict | None:
+    """取字段版本状态。**资产行不存在返回 None**（与 tag_state 同规）；无版本行是空态。"""
+    conn = get_connection()
+    try:
+        return _read_field_state(conn, asset_id, field)
+    finally:
+        conn.close()
+
+
+def _read_field_state(conn, asset_id: str, field: str) -> dict | None:
+    """field_state 的事务体（供 replace_asset 等已持事务的写点在同一事务里复用）。"""
+    row = conn.execute(
+        "select s.snapshots_json, s.active from assets a"
+        " left join asset_field_state s on s.asset_id = a.id and s.field = ?"
+        " where a.id = ?",
+        (field, asset_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"snapshots": _snapshot_list(row["snapshots_json"]),
+            "active": str(row["active"] or "")}
+
+
+def write_field_state_op(conn, asset_id: str, field: str, state: dict) -> None:
+    """版本行 upsert 的事务体（供 replace_asset / gbc_store.save 等已持事务的写点在同一事务里复用）。"""
+    conn.execute(
+        "insert into asset_field_state (asset_id, field, snapshots_json, active)"
+        " values (?,?,?,?) on conflict(asset_id, field) do update set"
+        " snapshots_json=excluded.snapshots_json, active=excluded.active",
+        (asset_id, field,
+         json.dumps(list(state.get("snapshots") or []), ensure_ascii=False),
+         str(state.get("active") or "")),
+    )
+
+
+def write_field_state(asset_id: str, field: str, state: dict, *,
+                      description: str | None = None,
+                      prompt: str | None = None) -> int | None:
+    """写字段版本行，并在**同一事务**里让字段值跟当前版走。
+
+    description/prompt 非 None ⇒ 同时写 assets 对应列并抬 revised_at（这两个字段
+    进嵌入文本，必须作废在途嵌入的条件盖戳，语义同 sync_description）；返回所用
+    版本戳（供投影路径带戳条件盖）。gbc_scene 的值在 asset_gbc 侧表，由调用方
+    （gbc_store.restore）自行还原。资产行不存在返回 None。
+    """
+    stamp = _now_ms()
+
+    def _op(conn):
+        try:
+            with conn:
+                row = conn.execute("select 1 from assets where id = ?", (asset_id,)).fetchone()
+                if row is None:
+                    return False
+                write_field_state_op(conn, asset_id, field, state)
+                if description is not None:
+                    conn.execute(
+                        "update assets set description = ?, revised_at = ? where id = ?",
+                        (description, stamp, asset_id),
+                    )
+                if prompt is not None:
+                    conn.execute(
+                        "update assets set prompt = ?, revised_at = ? where id = ?",
+                        (prompt, stamp, asset_id),
+                    )
+            return True
+        finally:
+            conn.close()
+    return stamp if write_with_retry(_op) else None
+
+
+# ─────────────────── 语义索引游标（2026-11-17） ───────────────────
+# 向量库是可重建的派生索引：待补状态记在主表，重启/失败都不丢（旧版内存队列丢过 961 张）。
+
+def mark_unindexed(doc_ids: list[str]) -> int:
+    """标记待补向量（复活 / 投影失败），同语句抬版本戳作废在途嵌入的盖戳。"""
+    ids = [i for i in dict.fromkeys(doc_ids) if i]
     if not ids:
         return 0
     conn = get_connection()
     try:
         with conn:
-            conn.execute(f"delete from assets where id in ({_placeholders(ids)})", ids)
-            conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(ids)})", ids)
-            conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(ids)})", ids)
-            # 组成员随资产一起清：留着悬空 asset_id 会让组角标虚高（2026-11-16）
-            conn.execute(
-                f"delete from asset_group_items where asset_id in ({_placeholders(ids)})", ids)
+            cur = conn.execute(
+                f"update assets set indexed_at = 0, revised_at = ? "
+                f"where id in ({_placeholders(ids)})",
+                [_now_ms(), *ids])
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def mark_indexed(stamps: list[tuple[str, int]]) -> int:
+    """条件盖戳「向量已就位」：仅当行 revised_at 仍等于取货时戳（嵌入成功 / 对账已有 doc）。
+
+    取货→嵌入完成的窗口内行被覆盖导入/复活/改描述 ⇒ revised_at 已被抬走，本行盖不上、
+    indexed_at 保持 0 ⇒ 下一轮按主表新内容重嵌。无条件盖戳会把在途旧向量钉成
+    「已索引」且永不再补（2026-11-18 修，回归在 test_asset_truth_source.py）。
+    返回实际盖上的行数。
+    """
+    pairs = [(str(i), int(t or 0)) for i, t in stamps if str(i)]
+    if not pairs:
+        return 0
+    conn = get_connection()
+    marked = 0
+    try:
+        with conn:
+            for doc_id, revised_at in pairs:
+                marked += conn.execute(
+                    "update assets set indexed_at = ? where id = ? and revised_at = ?",
+                    (_now_ms(), doc_id, revised_at),
+                ).rowcount
+        return marked
+    finally:
+        conn.close()
+
+
+def index_stamps(doc_ids: list[str]) -> dict[str, int]:
+    """行的当前版本戳（无行按 0）。条件盖戳的取货口：先取戳 → 写内容 → 带戳条件盖。"""
+    ids = [i for i in dict.fromkeys(doc_ids) if i]
+    out = {i: 0 for i in ids}
+    if not ids:
+        return out
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"select id, revised_at from assets where id in ({_placeholders(ids)})", ids
+        ).fetchall()
+        for row in rows:
+            out[str(row["id"])] = int(row["revised_at"] or 0)
+        return out
+    finally:
+        conn.close()
+
+
+def count_unindexed() -> int:
+    """待补索引的存活行数（启动自愈判缺口用）。"""
+    conn = get_connection()
+    try:
+        return int(conn.execute(
+            "select count(*) from assets where deleted_at is null and indexed_at = 0"
+        ).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def pending_index_rows(limit: int) -> list[dict]:
+    """取一批待补索引的存活行（新图优先）。回收站行不补——语义检索不该命中它们。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "select * from assets where deleted_at is null and indexed_at = 0"
+            " order by created_at desc limit ?", (max(1, int(limit)),)
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def unindexed_ids() -> list[dict]:
+    """全部待补索引行的 {id, repo_id, revised_at}（存在性对账用：只取三列，不搬正文）。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "select id, repo_id, revised_at "
+            "from assets where deleted_at is null and indexed_at = 0"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def delete_rows(ids: list[str]) -> int:
+    """硬删（prune/dedup 对账用——破损记录不进回收站）。分片删：id 数可上万。"""
+    if not ids:
+        return 0
+    conn = get_connection()
+    try:
+        with conn:
+            for chunk in _chunked([str(i) for i in ids if str(i)]):
+                conn.execute(f"delete from assets where id in ({_placeholders(chunk)})", chunk)
+                conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(chunk)})", chunk)
+                conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(chunk)})", chunk)
+                conn.execute(
+                    f"delete from asset_tag_state where asset_id in ({_placeholders(chunk)})", chunk)
+                # 组成员随资产一起清：留着悬空 asset_id 会让组角标虚高（2026-11-16）
+                conn.execute(
+                    f"delete from asset_group_items where asset_id in ({_placeholders(chunk)})", chunk)
         return len(ids)
     finally:
         conn.close()
@@ -349,12 +849,14 @@ def clear_trash(repo_ids: list[str]) -> int:
             args = list(repo_ids)
         ids = [r["id"] for r in conn.execute(f"select id from assets where {where}", args)]
         with conn:
-            if ids:
-                conn.execute(f"delete from assets where id in ({_placeholders(ids)})", ids)
-                conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(ids)})", ids)
-                conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(ids)})", ids)
+            for chunk in _chunked(ids):   # 分片：回收站全清可达上万 id（SQLite IN 参数上限）
+                conn.execute(f"delete from assets where id in ({_placeholders(chunk)})", chunk)
+                conn.execute(f"delete from asset_tags where asset_id in ({_placeholders(chunk)})", chunk)
+                conn.execute(f"delete from asset_gbc where asset_id in ({_placeholders(chunk)})", chunk)
                 conn.execute(
-                    f"delete from asset_group_items where asset_id in ({_placeholders(ids)})", ids)
+                    f"delete from asset_tag_state where asset_id in ({_placeholders(chunk)})", chunk)
+                conn.execute(
+                    f"delete from asset_group_items where asset_id in ({_placeholders(chunk)})", chunk)
         return len(ids)
     finally:
         conn.close()
@@ -394,6 +896,50 @@ def _group_clause(group_id: str = "", ungrouped: bool = False,
     if ungrouped:
         return f"{prefix}id not in (select asset_id from asset_group_items)", []
     return "", []
+
+
+def attach_group_paths(items: list[dict]) -> None:
+    """就地给资产行附加 `group_id` / `group_path`（根→叶组名数组，如 ["炼丹素材","厚涂精致"]）。
+
+    2026-11-18 首页「最近资产」合同：来源标签与点击落点以**组优先**——用户按组组织素材，
+    图片虽落在某仓库/作品文件夹，展示与跳转都该认组（未归组才回落仓库·作品）。
+    一资产至多一组（asset_group_items 以 asset_id 为冲突目标）；孤儿组引用（组已删）跳过；
+    parent_id 链带深度上限防环。查询按页批量（两组小表），不改变行的既有键。
+    """
+    ids = [str(it.get("id") or "") for it in items if it.get("id")]
+    if not ids:
+        return
+    conn = get_connection()
+    try:
+        memberships: dict = {}
+        for chunk in _chunked(list(dict.fromkeys(ids))):   # 分片：limit=0 全量路径可上万
+            memberships.update(conn.execute(
+                f"select asset_id, group_id from asset_group_items"
+                f" where asset_id in ({_placeholders(chunk)})", chunk,
+            ).fetchall())
+        if not memberships:
+            return
+        groups = {
+            row["id"]: {"name": row["name"] or "", "parent_id": row["parent_id"] or ""}
+            for row in conn.execute("select id, name, parent_id from asset_groups")
+        }
+        for it in items:
+            gid = memberships.get(it["id"])
+            if not gid or gid not in groups:
+                continue
+            path: list[str] = []
+            cur: str | None = gid
+            for _ in range(16):  # 深度上限=防环；组树正常远浅于 16
+                node = groups.get(cur or "")
+                if not node:
+                    break
+                path.append(node["name"])
+                cur = node["parent_id"] or None
+            path.reverse()
+            it["group_id"] = gid
+            it["group_path"] = path
+    finally:
+        conn.close()
 
 
 def list_assets(repo_ids: list[str] | None, *, limit: int = 0, before_ts: int = 0,
@@ -680,11 +1226,13 @@ def list_groups() -> list[dict]:
 
     `parent_id` 空＝顶层组；非空＝组中组（父组 id）。成员的计数/封面只算直属，
     子树折叠由前端按 parent_id 做（与仓库父子口径一致）。
+    `repo_ids`＝直属成员所在仓库（去重、按组内最早成员排序，只算未软删）：
+    供导入选组时解析物理存放仓库，优先存回组里已有图所在的仓库。
     """
     conn = get_connection()
     try:
         groups = [dict(row) for row in conn.execute(
-            "select id, name, parent_id, created_at from asset_groups "
+            "select id, name, parent_id, repo_id, created_at from asset_groups "
             "order by created_at desc, name asc")]
         counts = {
             row["group_id"]: int(row["n"])
@@ -706,6 +1254,17 @@ def list_groups() -> list[dict]:
                ) where rn = 1"""
         ):
             latest[row["gid"]] = row
+        # 成员所在仓库（去重、按组内最早成员排序）：导入选组时据此解析物理存放仓库，
+        # 避免「组的图在 A 仓库、却按最近使用存进 B 仓库」堆出跨仓库重复副本。
+        repos_by_group: dict[str, list[str]] = {}
+        for row in conn.execute(
+            """select i.group_id as group_id, a.repo_id as repo_id
+               from asset_group_items i join assets a on a.id = i.asset_id
+               where a.deleted_at is null and a.repo_id <> ''
+               group by i.group_id, a.repo_id
+               order by i.group_id, min(a.created_at)"""
+        ):
+            repos_by_group.setdefault(row["group_id"], []).append(row["repo_id"])
     finally:
         conn.close()
     out: list[dict] = []
@@ -715,8 +1274,10 @@ def list_groups() -> list[dict]:
             "id": group["id"],
             "name": group["name"],
             "parent_id": group["parent_id"] or "",
+            "repo_id": group["repo_id"] or "",
             "created_at": int(group["created_at"] or 0),
             "count": counts.get(group["id"], 0),
+            "repo_ids": repos_by_group.get(group["id"], []),
             "latest": ({
                 "url": row["image_url"],
                 "thumbUrl": _fresh_thumb_url(row["thumb_url"], row["image_url"]),
@@ -727,30 +1288,35 @@ def list_groups() -> list[dict]:
     return out
 
 
-def group_name_taken(name: str, parent_id: str = "", exclude_id: str = "") -> bool:
-    """同父级下同名组判定（大小写不敏感；重命名时排除自身）。
+def group_name_taken(name: str, parent_id: str = "", exclude_id: str = "",
+                     repo_id: str = "") -> bool:
+    """同父级、同归属仓库下同名组判定（大小写不敏感；重命名时排除自身）。
 
     组中组同名只看兄弟层（与仓库文件夹一致）：A/喜欢 与 B/喜欢 可共存。
+    顶层组按归属仓库分区（2026-11-25）：anima/素材 与 作品B/素材 是两组、互不冲突；
+    `repo_id` 空＝根目录的全局组，同样只与同为空者比较。
     """
     conn = get_connection()
     try:
         row = conn.execute(
             "select id from asset_groups "
-            "where lower(name) = lower(?) and parent_id = ? and id <> ?",
-            (name, parent_id or "", exclude_id),
+            "where lower(name) = lower(?) and parent_id = ? and repo_id = ? and id <> ?",
+            (name, parent_id or "", repo_id or "", exclude_id),
         ).fetchone()
         return row is not None
     finally:
         conn.close()
 
 
-def insert_group(group_id: str, name: str, created_at: int, parent_id: str = "") -> None:
+def insert_group(group_id: str, name: str, created_at: int, parent_id: str = "",
+                 repo_id: str = "") -> None:
     conn = get_connection()
     try:
         with conn:
             conn.execute(
-                "insert into asset_groups (id, name, parent_id, created_at) values (?,?,?,?)",
-                (group_id, name, parent_id or "", int(created_at)),
+                "insert into asset_groups (id, name, parent_id, repo_id, created_at) "
+                "values (?,?,?,?,?)",
+                (group_id, name, parent_id or "", repo_id or "", int(created_at)),
             )
     finally:
         conn.close()

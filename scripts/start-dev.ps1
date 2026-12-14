@@ -52,25 +52,48 @@ function Get-BackendSupervisorPids {
     ForEach-Object { [int]$_.ProcessId }
 }
 
+function Test-ProcessAlive([int]$ProcessId) {
+  if (-not $ProcessId -or $ProcessId -le 0) { return $false }
+  return $null -ne (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)
+}
+
 function Stop-DevBackend {
   $pids = Get-BackendSupervisorPids
   foreach ($p in $pids) {
     Write-Host "停止后端进程树 pid=$p"
     Stop-ProcessTree $p
   }
-  # 端口残留兜底（孤儿 worker / 不可见属主）：按监听属主连树补杀，直到释放或超时
-  $deadline = (Get-Date).AddSeconds(10)
+  # 端口残留兜底（孤儿 worker / 不可见属主）：按监听属主连树补杀，直到释放或超时。
+  # 2026-11-29 强化：真实踩到过「PID 在 tasklist 里查不到、端口却仍 LISTENING」
+  # 的幽灵态（强杀时恰有活跃连接，socket 句柄未回收）。那种情况补杀永远无效，
+  # 旧实现只会空转到 10 秒后报错。这里先分辨「进程还在」与「进程已死」：
+  #   - 还活着 ⇒ 继续补杀；
+  #   - 已死   ⇒ 不再徒劳杀进程，改为等系统回收句柄（最多 20 秒）。
+  $sawGhost = $false
+  $deadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $deadline -and (Test-PortOpen 8010)) {
     $owner = (Get-NetTCPConnection -LocalPort 8010 -State Listen -ErrorAction SilentlyContinue |
       Select-Object -First 1).OwningProcess
     if (-not $owner) { break }
+    if (-not (Test-ProcessAlive ([int]$owner))) {
+      if (-not $sawGhost) {
+        Write-Host "端口 8010 的属主 pid=$owner 已不存在（幽灵监听），等待系统回收句柄…" -ForegroundColor Yellow
+        $sawGhost = $true
+      }
+      Start-Sleep -Milliseconds 1000
+      continue
+    }
     Write-Host "端口 8010 仍被 pid=$owner 占用，按属主进程树补杀…"
     Stop-ProcessTree ([int]$owner)
     Start-Sleep -Milliseconds 500
   }
   if (Test-PortOpen 8010) {
-    Write-Host "[ERROR] 端口 8010 被幽灵监听占用（属主进程不可见且杀不掉），" -ForegroundColor Red
-    Write-Host "为避免旧代码继续服务，本次不启动。请重启机器或手动排查后重试。" -ForegroundColor Red
+    Write-Host "[ERROR] 端口 8010 仍被占用（约 30 秒仍未释放）。" -ForegroundColor Red
+    if ($sawGhost) {
+      Write-Host "  这是「进程已退出、系统尚未回收端口」的残留态，通常重启电脑可彻底释放。" -ForegroundColor Yellow
+    }
+    Write-Host "  可运行 scripts\release-port.ps1 -Port 8010 做一次诊断与尽力清理；" -ForegroundColor Yellow
+    Write-Host "  或在设置里换一个端口（如 8011）后重试。" -ForegroundColor Yellow
     return $false
   }
   return $true

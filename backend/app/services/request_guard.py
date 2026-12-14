@@ -23,6 +23,15 @@
 - allow_remote=True（LAF_ALLOW_REMOTE=1）时全部闸跳过：远端模式是显式自担风险的
   逃生门，语义保持「全放开」，不做半吊子鉴权。
 
+第四道闸（2026-11-29 审计 P3）：**跨站顶级导航打 /api/***。顶级导航（链接/脚本跳转）
+不带 Origin——前两道闸对它失明，而 Sec-Fetch-* 头浏览器必带（Chromium 76+/Firefox 90+
+/Safari 16.4+）。恶意页面 `location.href` 到含密钥的导出端点＝把密钥 zip drive-by 下载进
+用户下载目录（跨源读不到内容，但落盘本身就是未登记的残留面）。只拦
+`Sec-Fetch-Mode: navigate` × `Sec-Fetch-Site: cross-site` × `/api/*` 的交集：
+应用页自身导航是 same-origin、壳层 boot 导航落在 "/"（非 /api）、vite dev 打 API 走
+fetch（mode=cors）都不受影响；不发 Sec-Fetch-* 的老浏览器回退到既有残留边界（与
+「Origin 缺失＝放行」同口径，属纵深防御不是完备闸）。
+
 残留边界（有意接受）：本机恶意进程可直接调 API——单机无鉴权设计的固有边界；
 本闸只拒绝「声称来自非本机的浏览器请求」，不给 API 加身份认证。
 """
@@ -37,6 +46,7 @@ _TOOL_HOSTS = {"testserver"}
 _CLIENT_ONLY_DETAIL = "仅允许本机访问（如需局域网访问请设 LAF_ALLOW_REMOTE=1）"
 _ORIGIN_DETAIL = "请求 Origin 非本机来源，已拒绝（跨站请求防护）"
 _HOST_DETAIL = "请求 Host 非本机，已拒绝（DNS rebinding 防护）"
+_NAV_DETAIL = "跨站导航请求 API 已拒绝（drive-by 下载防护）"
 
 
 def _host_of(value: str) -> str:
@@ -93,11 +103,15 @@ def inbound_verdict(
     origin: str,
     host_header: str,
     allow_remote: bool,
+    path: str = "",
+    sec_fetch_site: str = "",
+    sec_fetch_mode: str = "",
 ) -> str | None:
-    """入站请求三道闸的统一裁决：放行返回 None，否则返回 403 的 detail 文案。
+    """入站请求四道闸的统一裁决：放行返回 None，否则返回 403 的 detail 文案。
 
     client_host 门（TCP 对端）保持 main 原实现的逐字节语义，包括
-    「非 IP 字符串回落 localhost/空串」的兼容分支。
+    「非 IP 字符串回落 localhost/空串」的兼容分支。path 与 Sec-Fetch-* 只服务
+    第四道闸（跨站导航），缺省空串＝不启用（旧调用方与单测零改动）。
     """
     if allow_remote:
         return None
@@ -111,4 +125,7 @@ def inbound_verdict(
         return _ORIGIN_DETAIL
     if not host_allowed(host_header):
         return _HOST_DETAIL
+    if (path.startswith("/api") and sec_fetch_mode == "navigate"
+            and sec_fetch_site == "cross-site"):
+        return _NAV_DETAIL
     return None

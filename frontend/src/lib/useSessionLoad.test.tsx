@@ -44,6 +44,7 @@ vi.stubGlobal("localStorage", new MemoryStorage());
 import type { ChatMessage } from "../types/chat";
 import { clearHomeDraft, writeHomeDraft } from "./homeDraft";
 import { useSessionLoad, type SessionLoadDeps } from "./useSessionLoad";
+import { rememberPlanTask, resetPlanTasksForTests } from "./workflowPlanTaskRegistry";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -73,6 +74,8 @@ const H = vi.hoisted(() => ({
   failures: [] as unknown[],
   /** 在途生图任务（喂给 `workflowRuntime.list()`） */
   pending: [] as unknown[],
+  /** 编排后台任务状态（2026-11-29）：running=切页面回来任务还活着 */
+  planTask: { mode: "throw" as "throw" | "ok", status: "running" as "running" | "done" | "failed" },
 }));
 
 vi.mock("../api/ai", async (importOriginal) => {
@@ -103,6 +106,13 @@ vi.mock("../api/ai", async (importOriginal) => {
     reportIllustrationFailure: async (arg: unknown) => {
       H.calls.push("reportIllustrationFailure");
       H.failures.push(arg);
+    },
+    // 编排后台任务状态（2026-11-29）：默认「查不到」，与旧行为（一律判中断）一致；
+    // 需要验证「切页面不中断」的用例把它设成 running。
+    fetchWorkflowPortsTask: async (taskId: string) => {
+      H.calls.push(`fetchWorkflowPortsTask:${taskId}`);
+      if (H.planTask.mode === "throw") throw new Error("task-404");
+      return { task_id: taskId, status: H.planTask.status, plan: null, error: "" };
     },
   };
 });
@@ -264,6 +274,8 @@ beforeEach(() => {
   H.saved = [];
   H.failures = [];
   H.pending = [];
+  H.planTask = { mode: "throw", status: "running" };
+  resetPlanTasksForTests();
   clearHomeDraft();
   localStorage.clear();
 });
@@ -333,6 +345,66 @@ describe("行为网：三级兜底（本地 → 后端快照 → langgraph 历�
     expect(actualSource(finalMessages())).toBe("local");
     expect(H.calls.filter((c) => c.startsWith("fetchHistory"))).toEqual([]);
     expect(d.loadedRef.current).toBe(true);
+    await h.unmount();
+  });
+
+  it("快照中的编排占位没有在途请求 ⇒ 恢复为中断终态并回写，不再永久转圈", async () => {
+    H.snapshot = {
+      mode: "ok",
+      items: [{ id: "planning", role: "assistant", text: "正在编排工作流输入口…" }],
+    };
+    const d = makeDeps();
+    const h = await mount(d.deps);
+    await flush();
+    expect(finalMessages()[0].text).toContain("编排已中断");
+    expect(finalMessages()[0].text).toContain("重新发送");
+    expect(H.calls.filter((c) => c.startsWith("saveSnapshot"))).toHaveLength(1);
+    expect(H.saved[0]).toEqual(finalMessages());
+    await h.unmount();
+  });
+
+  // ── 2026-11-29：切页面回来**不该**判中断（用户报的缺陷）─────────────
+  it("后台编排仍在跑 ⇒ 切页面回来保持「正在编排」，不谎称已中断", async () => {
+    // 这是那次缺陷的正面回归：用户只是切了个标签页，请求还在后端跑，
+    // 旧实现却在每次会话加载时无条件改写成「编排已中断」。
+    rememberPlanTask("planning", "task-alive");
+    H.planTask = { mode: "ok", status: "running" };
+    H.snapshot = {
+      mode: "ok",
+      items: [{ id: "planning", role: "assistant", text: "正在编排工作流输入口…" }],
+    };
+    const d = makeDeps();
+    const h = await mount(d.deps);
+    await flush();
+    expect(finalMessages()[0].text).toBe("正在编排工作流输入口…");
+    expect(finalMessages()[0].text).not.toContain("编排已中断");
+    await h.unmount();
+  });
+
+  it("后台编排查不到（进程重启/超龄）⇒ 才如实标成已中断", async () => {
+    rememberPlanTask("planning", "task-dead");
+    H.planTask = { mode: "throw", status: "running" };  // 404 = 任务不存在
+    H.snapshot = {
+      mode: "ok",
+      items: [{ id: "planning", role: "assistant", text: "正在编排工作流输入口…" }],
+    };
+    const d = makeDeps();
+    const h = await mount(d.deps);
+    await flush();
+    expect(finalMessages()[0].text).toContain("编排已中断");
+    await h.unmount();
+  });
+
+  it("本地缓存中的编排占位在快照不可用时也恢复为中断终态", async () => {
+    localStorage.setItem("laf_chat_r1", JSON.stringify([
+      { id: "planning", role: "assistant", text: "正在编排工作流输入口…" },
+    ]));
+    H.snapshot = { mode: "throw", items: [] };
+    const d = makeDeps();
+    const h = await mount(d.deps);
+    await flush();
+    expect(finalMessages()[0].id).toBe("planning");
+    expect(finalMessages()[0].text).toContain("编排已中断");
     await h.unmount();
   });
 
@@ -504,6 +576,22 @@ describe("行为网：切回竞态短轮询（maybeStartBgPoll）", () => {
     const seen = polls();
     await advance(2500 * 8);
     expect(polls()).toBe(seen);               // 已稳定，不再轮询
+    await h.unmount();
+  });
+
+  it("后台增长快照中的编排占位也恢复为中断终态并回写", async () => {
+    H.recoverable = true;
+    H.agentRunning = false;
+    H.snapshotSeq = [
+      { mode: "ok", items: [] },
+      { mode: "ok", items: [{ id: "planning", role: "assistant", text: "正在编排工作流输入口…" }] },
+    ];
+    const d = makeDeps();
+    const h = await mount(d.deps);
+    await flush();
+    expect(finalMessages()[0].text).toContain("编排已中断");
+    expect(JSON.parse(localStorage.getItem("laf_chat_r1")!)[0].text).toContain("编排已中断");
+    expect(H.saved[0]).toEqual(finalMessages());
     await h.unmount();
   });
 

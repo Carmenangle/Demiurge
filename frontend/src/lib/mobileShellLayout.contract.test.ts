@@ -103,7 +103,8 @@ describe("手机四项反馈合同（2026-10-27）", () => {
 
   it("标题条只在设置打开时才有那个 class（正常顶栏 / 分区顶栏不受影响）", () => {
     expect(app).toContain('className="app-topbar topbar-settings"');
-    expect(app).toContain('<span className="topbar-title">设置</span>');
+    // 2026-11-29 i18n 包裹：标题文案经 t()（形态锁随语言层同步更新，语义不变）
+    expect(app).toContain('<span className="topbar-title">{t("设置")}</span>');
     expect(app).not.toContain('<header className="app-topbar topbar-settings">\n        <span className="topbar-title">创作');
   });
 });
@@ -169,7 +170,8 @@ const LAND_COND = "@media (pointer: coarse) and (hover: none) and (max-height: 5
 
 describe("手机弹层与卡片细节合同（2026-10-28 第③④刀）", () => {
   it("P1-2 下钻页只留一个标题：手机上顶栏不再重复「资产管理 · 角色卡」", () => {
-    expect(app).toContain("{secLabel}{subLabel && !MOBILE_PROFILE ? ` · ${subLabel}` : \"\"}");
+    // 2026-11-29 i18n 包裹：secLabel/subLabel 经 t()（形态锁随语言层同步更新，语义不变）
+    expect(app).toContain("{t(secLabel)}{subLabel && !MOBILE_PROFILE ? ` · ${t(subLabel)}` : \"\"}");
     expect(app).toContain('import { MOBILE_PROFILE } from "./lib/mobileProfile"');
   });
 

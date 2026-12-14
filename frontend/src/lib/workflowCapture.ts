@@ -1,4 +1,4 @@
-import { isLafMessageFromStrict, lockUrl, postToFrame } from "./lafLock";
+import { isLafMessageFromStrict, lockUrl, postToFrame, workflowNodeTypes } from "./lafLock";
 
 export interface WorkflowCaptureResult {
   prompt: unknown | null;
@@ -38,16 +38,21 @@ export function requestFrameMessage<T>({
 }
 
 export function captureWorkflowApiPrompt({
-  workflow, comfyUrl, ops = [],
+  workflow, comfyUrl, ops = [], frameWindow, reuseFrame = false,
 }: {
   workflow: unknown;
   comfyUrl: string;
   ops?: unknown[];
+  frameWindow?: Window | null;
+  reuseFrame?: boolean;
 }): Promise<WorkflowCaptureResult> {
   return new Promise((resolve) => {
-    const frame = document.createElement("iframe");
-    frame.style.cssText = "position:fixed;width:1200px;height:800px;left:-9999px;top:0;border:0;";
-    frame.src = lockUrl(comfyUrl);
+    const frame = frameWindow ? null : document.createElement("iframe");
+    if (frame) {
+      frame.style.cssText = "position:fixed;width:1200px;height:800px;left:-9999px;top:0;border:0;";
+      frame.src = lockUrl(comfyUrl, workflowNodeTypes(workflow));
+    }
+    const targetWindow = () => frameWindow || frame?.contentWindow;
     let settled = false;
     let loadSent = false;
     let retries = 0;
@@ -66,25 +71,25 @@ export function captureWorkflowApiPrompt({
       timers.forEach(clearTimeout);
       timers.clear();
       window.removeEventListener("message", onMessage);
-      frame.remove();
+      frame?.remove();
       resolve({ prompt, workflow: capturedWorkflow, opResults });
     };
     const sendLoad = () => {
       if (loadSent) return;
       loadSent = true;
-      postToFrame(frame.contentWindow, "load", { workflow, exposedIds: [] }, comfyUrl);
+      postToFrame(targetWindow(), "load", { workflow, exposedIds: [] }, comfyUrl);
     };
     const requestPrompt = () =>
-      postToFrame(frame.contentWindow, "request_api_prompt", undefined, comfyUrl);
+      postToFrame(targetWindow(), "request_api_prompt", undefined, comfyUrl);
     const onMessage = (event: MessageEvent) => {
-      if (!isLafMessageFromStrict(event, frame.contentWindow, comfyUrl)) return;
+      if (!isLafMessageFromStrict(event, targetWindow(), comfyUrl)) return;
       const data = event.data;
       if (data.type === "ready") {
         sendLoad();
       } else if (data.type === "loaded") {
         later(() => {
           if (ops.length > 0) {
-            postToFrame(frame.contentWindow, "apply_ops", { ops }, comfyUrl);
+            postToFrame(targetWindow(), "apply_ops", { ops }, comfyUrl);
           } else {
             requestPrompt();
           }
@@ -103,12 +108,19 @@ export function captureWorkflowApiPrompt({
       }
     };
     window.addEventListener("message", onMessage);
-    frame.addEventListener("load", () => {
-      later(() => {
-        if (!loadSent) postToFrame(frame.contentWindow, "ping_ready", undefined, comfyUrl);
-      }, 8000);
-    });
-    document.body.appendChild(frame);
+    if (frameWindow && reuseFrame) {
+      if (ops.length > 0) postToFrame(frameWindow, "apply_ops", { ops }, comfyUrl);
+      else requestPrompt();
+    } else if (frameWindow) {
+      sendLoad();
+    } else if (frame) {
+      frame.addEventListener("load", () => {
+        later(() => {
+          if (!loadSent) postToFrame(targetWindow(), "ping_ready", undefined, comfyUrl);
+        }, 8000);
+      });
+      document.body.appendChild(frame);
+    }
     later(() => finish(null), 30000);
   });
 }

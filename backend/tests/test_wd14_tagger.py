@@ -175,13 +175,14 @@ def test_missing_model_raises_readable_error(tmp_path, monkeypatch):
 
 # ===== 端点契约（直测路由函数） =====
 
-def _gen_item(**over):
+def _put_asset(**over) -> None:
+    """目标条目写进**主表**（2026-11-17 真源下沉）：向量库有没有 doc 都不该影响打标。"""
+    from app.services import asset_store
+
     item = {"id": "gen-1", "repo_id": "repo", "prompt": "p", "description": "",
-            "image_url": "https://cdn/x.png", "tags": ["old_tag"],
-            "templateName": "", "modelName": "", "loraNames": [],
-            "mediaType": "image", "thumbUrl": "", "derivedFrom": [], "created_at": 1}
+            "image_url": "https://cdn/x.png", "tags": ["old_tag"], "created_at": 1}
     item.update(over)
-    return item
+    asset_store.upsert_asset(item)
 
 
 def test_route_merges_wd14_tags_without_touching_existing(monkeypatch, tmp_path):
@@ -189,8 +190,7 @@ def test_route_merges_wd14_tags_without_touching_existing(monkeypatch, tmp_path)
     monkeypatch.setattr(wd14_tagger, "reverse_tags",
                         lambda path, limit=32: ["1girl", "solo", "old_tag"])
     local = _make_image(tmp_path / "000001.png", (10, 20, 30))
-    monkeypatch.setattr(rag_store, "list_generations",
-                        lambda repo_id, cfg: [_gen_item(image_url=f"local-view?path={local}")])
+    _put_asset(image_url=f"local-view?path={local}")
     monkeypatch.setattr(rag_store, "set_doc_tags", lambda *a, **k: True)
     from app.services import thumbnail_store
     monkeypatch.setattr(thumbnail_store, "local_path_of_url",
@@ -213,7 +213,7 @@ def test_route_503_when_model_missing(monkeypatch):
 
 def test_route_404_when_asset_absent(monkeypatch):
     monkeypatch.setattr(wd14_tagger, "model_available", lambda: True)
-    monkeypatch.setattr(rag_store, "list_generations", lambda repo_id, cfg: [])
+    monkeypatch.setattr(rag_store, "generation_row", lambda *a, **k: None)
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as exc:
         rag_router.wd14_tag(rag_router.Wd14TagRequest(id="nope", repo_id="repo"))
@@ -222,8 +222,7 @@ def test_route_404_when_asset_absent(monkeypatch):
 
 def test_route_400_when_not_local_image(monkeypatch):
     monkeypatch.setattr(wd14_tagger, "model_available", lambda: True)
-    monkeypatch.setattr(rag_store, "list_generations",
-                        lambda repo_id, cfg: [_gen_item(image_url="https://cdn/x.png")])
+    _put_asset(image_url="https://cdn/x.png")
     from app.services import thumbnail_store
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda url: None)
     from fastapi import HTTPException

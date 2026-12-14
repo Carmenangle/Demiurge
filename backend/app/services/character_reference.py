@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -92,8 +93,12 @@ def generate_character_reference(
     card: dict, *, prompt: str, template_id: str, url: str, out_dir: Path,
     force: bool = False, negative: str = _DEFAULT_NEGATIVE,
     style_loras: list[dict] | None = None, timeout_s: int = 600, poll_s: int = 3,
+    filename: str = "",
 ) -> CharacterReferenceResult:
-    """生成（或复用）一张角色当前状态参考图。"""
+    """生成（或复用）一张角色当前状态参考图。
+
+    `filename`：自定义输出文件名（只给「服装底图」这类同角色多图共用；缺省按角色名）。
+    """
     name = str(card.get("name") or "").strip()
     scene_key = str(card.get("scene_key") or "").strip()
     identity = card.get("identity") or {}
@@ -116,7 +121,7 @@ def generate_character_reference(
             error=f"定妆底图文件不存在：{base_image}", card=card, state_hash=digest,
         )
 
-    dest = Path(out_dir) / character_reference_filename(name)
+    dest = Path(out_dir) / (filename.strip() or character_reference_filename(name))
     if dest.exists() and not force:
         meta = _cached_meta(dest)
         if meta.get("prompt") == prompt and meta.get("state_hash") == digest:
@@ -261,3 +266,40 @@ def generate_character_references(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8",
     )
     return manifest
+
+
+def generate_wardrobe_image(
+    card: dict, *, character: str, key: str, source_text: str,
+    template_id: str, url: str, out_dir: Path, force: bool = False,
+    negative: str = _DEFAULT_NEGATIVE, style_loras: list[dict] | None = None,
+    timeout_s: int = 600, poll_s: int = 3,
+) -> CharacterReferenceResult:
+    """按「服装**完整态**」生成一张角色底图（从定妆底图图生图派生）。
+
+    用户定案（2026-11-20，逐字）：
+    · 「同套衣服只生成一次」⇒ 键由 `wardrobe_catalog.wardrobe_key` 归并（婚纱/半褪的婚纱 同键）；
+    · 「不是那种剧情里面的破损态、半褪态，是完整态」⇒ 提示词只写「穿好/整齐/全身」；
+    · 「破损之类的靠视频提示词去约束」⇒ 本函数**不接受**剧情状态，也不写进 prompt。
+
+    输出 `<out_dir>/wardrobe/<角色>_<键>.png`；缓存键＝服装文本哈希（换服装才重出，
+    同套不同修饰的剧情文本会命中同一张图 —— 这正是「只生成一次」的落点）。
+    """
+    from app.services import wardrobe_catalog
+
+    prompt = wardrobe_catalog.wardrobe_image_prompt(character, key, source_text)
+    outfit_key = wardrobe_catalog.wardrobe_key(source_text or key) or str(key or "").strip()
+    if not prompt or not outfit_key:
+        return CharacterReferenceResult(
+            name=str(character or ""), scene_key="", status="failed",
+            error="服装描述为空，无法生成完整态底图", card=card,
+        )
+    # 缓存键**只按归并键**（不含原始文本）：`白色婚纱，项圈藏在头纱下` 与 `白色婚纱，半褪到腰`
+    # 必须命中同一张图 —— 这就是「同套衣服只生成一次」。要重出请显式 `force=True`。
+    digest = hashlib.sha1(outfit_key.encode("utf-8")).hexdigest()[:16]
+    return generate_character_reference(
+        {**card, "name": character, "state_hash": digest},
+        prompt=prompt, template_id=template_id, url=url,
+        out_dir=Path(out_dir) / "wardrobe", force=force, negative=negative,
+        style_loras=style_loras, timeout_s=timeout_s, poll_s=poll_s,
+        filename=character_reference_filename(f"{character}_{outfit_key}"),
+    )

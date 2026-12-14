@@ -1,0 +1,240 @@
+ M .gitignore
+ M ARCHITECTURE.md
+ M CONTEXT.md
+ M backend/app/db.py
+ M backend/app/generated/capability_manifest.json
+ M backend/app/generated/wire_contracts.py
+ M backend/app/main.py
+ M backend/app/routers/ai_agent.py
+ M backend/app/routers/ai_text.py
+ M backend/app/routers/mcp.py
+ M backend/app/routers/node_manager.py
+ M backend/app/routers/plans.py
+ M backend/app/routers/rag.py
+ M backend/app/routers/skills.py
+ M backend/app/routers/workflows.py
+ M backend/app/schemas/ai_provider.py
+ M backend/app/services/agency_illustration_actors.py
+ M backend/app/services/agency_scene_comfy.py
+ M backend/app/services/agency_scene_state.py
+ M backend/app/services/agent_contracts.py
+ M backend/app/services/agent_fabric.py
+ M backend/app/services/agent_graph_plan.py
+ M backend/app/services/agent_graph_supervisor.py
+ M backend/app/services/agent_request_context.py
+ M backend/app/services/ai_provider_service.py
+ M backend/app/services/asset_import.py
+ M backend/app/services/asset_index_queue.py
+ M backend/app/services/asset_library.py
+ M backend/app/services/asset_store.py
+ M backend/app/services/capability_handlers.py
+ M backend/app/services/capability_registry.py
+ M backend/app/services/character_reference.py
+ M backend/app/services/character_state.py
+ M backend/app/services/character_state_card.py
+ M backend/app/services/chat_snapshot.py
+ M backend/app/services/fabric_loop.py
+ M backend/app/services/gbc_store.py
+ M backend/app/services/gbc_tagger.py
+ M backend/app/services/generation_store.py
+ M backend/app/services/image_prompt_profile_templates.py
+ M backend/app/services/image_prompt_profiles/__init__.py
+ M backend/app/services/image_prompt_profiles/_base.py
+ M backend/app/services/image_prompt_profiles/_render.py
+ M backend/app/services/image_prompt_profiles/anima.py
+ M backend/app/services/image_prompt_profiles/natural.py
+ M backend/app/services/mcp_client.py
+ M backend/app/services/moss_layout.py
+ M backend/app/services/node_update.py
+ M backend/app/services/plan_tasks.py
+ M backend/app/services/preset_store.py
+ M backend/app/services/prompt_clean.py
+ M backend/app/services/rag_store.py
+ M backend/app/services/repo_meta.py
+ M backend/app/services/roleplay_turn.py
+ M backend/app/services/scene_illustration.py
+ M backend/app/services/shot_plan.py
+ M backend/app/services/shot_reliability.py
+ M backend/app/services/skills_store.py
+ M backend/app/services/smithery_client.py
+ M backend/app/services/video_prompt.py
+ M backend/app/services/vlm_batch.py
+ M backend/app/services/web_search.py
+ M backend/app/services/workflow_builder.py
+ M backend/app/services/workflow_submission.py
+ M backend/mypy_files.txt
+ M backend/requirements.txt
+ M backend/scripts/probe_shot_plan.py
+ M backend/tests/conftest.py
+ M backend/tests/test_agency_writeback_seams.py
+ M backend/tests/test_agent_dispatch.py
+ M backend/tests/test_asset_import.py
+ M backend/tests/test_asset_store.py
+ M backend/tests/test_character_state_card.py
+ M backend/tests/test_chat_snapshot.py
+ M backend/tests/test_contracts.py
+ M backend/tests/test_fabric_delivery_face.py
+ M backend/tests/test_gbc_tagger.py
+ M backend/tests/test_generation_store.py
+ M backend/tests/test_illustration_prompt_detail.py
+ M backend/tests/test_image_prompt_profiles.py
+ M backend/tests/test_image_regeneration.py
+ M backend/tests/test_media_path_resolver.py
+ M backend/tests/test_moss_layout.py
+ M backend/tests/test_plan_tasks.py
+ M backend/tests/test_roleplay_turn.py
+ M backend/tests/test_scene_illustration.py
+ M backend/tests/test_shot_plan.py
+ M backend/tests/test_shot_sequence_dispatch.py
+ M backend/tests/test_template_store.py
+ M backend/tests/test_tipo_captioner.py
+ M backend/tests/test_video_prompt.py
+ M backend/tests/test_vlm_batch.py
+ M backend/tests/test_wd14_tagger.py
+ M backend/tests/test_web_search.py
+ M backend/tests/test_workflow_submission.py
+ M comfyui-ext/laf_lock/js/laf_lock.js
+ M docs/guide/curing-flows.md
+ M frontend/src/App.tsx
+ M frontend/src/AppBody.tsx
+ M frontend/src/api/agents.ts
+ M frontend/src/api/ai.facade.test.ts
+ M frontend/src/api/ai/agent.ts
+ M frontend/src/api/ai/agentInvocation.ts
+ M frontend/src/api/ai/illustrationTelemetry.ts
+ M frontend/src/api/ai/rag.ts
+ M frontend/src/api/chatStreamProtocol.test.ts
+ M frontend/src/api/chatStreamProtocol.ts
+ M frontend/src/api/mcp.ts
+ M frontend/src/api/nodeManager.ts
+ M frontend/src/api/skills.ts
+ M frontend/src/api/workflows.ts
+ M frontend/src/components/DescribeModal.tsx
+ M frontend/src/components/HomeLauncher.tsx
+ M frontend/src/components/Lightbox.test.tsx
+ M frontend/src/components/MediaInsertModal.test.tsx
+ M frontend/src/components/MediaInsertModal.tsx
+ M frontend/src/components/NodePickerModal.tsx
+ M frontend/src/components/OllamaModelPicker.tsx
+ M frontend/src/components/RepoGallery.importContract.test.ts
+ M frontend/src/components/RepoGallery.tsx
+ M frontend/src/components/RichInput.test.tsx
+ M frontend/src/components/RichInput.tsx
+ M frontend/src/components/SupportWidget.tsx
+ M frontend/src/components/WebMaterialDetailModal.tsx
+ M frontend/src/components/WorkflowCard.test.tsx
+ M frontend/src/components/WorkflowCard.tsx
+ M frontend/src/generated/wireContracts.ts
+ M frontend/src/lib/assetLibrary.test.ts
+ M frontend/src/lib/chatSessionEvents.test.ts
+ M frontend/src/lib/chatSessionEvents.ts
+ M frontend/src/lib/gbcOfficialLayout.test.ts
+ M frontend/src/lib/illustrationMedia.test.ts
+ M frontend/src/lib/illustrationMedia.ts
+ M frontend/src/lib/importBatches.test.ts
+ M frontend/src/lib/importBatches.ts
+ M frontend/src/lib/jobActivity.ts
+ M frontend/src/lib/lafLockLayers.test.ts
+ M frontend/src/lib/modelSearch.test.ts
+ M frontend/src/lib/modelSearch.ts
+ M frontend/src/lib/newcomerGuide.ts
+ M frontend/src/lib/planTaskActivity.ts
+ M frontend/src/lib/repoGalleryShared.ts
+ M frontend/src/lib/repoPickTree.test.ts
+ M frontend/src/lib/repoPickTree.ts
+ M frontend/src/lib/repoPresentation.test.ts
+ M frontend/src/lib/repoPresentation.ts
+ M frontend/src/lib/useChatSession.contract.test.ts
+ M frontend/src/lib/useChatSession.ts
+ M frontend/src/lib/useIllustrationChain.test.tsx
+ M frontend/src/lib/useIllustrationChain.ts
+ M frontend/src/lib/useWorkflowTemplates.ts
+ M frontend/src/lib/webMaterialTagging.test.ts
+ M frontend/src/lib/webMaterialTagging.ts
+ M frontend/src/lib/webMaterialsMarket.test.ts
+ M frontend/src/lib/workflowTemplateExposure.test.ts
+ M frontend/src/lib/workflowTemplateExposure.ts
+ M frontend/src/pages/WorkflowTemplates.tsx
+ M frontend/src/stores/settings.ts
+ M frontend/src/styles.css
+ M frontend/src/types/index.ts
+ M frontend/src/views/PlaceholderViews.tsx
+ M frontend/src/views/WebMaterialsView.tsx
+ M frontend/src/views/nodeManager/MarketTab.tsx
+ M frontend/src/views/repos/RepoViews.tsx
+ M frontend/src/views/settings/AgentPanel.tsx
+ M frontend/src/views/settings/McpPanel.tsx
+ M frontend/src/views/settings/ModelsPanel.tsx
+ M frontend/src/views/settings/SkillsBrowser.tsx
+ M frontend/src/views/settings/SkillsPanel.tsx
+ M shared/schemas/agent-invocation.schema.json
+?? backend/app/services/actor_names.py
+?? backend/app/services/image_prompt_profiles/moss.py
+?? backend/app/services/layout_audit.py
+?? backend/app/services/mcp_capability.py
+?? backend/app/services/node_repo_search.py
+?? backend/app/services/scene_brief.py
+?? backend/app/services/skill_invocation.py
+?? backend/app/services/vlm_capacity.py
+?? backend/app/services/vlm_queue.py
+?? backend/app/services/wardrobe_catalog.py
+?? backend/scripts/probe_storyboard_production.py
+?? backend/tests/test_ai_provider_discover.py
+?? backend/tests/test_asset_truth_source.py
+?? backend/tests/test_fabric_skill_unlock.py
+?? backend/tests/test_field_snapshots.py
+?? backend/tests/test_layout_audit.py
+?? backend/tests/test_mcp_capability.py
+?? backend/tests/test_node_repo_search.py
+?? backend/tests/test_nsfw_prompt_cuts.py
+?? backend/tests/test_probe_shot_plan_appearance_scope.py
+?? backend/tests/test_probe_shot_plan_checkpoint.py
+?? backend/tests/test_probe_shot_plan_first_person.py
+?? backend/tests/test_probe_shot_plan_video_size.py
+?? backend/tests/test_scene_brief.py
+?? backend/tests/test_scene_storyboard_coverage.py
+?? backend/tests/test_skill_extension_contract.py
+?? backend/tests/test_skill_invocation.py
+?? backend/tests/test_skill_slash_invocation.py
+?? backend/tests/test_storyboard_production_wiring.py
+?? backend/tests/test_video_generation_endpoint.py
+?? backend/tests/test_vlm_capacity.py
+?? backend/tests/test_wardrobe_catalog.py
+?? backend/tests/test_wardrobe_image_generation.py
+?? docs/handoff-2026-11-22-wedding-batch/
+?? frontend/src/components/HomeLauncher.test.tsx
+?? frontend/src/components/HomeRecentAssets.tsx
+?? frontend/src/components/OllamaModelPicker.test.tsx
+?? frontend/src/components/RepoGallery.focusLink.test.ts
+?? frontend/src/components/RepoGallery.scopeRace.test.tsx
+?? frontend/src/components/RepoGallery.taggingLock.test.tsx
+?? frontend/src/components/RichInput.cmdScroll.test.tsx
+?? frontend/src/components/SupportWidget.jobNav.test.tsx
+?? frontend/src/lib/assetFocus.ts
+?? frontend/src/lib/batchTagPreflight.test.ts
+?? frontend/src/lib/internalAssetDrag.test.ts
+?? frontend/src/lib/internalAssetDrag.ts
+?? frontend/src/lib/jobActivity.test.ts
+?? frontend/src/lib/messagesState.test.tsx
+?? frontend/src/lib/messagesState.ts
+?? frontend/src/lib/nodePickerGroups.test.ts
+?? frontend/src/lib/nodePickerGroups.ts
+?? frontend/src/lib/nodeRepoSearch.test.ts
+?? frontend/src/lib/nodeRepoSearch.ts
+?? frontend/src/lib/skillsDraftMerge.test.ts
+?? frontend/src/lib/skillsDraftMerge.ts
+?? frontend/src/lib/useDragScroll.test.tsx
+?? frontend/src/lib/useDragScroll.ts
+?? frontend/src/lib/useHomeRecentAssets.test.tsx
+?? frontend/src/lib/useHomeRecentAssets.ts
+?? frontend/src/lib/useLocalSkillsConfig.ts
+?? frontend/src/views/nodeManager/MarketTab.repoSearch.test.tsx
+?? frontend/src/views/repos/RepoViews.emptyState.test.tsx
+?? frontend/src/views/settings/LocalSkillsSection.test.tsx
+?? frontend/src/views/settings/LocalSkillsSection.tsx
+?? frontend/src/views/settings/McpPanel.test.tsx
+?? frontend/src/views/settings/RecipePresetCard.test.tsx
+?? frontend/src/views/settings/RecipePresetCard.tsx
+?? frontend/src/views/settings/SkillsPanel.test.tsx
+?? frontend/src/views/settings/TrustBadge.test.tsx
+?? frontend/src/views/settings/TrustBadge.tsx

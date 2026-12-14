@@ -237,6 +237,38 @@ def test_旧前端保存模板时省略video_size_from_template不清除标记(t
     assert explicit["video_size_from_template"] is False
 
 
+def test_单文件导入的模板靠workflow_data落库(tmp_path, monkeypatch):
+    """模板页 onPickFile 把 source_path 置空（没有磁盘路径可指），整份图只能随保存请求带进来。
+    缺了它，模板存得下、画布也打得开，提交却永远 400「模板缺少原始工作流文件」。"""
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", tmp_path)
+    graph = {"1": {"class_type": "SaveImage", "inputs": {}}}
+    saved = workflows.create_template(workflows.TemplateRequest(
+        name="单文件导入", source_path="", workflow_data=graph,
+    ))
+
+    assert saved["workflow_data"] == graph
+    assert template_store.get_template(saved["id"])["workflow_data"] == graph
+
+
+def test_省略workflow_data的保存不抹掉单文件模板的整图(tmp_path, monkeypatch):
+    """只改描述/参数的保存不带 workflow_data；单文件模板的 source_path 又是空串，
+    按 None 落盘就会把唯一一份整图抹掉 ⇒ 一次无关的编辑让模板从此提交不了。"""
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", tmp_path)
+    graph = {"1": {"class_type": "SaveImage", "inputs": {}}}
+    saved = workflows.create_template(workflows.TemplateRequest(
+        name="单文件导入", workflow_data=graph,
+    ))
+
+    omitted = workflows.update_template(saved["id"], workflows.TemplateRequest(name="改名"))
+    assert omitted["workflow_data"] == graph
+
+    replaced = workflows.update_template(
+        saved["id"],
+        workflows.TemplateRequest(name="换图", workflow_data={"2": {"class_type": "PreviewImage"}}),
+    )
+    assert replaced["workflow_data"] == {"2": {"class_type": "PreviewImage"}}
+
+
 # ---------------------------------------------------------------------------
 # 视频节点 width/height 自动暴露（2026-10-31 用户定案「图片的宽高要和视频的宽高一致」）
 # H3 流的宽高由 ResolutionSelector 连线供给，而画布暴露层只收「无连线」字段

@@ -188,6 +188,8 @@ def state_window(
 # `[在场]` 括号的判据，放宽会误把动作括号当服装。
 _TEXT_CLOTHING_CUES = tuple(shot_plan.CLOTHING_CUES) + (
     "外衫", "单衣", "里衣", "道袍", "法衣", "襦裙", "罗裙", "亵衣", "肚兜", "披帛",
+    # 第 111 刀：连裤袜不含「丝袜」子串 ⇒ 旧表扫不到，卡服装剔除会漏掉它。
+    "连裤袜", "裤袜",
 )
 
 
@@ -207,6 +209,38 @@ def wardrobe_from_text(text: str, *, max_chars: int = 200) -> str:
             if any(cue in part for cue in _TEXT_CLOTHING_CUES):
                 latest = part
     return latest[:max_chars].strip("，, ")
+
+
+def strip_card_wardrobe_when_state_present(appearance: str, state_wardrobe: str) -> str:
+    """状态服装在场 ⇒ 卡外貌里**与状态不同件**的服装分句剔除；其余逐字节保留。
+
+    用户定案（2026-11-13）：服装以当前状态为准。原实现把卡外貌里的服装分句
+    **整段剔除** ⇒ 条目/表格/角色卡的服装采集被一并毁掉（第 115 刀 · 2026-11-14
+    用户复议：「外貌，服装等信息没有通过条目，表格，角色卡描述等途径获取」）。
+    现按**冲突语义**收口：分句的服装线索与状态服装有交集（同件，如卡「白色婚纱」
+    vs 状态「白色婚纱」）⇒ 保留作信息补充；完全不同件（状态婚纱＋卡黑丝袜＝两套
+    衣服）⇒ 剔除。非服装事实（发色/瞳色/身高/体型）永远保留。
+    """
+    if not appearance or not state_wardrobe.strip():
+        return appearance
+    state_cues = {cue for cue in _TEXT_CLOTHING_CUES if cue in state_wardrobe}
+    tokens = re.split(r"([，。；,;])", appearance)
+    kept: list[tuple[str, str]] = []
+    for index in range(0, len(tokens), 2):
+        clause = tokens[index]
+        separator = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if clause:
+            clause_cues = {cue for cue in _TEXT_CLOTHING_CUES if cue in clause}
+            # 是服装分句、且与状态服装完全不同件 ⇒ 剔；同件/非服装 ⇒ 保留。
+            if clause_cues and state_cues and not (clause_cues & state_cues):
+                continue
+        kept.append((clause, separator))
+    parts: list[str] = []
+    for position, (clause, separator) in enumerate(kept):
+        parts.append(clause)
+        if position + 1 < len(kept):
+            parts.append(separator)
+    return "".join(parts)
 
 
 def state_clues(text: str, *, max_chars: int = 400) -> str:

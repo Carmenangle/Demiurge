@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from PIL import Image
 
 from app.routers import user_state
@@ -157,7 +157,8 @@ def test_resolve_wallpaper_拒绝越界路径(tmp_path):
 
 def test_router_scan_非法目录返回400(tmp_path):
     with pytest.raises(HTTPException) as exc:
-        user_state.scan_wallpapers(user_state.WallpaperScanRequest(folder=str(tmp_path / "nope")))
+        user_state.scan_wallpapers(
+            user_state.WallpaperScanRequest(folder=str(tmp_path / "nope")), _loopback())
     assert exc.value.status_code == 400
 
 
@@ -168,8 +169,99 @@ def test_router_thumb_越界返回404(tmp_path, monkeypatch):
     outside = tmp_path / "outside.png"
     _png(outside)
     with pytest.raises(HTTPException) as exc:
-        user_state.wallpaper_thumb(str(root), str(outside))
+        user_state.wallpaper_thumb(str(root), str(outside), _loopback())
     assert exc.value.status_code == 404
+
+
+# ── 壁纸库根狱（2026-11-29 审计 R4 P2-1 / P3-1）───────────────────────────
+
+def _request(client=("127.0.0.1", 51000)):
+    return Request({"type": "http", "client": client, "headers": []})
+
+
+def _loopback():
+    return _request()
+
+
+def _remote():
+    return _request(("192.168.1.5", 51000))
+
+
+@pytest.fixture()
+def library_root(tmp_path, monkeypatch):
+    """把壁纸库根集收敛到一个可控目录（默认存储目录），屏蔽真实 Steam 库。"""
+    store = tmp_path / "library"
+    store.mkdir()
+    monkeypatch.setattr(wallpaper_library, "DEFAULT_STORE_DIR", store)
+    monkeypatch.setattr(wallpaper_library, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(wallpaper_library, "steam_libraries", lambda: [])
+    monkeypatch.setattr(wallpaper_library, "wallpaper_engine_asset_roots", lambda: [])
+    monkeypatch.setattr(wallpaper_library, "resolve_store_dir", lambda raw, **_: store)
+    return store
+
+
+def test_library_roots_含默认存储目录与缓存目录(library_root, tmp_path):
+    roots = wallpaper_library.library_roots()
+    assert library_root.resolve() in roots
+    assert wallpaper_library.is_library_path(library_root / "a.png") is True
+    assert wallpaper_library.is_library_path(library_root / "sub" / "a.png") is True
+    assert wallpaper_library.is_library_path(tmp_path / "outside" / "a.png") is False
+
+
+def test_ensure_library_root_狱外拒绝_缺失目录报错(library_root, tmp_path):
+    # 狱内：返回解析后的目录本身（folder 一定是目录，不是文件）
+    assert wallpaper_library.ensure_library_root(str(library_root)) == library_root.resolve()
+
+    # 狱外：目录**真实存在**也必须拒（否则先撞「不存在」，测不到根狱这条判定）
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ValueError, match="壁纸库根狱"):
+        wallpaper_library.ensure_library_root(str(outside))
+    with pytest.raises(ValueError, match="不存在"):
+        wallpaper_library.ensure_library_root(str(tmp_path / "nope"))
+
+
+def test_router_scan_远程越狱拒绝_本机不受限(library_root, tmp_path, monkeypatch):
+    """P3-1：远程持令牌客户端不得枚举任意目录（根狱）；本机「任意路径」红线不变。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _png(outside / "shot.png")
+    req = user_state.WallpaperScanRequest(folder=str(outside))
+
+    with pytest.raises(HTTPException) as exc:
+        user_state.scan_wallpapers(req, _remote())
+    assert exc.value.status_code == 403
+    assert "壁纸库根狱" in exc.value.detail
+
+    # 本机：同一目录照常扫描（已登记的 PC 任意路径设计）
+    local = user_state.scan_wallpapers(req, _loopback())
+    assert [item["path"] for item in local["items"]] == [str(outside / "shot.png")]
+
+    # 远程：库根内的目录正常出结果
+    _png(library_root / "ok.png")
+    remote = user_state.scan_wallpapers(
+        user_state.WallpaperScanRequest(folder=str(library_root)), _remote())
+    assert [item["path"] for item in remote["items"]] == [str(library_root / "ok.png")]
+
+
+def test_router_thumb_远程越狱拒绝_本机与狱内正常(library_root, tmp_path, monkeypatch):
+    """P2-1：相对狱可被「folder=任意目录」绕过 ⇒ 远程必须先过绝对狱。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shot = outside / "shot.png"
+    _png(shot)
+
+    with pytest.raises(HTTPException) as exc:
+        user_state.wallpaper_thumb(str(outside), str(shot), _remote())
+    assert exc.value.status_code == 403
+    assert "壁纸库根狱" in exc.value.detail
+
+    # 本机：同一对参数照旧可出缩略图（PC 任意路径红线）
+    assert user_state.wallpaper_thumb(str(outside), str(shot), _loopback())
+    # 远程：库根内的壁纸正常出缩略图
+    inside = library_root / "wall.png"
+    _png(inside)
+    assert user_state.wallpaper_thumb(str(library_root), str(inside), _remote())
 
 
 def _workshop_item(root: Path, item_id: str, project: dict, files: dict[str, bytes]) -> Path:
@@ -480,7 +572,7 @@ def test_router_scene_pkg_交出包字节否则404(tmp_path, monkeypatch):
 def test_router_scan_透传搜索词(tmp_path):
     _tree(tmp_path)
     result = user_state.scan_wallpapers(
-        user_state.WallpaperScanRequest(folder=str(tmp_path), query="zeta"),
+        user_state.WallpaperScanRequest(folder=str(tmp_path), query="zeta"), _loopback(),
     )
     assert result["total"] == 1
     assert result["items"][0]["name"] == "zeta"
@@ -565,16 +657,16 @@ def test_router_store_非法路径与上传格式返回400(tmp_path, monkeypatch
 
     monkeypatch.setattr(wallpaper_library, "DEFAULT_STORE_DIR", tmp_path / "store")
     with pytest.raises(HTTPException) as exc:
-        user_state.wallpaper_store("relative")
+        user_state.wallpaper_store(_loopback(), "relative")
     assert exc.value.status_code == 400
 
     bad = UploadFile(filename="clip.webm", file=io.BytesIO(b"x"))
     with pytest.raises(HTTPException) as exc:
-        user_state.wallpaper_upload(file=bad, dir="")
+        user_state.wallpaper_upload(_loopback(), file=bad, dir="")
     assert exc.value.status_code == 400
 
     good = UploadFile(filename="wall.jpg", file=io.BytesIO(b"jpeg"))
-    saved = user_state.wallpaper_upload(file=good, dir="")
+    saved = user_state.wallpaper_upload(_request(), file=good, dir="")
     assert saved["count"] == 1
     assert Path(saved["path"]).is_file()
 

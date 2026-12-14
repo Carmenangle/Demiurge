@@ -35,6 +35,7 @@ import { releaseAgentStream, type ActiveAgentStream } from "./agentStreamLifecyc
 import type { GenAction } from "./generationLifecycle";
 import type { WorkflowGenerationRuntime } from "./workflowGenerationRuntime";
 import { readHomeDraft } from "./homeDraft";
+import { reconcilePlanMessages, restorePlanImages, resumePlanWatch } from "./workflowPlanRecovery";
 
 // 卡即作品开场白：读关联角色卡的 first_mes，作首条 bot 消息，替换 {{char}}/{{user}} 宏。读不到/无返回空串。
 async function loadOpeningMessage(
@@ -93,8 +94,18 @@ export function useSessionLoad({
       try {
         const arr = JSON.parse(local) as ChatMessage[];
         if (arr.length > 0) {
+          // 编排占位先问后端真相（2026-11-29）：切页面回来时任务通常还在跑，
+          // 旧实现一律改写成「已中断」= 用户报的「切个标签页就说编排中断」。
+          // 先按原样渲染避免闪一下，再异步纠正。
           setMessages(arr);
           shownLocal = true;
+          void reconcilePlanMessages(arr).then((fixed) => {
+            if (!alive) return;
+            const withImages = restorePlanImages(fixed, threadId);
+            if (withImages !== arr) setMessages(withImages);
+            // 本地缓存命中时也要接回编排监听：后端快照可能还没落结果。
+            resumePlanWatch(fixed, threadId, setMessages, () => alive);
+          });
         }
       } catch { /* 本地损坏则走后端兜底 */ }
     }
@@ -122,14 +133,23 @@ export function useSessionLoad({
             const items = (snap.items || []) as ChatMessage[];
             if (items.length > messagesRef.current.length) {
               try {
+                // 编排占位先经后端裁决：后台还在跑就保持「正在编排」，别误判中断。
+                const judged = await reconcilePlanMessages(items);
                 const restored = restoreSubmittedMediaSlots(
-                  items.map((m) => m.inspiration
+                  restorePlanImages(judged, threadId).map((m) => m.inspiration
                     ? { ...m, inspiration: normalizeInspirationCard(m.inspiration as unknown as Record<string, unknown>) }
                     : m),
                   workflowRuntime.list(),
                 );
                 setMessages(pruneUnsubmittedMediaSlots(restored).messages);
-                try { localStorage.setItem(chatKey, JSON.stringify(items)); } catch { /* ignore */ }
+                resumePlanWatch(judged, threadId, setMessages, () => alive);
+                // 裁决改写过占位（切回时任务其实已死）⇒ 落盘收敛，下次加载不再重复判；
+                // 只改 localStorage 引用不动内容时不写。
+                const planRewritten = judged !== items;
+                try {
+                  localStorage.setItem(chatKey, JSON.stringify(planRewritten ? judged : items));
+                } catch { /* ignore */ }
+                if (planRewritten) saveSnapshot(threadId, judged).catch(() => {});
               } catch { setMessages(items); }
               return;
             }
@@ -151,8 +171,11 @@ export function useSessionLoad({
         const snap = await fetchSnapshot(threadId);
         if (!alive) return;
         if (snap.items && snap.items.length > 0) {
+          // 编排占位先问后端真相：任务还在跑就保持「正在编排」，只有查不到才判中断。
+          const judgedItems = await reconcilePlanMessages(snap.items as ChatMessage[]);
           const snapshotMessages = restoreSubmittedMediaSlots(
-            (snap.items as ChatMessage[]).map((m) => m.inspiration
+            // 计划卡的图源不进快照，按 thread+message 从本地补回（见 restorePlanImages）。
+            restorePlanImages(judgedItems, threadId).map((m) => m.inspiration
               ? { ...m, inspiration: normalizeInspirationCard(m.inspiration as unknown as Record<string, unknown>) }
               : m),
             workflowRuntime.list(),
@@ -177,7 +200,14 @@ export function useSessionLoad({
             } catch { /* 旧摘要修复失败时仍显示原摘要 */ }
           }
           setMessages(restoredMessages);
-          if (restoredMessages !== snapshotMessages) {
+          // 切回来时编排可能还在跑：重新接上结果监听，否则新组件拿不到结果、
+          // 会一直停在「正在编排…」（监听回调属于已卸载的旧组件）。
+          resumePlanWatch(judgedItems, threadId, setMessages, () => alive);
+          // 回写条件用「本次加载有没有改写内容」判定，而不是比数组引用——
+          // restoreSubmittedMediaSlots / 裁决都会造新数组，比引用恒真会造成每次都回写。
+          // 只有真的改写了占位文案（或摘要图修复）才值得落盘。
+          const planWasRewritten = judgedItems !== (snap.items as ChatMessage[]);
+          if (restoredMessages !== snapshotMessages || planWasRewritten) {
             try { localStorage.setItem(chatKey, JSON.stringify(restoredMessages)); } catch { /* ignore */ }
             saveSnapshot(threadId, restoredMessages).catch(() => {});
           }

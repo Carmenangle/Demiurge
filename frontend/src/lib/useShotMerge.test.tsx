@@ -126,8 +126,12 @@ describe("useShotMerge", () => {
     expect(mergedPart()?.status).toBe("ready");
   });
 
-  it("分镜不全 ready 时拒绝重拼（不给残缺成片）", async () => {
-    await mount(thread([shotPart(0, "ready"), shotPart(1, "pending")]));
+  it.each([
+    ["缺镜", [shotPart(0, "ready")]],
+    ["pending", [shotPart(0, "ready"), shotPart(1, "pending")]],
+    ["failed", [shotPart(0, "ready"), shotPart(1, "failed")]],
+  ] as const)("分镜不全 ready 时拒绝重拼：%s", async (_label, parts) => {
+    await mount(thread([...parts]));
     expect(retry?.("bot")).toBe(false);
     expect(mergeShotVideos).not.toHaveBeenCalled();
   });

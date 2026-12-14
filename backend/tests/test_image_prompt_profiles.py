@@ -1,9 +1,11 @@
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 from app.services import image_prompt_profiles as profiles
+from app.services.image_prompt_profiles import moss
 
 K2_TAGS_LINE = (
     "1girl, long black hair, crimson eyes, torn white robe, medium shot, dramatic side light, detailed background"
@@ -700,6 +702,87 @@ def test_anima系统提示要求定格静态一帧():
     assert "walking / entering / turning / reaching" in system
 
 
+def test_第141刀_定格闸检测时间推进序列():
+    """②（2026-11-17 用户定案「图片是定格静态一帧」）：散文写成时间推进／动作过程序列
+    （begins to / then / gradually 等封闭类）必须被**代码闸**检出——禁表被代码消费，不只写提示词。"""
+    prose = (
+        "1girl, silver hair, white wedding dress, close-up, dramatic side light, detailed background. "
+        "A hand begins to push a silver ring onto her finger, then the gemstone gradually "
+        "bulges and slowly opens a glass-like eye."
+    )
+    errors = profiles._temporal_process_errors(prose, {})
+    assert errors, "时间推进序列必须被检出"
+    assert any("定格" in item for item in errors)
+
+
+def test_第141刀_定格闸不flag单个冻结动作():
+    """反例（零回归）：turning／pushing 作为**单个冻结动作**（激烈动作中的定格，允许运动模糊／
+    冲击线）不是时间推进序列 ⇒ 不得判红。这些串有既有锁，是合法的单 instant 内容。"""
+    prose = (
+        "1girl, black hair, red robe, turning, pushing open a door, medium shot, side light, detailed background. "
+        "The primary adult woman is turning sharply and pushing open the broken door toward a dawn path."
+    )
+    assert profiles._temporal_process_errors(prose, {}) == []
+
+
+def test_第141刀_定格闸豁免第一人称肢体入画位置tag():
+    """第一人称肢体入画 tag（entering from the lower frame edge / viewer's own hand reaching out）
+    是**进入位置／归属**，不是叙事过程 ⇒ 定格闸显式豁免（用户：入画是位置概念）。"""
+    prose = (
+        "1girl, silver hair, white wedding dress, viewer's own hand reaching out, "
+        "entering from the lower frame edge, close-up, side light, detailed background. "
+        "A single hand rests at the lower frame edge, her fingers held in view."
+    )
+    assert profiles._temporal_process_errors(prose, {"viewpoint": "first_person"}) == []
+
+
+def test_第141刀_定格闸scene层不触发兜底():
+    """allow_repair=False（生产逐镜链）：定格残红不得把带真实内容的模型稿打进词表兜底
+    （本闸挂 scene 层、不进 _body_errors ⇒ kept_content／patched 保留内容）。"""
+    content = (
+        "1girl, silver hair, white wedding dress, pink ring, close-up, dramatic side light, detailed background. "
+        "A hand begins to push a silver ring onto her finger, then the gemstone gradually opens a glass-like eye."
+    )
+
+    def generate(_system, _user):
+        return _anima_json(content)
+
+    diagnostics: dict = {}
+    prompt = profiles.generate(
+        "anima_tags", {**_scene(), "wardrobe": ""}, generate, diagnostics,
+        allow_repair=False,
+    )
+    assert diagnostics["strategy"] != "fallback", "定格残红不得掉词表兜底丢内容"
+    assert "pink ring" in prompt
+    assert any("定格" in item for item in diagnostics.get("first_errors") or [])
+
+
+def test_第141刀_定格闸repair重写成静态():
+    """allow_repair=True：定格残红触发一次重写，错误串具体引导「单一瞬间定格静态结果句」。"""
+    bad = (
+        "1girl, silver hair, white wedding dress, close-up, side light, detailed background. "
+        "A hand begins to push a ring, then the gemstone gradually opens an eye."
+    )
+    good = (
+        "1girl, silver hair, white wedding dress, pink ring, close-up, side light, detailed background. "
+        "A glass-like eye lies open in the pink gemstone, her finger held still in the frame."
+    )
+    outputs = iter([_anima_json(bad), _anima_json(good)])
+    calls = []
+
+    def generate(_system, _user):
+        calls.append(_user)
+        return next(outputs)
+
+    diagnostics: dict = {}
+    prompt = profiles.generate("anima_tags", {**_scene(), "wardrobe": ""}, generate, diagnostics)
+    assert len(calls) == 2
+    assert diagnostics["strategy"] == "repaired"
+    assert "begins to" not in prompt
+    assert "lies open" in prompt
+    assert "定格" in calls[1]
+
+
 def test_niji把结构化结果组装为四段():
     raw = json.dumps({
         "subject": "A swordswoman standing in rain",
@@ -1276,6 +1359,14 @@ def test_所有profile从高潮正文保留具体体位(profile, narrative, expe
     raw = profiles.deterministic_fallback(profile, scene)
     prompt, ledger = profiles.complete_field_coverage(profile, raw, scene)
 
+    if profile == "moss_caption":
+        # T172（2026-11-24）：moss 交付语言＝en（`PROFILE_DELIVERY` 单一真源）⇒ 体位/服装/
+        # 地点事实必须以**英文短语**落在成稿里（中文原文入稿就是语言违例，见 `_errors`）。
+        assert expected in prompt
+        assert "torn remnants of a red lotus patterned robe" in prompt
+        assert "confinement cell" in prompt
+        assert not any("\u4e00" <= ch <= "\u9fff" for ch in prompt)
+        return
     assert expected in prompt
     assert "torn remnants of a red lotus patterned robe" in prompt
     assert "confinement cell" in prompt
@@ -1953,10 +2044,17 @@ def test_anima同义外貌不丢弃Agent动作成稿而由字段账本精确补�
 
 @pytest.mark.parametrize("profile", profiles.PROFILE_IDS)
 def test_四种profile都保留未知专名物件的材质形态运动功能释义(profile):
-    prompt = profiles.deterministic_fallback(profile, _unknown_object_scene()).lower()
+    prompt = profiles.deterministic_fallback(profile, _unknown_object_scene())
+    lowered = prompt.lower()
 
+    if profile == "moss_caption":
+        # T172（2026-11-24）：兜底与主路径同语言（en）⇒ 未知专名物件的材质/形态/运动/功能
+        # 以**英文证据短语**保留（玄枢=青铜圆盘+放射槽+旋转+铁木门锁）；中文专名不入英文稿。
+        for component in ("bronze disk", "radial slots", "rotating", "mechanical key"):
+            assert component in lowered
+        return
     for component in ("bronze disk", "radial slots", "rotating", "mechanical key"):
-        assert component in prompt
+        assert component in lowered
 
 
 def test_未知profile拒绝():
@@ -2333,7 +2431,7 @@ def test_首尾帧提取输出带think仍提取成功():
         if "首尾帧画面事实提取器" in system:
             return "<think> reasoning about the frame </think>\n" + json.dumps({
                 "first": {"action": "rising", "visual_facts": ["chains slack"]},
-                "last": {"action": "kneeling", "visual_facts": []},
+                "last": {"action": "kneeling", "image_facts": []},
             })
         return _FRAME_OK
 
@@ -5164,6 +5262,144 @@ def test_第47刀_手的入画事实进动作槽由账本补进成稿且不出�
     assert "depicted with hands" not in anima
 
 
+def test_第47刀_牵手_第一人称叙事者手主动握住对方手():
+    facts = profiles._narrator_limb_facts
+    # 显式第一人称主语
+    assert facts(_第一人称手类场景("我牵起她的手。")) == ["hands holding her hand"]
+    # 主语隐含（第一人称叙事，未标主即叙事者）
+    assert facts(_第一人称手类场景("牵起她的手。")) == ["hands holding her hand"]
+    # 手指／指尖同样覆盖
+    assert facts(_第一人称手类场景("我握住她的手指。")) == ["hands holding her hand"]
+    # 双宾语衔接（动作与对象邻接）
+    assert facts(_第一人称手类场景("我双手交握着她的手。")) == ["hands holding her hand"]
+    # 第三人称下叙事者本就在画面里，走常规事实链 ⇒ 不产（零回归）
+    assert facts({**_第一人称手类场景("我牵起她的手。"), "viewpoint": "third_person"}) == []
+
+
+def test_第47刀_牵手_反向动作不误配给叙事者():
+    facts = profiles._narrator_limb_facts
+    # 反向：她牵起我的手 —— 宾语是「我的」而非「她的／他的」⇒ 不中
+    assert facts(_第一人称手类场景("她牵起我的手。")) == []
+    # 宾语无领有（难判归属）⇒ 宁漏不编
+    assert facts(_第一人称手类场景("我牵起手。")) == []
+    # 无画面主体 ⇒ 没有归属对象，不产
+    assert facts({**_第一人称手类场景("我牵起她的手。"), "subjects": [], "actors": []}) == []
+    # 正向样例仍稳定命中（不误进胸/脸分支）
+    assert facts(_第一人称手类场景("我牵起她的手。")) == ["hands holding her hand"]
+
+
+def test_第47刀_牵手事实进首行tag并追加下缘进入限定():
+    scene = _第一人称手类场景("我牵起她的手。")
+    # 模型载荷显式事实行
+    model = profiles._scene_for_model(scene)
+    assert "hands holding her hand" in model["narrative"]
+    # 首行 tag 经第 65 刀追加「entering from the lower frame edge」
+    phrased = profiles._first_person_limb_entry_phrasing(
+        "1girl, solo, hands holding her hand", scene)
+    assert "entering from the lower frame edge" in phrased
+    # 冻结集自动纳入新短语（下游视频链 frame_limb_facts 据此读肢体）
+    assert "hands holding her hand" in profiles._NARRATOR_LIMB_FACT_TEXTS
+
+
+# ---------------------------------------------------------------------------
+# 第 47＋ 刀补（2026-11-13 用户实报「重点是模式，选择了第一人称，生成的结果不是」）：
+# 上一轮加的牵手规则**动词词干口径不一致** —— `牵`/`挽` 收裸词干（着/住/起全覆盖），
+# `握/攥/扣/勾` 只收「住」形 ⇒ 「着」形全漏；`拽/拉/拖/扯` 整族缺失。
+# 真机原句（镜5 取材段）：「我**拽**着她的手腕往仓库后面走」⇒ 产不出任何肢体事实
+# ⇒ 图片侧无叙事者局部、视频侧无归属说明 ⇒ 手选第一人称却出第三人称观感。
+# 30 个动词形实测漏 17 个，本刀把口径统一成裸词干并补齐拉拽族。
+# ---------------------------------------------------------------------------
+def _第一人称牵手场景(narrative: str) -> dict:
+    return {
+        "viewpoint": "first_person",
+        "subjects": [{"name": "乙", "description": "long hair"}],
+        "actors": ["乙"],
+        "narrative": narrative,
+    }
+
+
+def test_第47刀_牵手_动词词干口径一致_着形与住形同覆盖():
+    facts = profiles._narrator_limb_facts
+    # 旧行为：牵/挽 两形都中；握/攥/扣/勾 只有「住」形中、「着」形漏（本刀统一）
+    for stem in ("牵", "挽", "握", "攥", "扣", "勾"):
+        for aspect in ("着", "住"):
+            text = f"我{stem}{aspect}她的手。"
+            assert facts(_第一人称牵手场景(text)) == ["hands holding her hand"], text
+
+
+def test_第47刀_牵手_真机原句拽着手腕产出事实():
+    # 真机逐字原句：后半「勾出一道口子」的宾语不是手，不得误命中第二条
+    text = (
+        "我拽着她的手腕往仓库后面走，裙撑太大，卡在侧门的门框上，"
+        "她侧过身挤过去，白纱被木刺勾出一道口子。"
+    )
+    assert profiles._narrator_limb_facts(_第一人称牵手场景(text)) == [
+        "hands holding her hand"
+    ]
+
+
+def test_第47刀_牵手_拉拖扯同族():
+    facts = profiles._narrator_limb_facts
+    for text in ("我拉着她的手往前走。", "我拖着她的手。", "我扯着她的手腕。"):
+        assert facts(_第一人称牵手场景(text)) == ["hands holding her hand"], text
+
+
+def test_第47刀_牵手_补词干后反向与无宾语仍不命中():
+    facts = profiles._narrator_limb_facts
+    # 反向动作：宾语是「我的」⇒ 不是叙事者的手主动握对方（宁漏不编）
+    assert facts(_第一人称牵手场景("她拽着我的手腕。")) == []
+    assert facts(_第一人称牵手场景("她拉着我的手。")) == []
+    # 宾语不是手 ⇒ 不属牵手族（不得顺手扩成「碰到任何部位都算」）
+    assert facts(_第一人称牵手场景("我拽着她的裙摆。")) == []
+    assert facts(_第一人称牵手场景("我拉着她。")) == []
+    # 零回归：第三人称 / 无画面主体 ⇒ 空表
+    assert facts({**_第一人称牵手场景("我拽着她的手腕。"),
+                  "viewpoint": "third_person"}) == []
+    assert facts({**_第一人称牵手场景("我拽着她的手腕。"),
+                  "subjects": [], "actors": []}) == []
+    # 器官类与胸/脸类逐字不动（本刀只改牵手那条）
+    assert facts(_第一人称牵手场景("那条肉棒拍打画面角色的脸颊。")) == [
+        "an erect penis slapping her face"
+    ]
+    assert facts(_第一人称牵手场景("我双手抓住她的巨乳。")) == ["hands grabbing her breasts"]
+
+
+# ---------------------------------------------------------------------------
+# 第 71 刀 ② 补（2026-11-13）：「口子」是**破洞**不是嘴。
+# 真机：镜5 是走廊全身跟拍镜，「白纱被木刺勾出一道口子」的「口」命中面部接触表
+# （负向后顾只挡了 穴/缝/伤/创/裂/门/洞）⇒ 整帧被判「上半身近身帧」
+# ⇒ 生产 `build_shot_requests` 的 `first_person_frame_filter` 把白丝袜剔掉。
+# 受控实验：「一道口子」→「一道破洞」⇒ upper_frame 由 True 翻 False。
+# 与第 56 刀「裸单字＝量词/常用词陷阱」同族，但本表的既定修法是**扩排除面**
+# （第 71 刀 ② 已实锤：把裸字整个删掉会丢「压在她唇上」的真召回）。
+# ---------------------------------------------------------------------------
+def test_第71刀_口子是破洞不是嘴_不锁上半身():
+    blob = "走廊里堆着旧箱子，她一手提着裙摆一手扶着墙，白纱被木刺勾出一道口子。"
+    assert profiles._view_face_frame(blob) is False
+    scene = {
+        "viewpoint": "first_person",
+        "subjects": [{"name": "乙"}], "actors": ["乙"],
+        "narrative": blob,
+        "appearance": "乙：暗黄色长发、白色婚纱、白色丝袜",
+        "wardrobe": "白色婚纱、白丝袜",
+    }
+    assert profiles._first_person_upper_frame(scene) is False
+    verdict = profiles.first_person_frame_filter(scene)
+    assert verdict["applied"] is False
+    # 不触发 ⇒ 一个键都不动（零回归锁）
+    assert verdict["appearance"] == scene["appearance"]
+    assert verdict["wardrobe"] == scene["wardrobe"]
+
+
+def test_第71刀_口子修正不丢真嘴部召回():
+    # 真上半身接触必须仍命中（第 71 刀 ② 的反锁：删裸字会丢这些）
+    for blob in ("压在她唇上", "朱唇饱满", "口腔", "口交", "口水", "他吻住她的口"):
+        assert profiles._view_face_frame(blob) is True, blob
+    # 既有排除面逐条不动
+    for blob in ("穴口", "缝口", "伤口", "创口", "裂口", "门口", "洞口", "阴唇"):
+        assert profiles._view_face_frame(blob) is False, blob
+
+
 # ---------------------------------------------------------------------------
 # 第 40 刀（2026-09-21 用户实报）：第一人称下模型仍写 `1boy`
 #
@@ -5804,15 +6040,29 @@ def test_第55刀_无接触证据时不给上限且条款逐字节退化为底�
 
 
 def test_第55刀_禁用第三方全景机位():
-    scene = {
+    """第 149 刀把 blanket 禁词表改成**按 camera_position 分流**（T7 对齐）：
+
+    · 没有可判定的眼位 ⇒ **不许无依据**写 `from behind`/`rear view`/`from above`；
+    · 判出在身后 ⇒ 方向词必须允许（那是眼睛的方向），但**第三方全景机位仍在禁列**
+      （`bird's eye view`/`god's eye view`/`overhead`/`full body`/`wide shot`…）。
+    断言从「禁用机位」这个词改成这两条硬约束——语义未放宽。
+    """
+    base = {
         "viewpoint": "first_person", "narrator": "甲", "rating": "nsfw",
         "narrative": "龟头在唇缝上蹭了两下。",
     }
-    clause = profiles._viewpoint_clause(scene)
-    assert "禁用机位" in clause
-    for banned in ("from behind", "three-quarter back view", "full body", "wide shot",
-                   "bird's eye view", "looking down at face"):
-        assert banned in clause, banned
+    clause = profiles._viewpoint_clause(base)
+    assert "禁止没有依据地写" in clause
+    for word in ("`from behind`", "`rear view`", "`from above`"):
+        assert word in clause, word
+
+    rear = profiles._viewpoint_clause(
+        {**base, "camera_position": "叙事者视线·俯视，位于她身后半步"})
+    assert "必须允许并要求" in rear
+    assert "`from behind`" in rear and "`rear view`" in rear
+    for banned in ("bird's eye view", "god's eye view", "overhead",
+                   "full body", "wide shot", "long shot"):
+        assert banned in rear, banned
 
 
 def test_第55刀_叙事者从画面下缘进入且不写躯干():
@@ -6056,6 +6306,101 @@ def test_第57刀_属性测试_任意输入不抛异常():
         {"viewpoint": "first_person", "narrative": "他压在她唇角。", "wardrobe": ["x"]},
     ):
         profiles.first_person_frame_filter(scene)   # 不抛即通过
+
+
+# ── 第 150 刀（2026-11-23 审计 §48）：全局专属事实源也必须被第一人称筛分收口 ──────
+#
+# 全局分镜在筛分**之后**才写 `wardrobe_anchor`（状态服装）与 `image_facts`（判据英文事实）；
+# 字段账本把它们当 required ⇒ 上半身稿仍被补回丝袜/双腿（真机 -13-5 `waist-up` 稿
+# `depicted with stockings`）。筛分必须同步改写这两个键，账本才不会再要求下半身。
+
+def test_第150刀_上半身帧同时筛wardrobe_anchor与image_facts():
+    scene = _fp_scene(
+        wardrobe_anchor="甲：白色婚纱，丝袜裆部撕开，体内留精",
+        image_facts=["white silk stockings", "her lips parted", "heavy wide hips"],
+    )
+
+    verdict = profiles.first_person_frame_filter(scene)
+
+    assert verdict["applied"] is True
+    assert "丝袜" not in verdict["wardrobe_anchor"]
+    assert "白色婚纱" in verdict["wardrobe_anchor"]
+    # 英文下半身短语整条剔；上半身事实逐字保留
+    assert verdict["image_facts"] == ["her lips parted"]
+    assert "丝袜裆部撕开" in verdict["removed"]
+    assert "white silk stockings" in verdict["removed"]
+    assert "heavy wide hips" in verdict["removed"]
+
+
+def test_第150刀_wardrobe_anchor整条下半身时清空():
+    """与 appearance/wardrobe 的「剔空保护」不同：`wardrobe_anchor` 是可选项，
+    整条都是下半身就清空——否则「丝袜裆部撕开」原样留下又被账本要求。"""
+    verdict = profiles.first_person_frame_filter(_fp_scene(
+        wardrobe_anchor="丝袜裆部撕开",
+        image_facts=["white silk stockings"],
+    ))
+
+    assert verdict["applied"] is True
+    assert verdict["wardrobe_anchor"] == ""
+    assert verdict["image_facts"] == []
+
+
+def test_第150刀_筛分与编译器同源_protected优先():
+    """编译器用 `_scene_for_facts`（protected_narrative 优先）；筛分必须同源，
+    否则「筛分看 narrative、取景上限看 protected」两套输入会再次分叉。"""
+    scene = _fp_scene(
+        narrative="她站在窗边。",
+        protected_narrative="他把指尖压在她唇角。",
+    )
+
+    verdict = profiles.first_person_frame_filter(scene)
+
+    assert verdict["applied"] is True
+    assert verdict["scope"] == "upper_body"
+
+
+def test_第150刀_下半身帧不动wardrobe_anchor与image_facts():
+    """零回归：没有面/颈/胸/肩证据 ⇒ 不是上半身帧 ⇒ 两个新键原样返回。"""
+    scene = {
+        "viewpoint": "first_person",
+        "narrative": "他压进她的大腿内侧，膝盖把腿分开。",
+        "appearance": "银发",
+        "wardrobe": "",
+        "wardrobe_anchor": "丝袜裆部撕开",
+        "image_facts": ["white silk stockings"],
+    }
+
+    verdict = profiles.first_person_frame_filter(scene)
+
+    assert verdict["applied"] is False
+    assert verdict["wardrobe_anchor"] == "丝袜裆部撕开"
+    assert verdict["image_facts"] == ["white silk stockings"]
+
+
+def test_第150刀_筛分后账本不再要求下半身():
+    """端到端锁：筛分后的 scene_spec 过字段账本/补全，不得再出现 stockings。"""
+    scene = _fp_scene(
+        wardrobe_anchor="甲：白色婚纱，丝袜裆部撕开",
+        image_facts=["white silk stockings", "her lips parted"],
+    )
+    verdict = profiles.first_person_frame_filter(scene)
+    filtered = {
+        **scene,
+        "appearance": verdict["appearance"],
+        "wardrobe": verdict["wardrobe"],
+        "wardrobe_anchor": verdict["wardrobe_anchor"],
+        "image_facts": verdict["image_facts"],
+    }
+    prompt = "masterpiece, solo female, close-up, 8k\nShe looks up, lips parted."
+
+    ledger = profiles.prompt_field_ledger(prompt, filtered)
+    wardrobe_expected = " ".join(
+        str(item) for item in ledger["wardrobe"].get("expected") or []
+    ).lower()
+    assert "stockings" not in wardrobe_expected
+
+    patched, _ = profiles.complete_field_coverage("anima_tags", prompt, filtered)
+    assert "stockings" not in patched.lower()
 
 
 # ── 第 58 刀：两行格式判死 ⇒ 本地归一，不整稿作废退薄兜底（2026-09-24 用户口径）──────
@@ -6643,15 +6988,24 @@ def test_第64刀_niji第三人称逐字节不动():
     assert "first person view" not in out
 
 
-def test_第64刀_natural_language刻意不动():
-    """单段散文：机械剔词会伤语法、追加机制自述会违反红线 28 ⇒ 本刀刻意不动（登记为边界）。"""
+def test_第147刀_natural_language成稿也有POV收口():
+    """第 147 刀（2026-11-22 用户定案「所有提示词模版都要能套第一人称」）。
+
+    第 64 刀当时把 `natural_language` 登记为「刻意不动」的边界（单段散文机械剔词伤语法、
+    追加自述违反红线 28）。真机代价是：第一人称散文稿可以整篇写外部机位，成图是第三人称。
+    ⇒ 本刀改为**成稿级**收口：剔封闭词表里的矛盾机位短语 + 补一句声明；
+    T175 再把 `the camera …` 确定性改成第一人称，不可读时回退并留痕。
+    """
     scene = _fp_scene()
     raw = "The camera looks at her back from behind while she lies on her side."
 
     out = profiles._normalize("natural_language", raw, scene)
 
-    assert out.strip().startswith("The camera looks at her back from behind")
-    assert "first person view" not in out
+    assert out.strip().startswith("First-person view.")
+    assert "from behind" not in out
+    assert "I look at her back" in out
+    assert "the camera" not in out.lower()
+    assert not profiles.pov_violations("natural_language", out, scene)
 
 
 def test_第64刀_收口是幂等的_重跑不再追加():
@@ -6922,13 +7276,18 @@ def test_第66刀_已覆盖的三个profile不告警():
         assert profiles.viewpoint_coverage_warning(profile, scene) == ""
 
 
-def test_第66刀_未覆盖的profile告警且点名手册():
+def test_第147刀_全部profile都没有未覆盖告警():
+    """第 147 刀把成稿级审计补齐到全部 profile ⇒ 第 66 刀那张「欠债表」清零。
+
+    第 66 刀当时登记 `natural_language`／`moss_caption` 为「没有 POV 机械保证」；
+    真机代价是 MOSS 模板（用户当前用的档）在第一人称下照样出第三人称成图。
+    ⇒ 现在五个档都过 `pov_local_repair`／`pov_ensure_declaration`／`pov_violations`，
+    告警必须是空串（否则说明又有人往欠债表里加了项）。
+    """
     scene = _fp_scene()
-
-    msg = profiles.viewpoint_coverage_warning("natural_language", scene)
-
-    assert "natural_language" in msg
-    assert "红线 79" in msg
+    for profile in ("anima_tags", "krea2", "niji_sections", "natural_language", "moss_caption"):
+        assert profiles.viewpoint_coverage_warning(profile, scene) == ""
+    assert profiles._FP_UNCOVERED_PROFILES == frozenset()
 
 
 def test_第66刀_第三人称不告警():
@@ -6990,6 +7349,22 @@ def test_第67刀_半JSON残片成稿判死不再交付():
         '  "content": "1girl, solo, fox ears, silver hair, upper body, anime style.\n'
     )
     assert profiles._normalize("anima_tags", residue, _scene()) == ""
+
+
+def test_花括号闸对已登记内容宏豁免_未登记宏仍判死():
+    """2026-11-18 收口：{{user}}/{{char}}/{{lastUserMessage}} 等登记内容宏（ST 卡标准
+    语义）不是 JSON 残留——真机 appearance 含 {{user}} 会把整份 deterministic_fallback
+    判空的既有缺陷就此治掉。豁免走单一属主 `preset_store.strip_content_macros`；
+    未登记宏与裸花括号照旧判死。"""
+    # 登记宏（大小写不敏感）⇒ 花括号豁免，其余检查照常
+    assert profiles._json_residue_hits("taller than {{user}}, {{Char}} alone") == []
+    assert profiles._json_residue_hits(
+        "masterpiece, 1girl, solo,\nreplay {{lastUserMessage}} at depth") == []
+    # 未登记宏 ⇒ 仍按残留判死
+    assert profiles._json_residue_hits("taller than {{random_macro}}")
+    # 裸花括号/裸右括号 ⇒ 仍判死（豁免不放宽既有命中）
+    assert profiles._json_residue_hits('a tag run, {, "content": "x')
+    assert profiles._json_residue_hits("1girl, solo, }")
 
 
 def test_第67刀_干净的anima两行稿不受影响():
@@ -7410,7 +7785,10 @@ def _phrase_raw(content: str) -> str:
 
 
 def _phrase_scene():
-    return {"viewpoint": "third_person", "rating": "sfw", "actors": ["爱丽丝"], "narrative": "她侧躺着。"}
+    # 叙事必须**无动作**：本组测试只隔离逗号切分的两行合同，不测动作保留。
+    # 第 134 刀起「侧躺」映射成动作 ⇒ 旧叙事「她侧躺着。」会触发动作保留闸，
+    # 而 _PHRASE_CONTENT 是手部特写、无 lying 词 ⇒ 改用纯外貌叙事保持无动作。
+    return {"viewpoint": "third_person", "rating": "sfw", "actors": ["爱丽丝"], "narrative": "她有一头银色的长发。"}
 
 
 def test_第72刀_纯逗号串不再整段交付两遍():
@@ -7488,13 +7866,21 @@ _FP_TAG_CAMERA_SCENE = {
 
 
 def test_第73刀_上游禁用机位条款不再给机位范例():
-    """源码锁：第一人称「禁用机位」条款**不得再亲手给出**机位相对范例。"""
+    """源码锁：第一人称「禁用机位」条款**不得再亲手给出**机位相对范例。
+
+    第 149 刀（T7 对齐）：去机位范例已随方向分流搬进 `_pov_direction_clause` 的 rear 分支
+    （`her back facing away`）——锁的对象跟着搬家，语义不变：只删不给是不行的。
+    """
     import inspect
 
-    src = inspect.getsource(profiles._viewpoint_clause)
-    assert "her back arching toward the camera" not in src
+    from app.services.image_prompt_profiles import _base
+
+    assert "her back arching toward the camera" not in inspect.getsource(
+        profiles._viewpoint_clause)
+    direction_src = inspect.getsource(_base._pov_direction_clause)
+    assert "her back arching toward the camera" not in direction_src
     # 条款仍要给背向部位一个**去机位**范例，不能只删不给（否则模型只能自己发明）
-    assert "facing away" in src
+    assert "facing away" in direction_src
 
 
 def test_第73刀_首行机位方位短语被削而部位逐字保留():
@@ -7659,14 +8045,10 @@ def test_custom_路径不改内置行为_同输入同输出():
 # natural_language 同构（归一/判错/兜底/字段补全共用），差异只在 system 与末句约定。
 
 _MOSS_CAPTION = (
-    "A detailed anime illustration of a quiet bedchamber, where a lone adult woman turns toward "
-    "the window. She occupies about two thirds of the frame height in a medium shot from a "
-    "three-quarter front angle, her dark hair falling over one shoulder while her pale robe folds "
-    "with the turning motion and the hem trails across the stone floor. The window at the left "
-    "edge supplies soft daylight that rakes across her cheek and the fabric, and long shadows "
-    "stretch toward the lower right while the far pillars recede into layered depth. "
-    "Lighting: soft daylight from the window on the left, diffuse and cool, illuminating her face "
-    "and robe texture while shadows fall toward the lower right."
+    "一张动漫插画，画中一名成年女子在寝殿的窗边转身。她位于画面中央偏左，占画面约三分之二的高度，"
+    "中景、机位与视线齐平；转身的动作已经完成，黑发披过一侧肩膀，浅色长袍随转身收拢，衣摆拖在石质地面上。"
+    "左侧窗沿透入柔和的日光，扫过她的脸颊与衣料，长长的影子伸向右下方，远处的立柱退成层层背景。"
+    "整体色调偏冷灰，衣料与皮肤的过渡干净，氛围安静。"
 )
 
 
@@ -7683,122 +8065,450 @@ def _moss_scene():
     }
 
 
-def test_moss档内置模版满足红线四锚与caption输出契约():
-    from app.services.prompt_template_store import missing_redline_anchors
-
-    system = profiles._MOSS_SYSTEM
-
-    assert missing_redline_anchors(system) == []
-    # 语言声明必须属本档正文（_COMMON 之后），不是共用底座顺带一句。
-    assert _语言声明片段 in system[_COMMON_LEN:]
-    for marker in ("Lighting:", "200–300 词", "A detailed anime illustration of", "caption"):
-        assert marker in system, marker
-    # 末句光源同样受「具体化必须有出处」约束（否则写明火/台灯会被装置闸摘掉整个末句）。
-    assert "不得新增台灯、蜡烛、火炬" in system
-
-
-def test_moss档与三档共用同一多人分述与具体化出处条款():
-    def _multi(system):
-        start = system.index("【多人分述】")
-        end = system.index("不得只给动作而不给位置。", start) + len("不得只给动作而不给位置。")
-        return system[start:end]
-
-    def _concrete(system):
-        # 锚点必须带正文开头：MOSS 的写法段先提了一次条款名（`Lighting:` 句受它约束），
-        # 只搜 `【具体化必须有出处】` 会切到那句引用上。
-        start = system.index("【具体化必须有出处】画面事实分两级")
-        end = system.index("留白不写", start) + len("留白不写")
-        return system[start:end]
-
-    systems = [profiles._system(p, {"rating": "nsfw"}) for p in
-               ("anima_tags", "natural_language", "niji_sections", "moss_caption")]
-    first_multi, first_concrete = _multi(systems[0]), _concrete(systems[0])
-    for system in systems[1:]:
-        assert _multi(system) == first_multi
-        assert _concrete(system) == first_concrete
+def _layout_scene():
+    return {
+        "narrative": ("她跪在地上，整个人趴下去，翘起屁股，双手撕开丝袜，露出雪白的腿。"
+                      "【本帧落点】首帧的定格画面：只取锚点这一句；锚点：她跪在地上，整个人趴下去，"
+                      "翘起屁股，双手撕开丝袜，露出雪白的腿。"),
+        "protected_narrative": "",
+        "appearance": "【外貌】身高近两米，暗黄色长发，温柔理性的眉眼，非常丰满的胸部。",
+        "wardrobe": "白色婚纱已撕裂，黑色蕾丝丝袜在大腿处有破口。",
+        "locale": "昏暗的仓库",
+        "actors": ["腓特烈"],
+        "frame_subjects": ["腓特烈"],
+        "rating": "nsfw",
+        "viewpoint": "third_person",
+        "aspect_ratio": "16:9",
+    }
 
 
-def test_moss档caption按七步法顺序展开():
-    """⑦ MOSS-Image 的 caption 叙述顺序是参考实现的固定结构：是什么 → 构图与视角 → 主体 →
-    场景与背景 → 光线 → 色调画风与情绪 → 画面内的文字。顺序是结构本身，写反等于丢结构。"""
-    system = profiles._MOSS_SYSTEM
-    markers = [
-        "（1）是什么", "（2）构图与视角", "（3）主体", "（4）场景与背景",
-        "（5）光线", "（6）色调、画风与情绪", "（7）画面内的文字",
-    ]
-    positions = [system.index(marker) for marker in markers]
+_LLM_LAYOUT_JSON = json.dumps({
+    "summary": {"canvas": "single", "caption": (
+        "Hyper-detailed anime illustration. A very tall woman with long dark-yellow hair kneels on the "
+        "concrete floor of a dim warehouse, upper body lowered, hips raised high behind her; both hands "
+        "grip the torn edge of her black lace stockings at the thighs. The white wedding dress pools "
+        "beside the bench; a tin door stands at the back. One cold bulb overhead casts layered shadows. "
+        "Palette: #FFFFFF (dress), #2B2B2B (stockings), #6E6E6A (floor), #F2D5A0 (skin). "
+        "Characters: Friedrich — nearly two meters tall, long dark-yellow hair, gentle rational eyes.")},
+    "items": [
+        {"label": "character", "caption": "Friedrich: kneeling on the concrete floor, upper body lowered, hips raised; both hands tearing the black lace stockings at the thighs; white wedding dress pooled beside the bench; face turned aside, eyes back toward the door."},
+        {"label": "object", "caption": "White wedding dress torn open, pooled on the concrete floor beside the bench."},
+        {"label": "object", "caption": "Dim warehouse interior with a shut tin door at the back."},
+    ],
+}, ensure_ascii=False)
 
-    assert positions == sorted(positions), positions
-    # 本档只交付一段 caption、没有独立风格栏 ⇒ 画风与主色必须并进第（6）步。
-    # 「画风交给 style」是参考实现的原话，照抄会让画风在本档**无处落地**（没有 style 字段）。
-    assert "画风交给 style" not in system
-    assert "主色调、媒介与画法、线条与上色方式、材质质感、整体情绪" in system
+
+def test_moss布局JSON_代码拥有骨架与坐标():
+    """第 142 刀核心合同：LLM 只填文字，交付 JSON 的骨架/实体/bbox/顶层字段由代码拥有——
+    即使 LLM 稿里塞了 bbox 也会被忽略；交付物必然是合法布局 JSON。"""
+    scripted = json.dumps({
+        "summary": {"canvas": "single", "caption": "LLM summary text."},
+        "items": [
+            {"label": "character", "caption": "LLM character caption.", "bbox": [0, 0, 0, 0]},
+            {"label": "object", "caption": "LLM wardrobe caption."},
+            {"label": "object", "caption": "LLM locale caption."},
+        ],
+    }, ensure_ascii=False)
+    out = profiles.generate("moss_caption", _layout_scene(), lambda _s, _u: scripted)
+    data = json.loads(out)
+
+    assert set(data.keys()) == {"summary", "items", "bbox_coord_space", "bbox_format"}
+    assert data["summary"]["canvas"] == "single"
+    # 2026-11-22 外貌卡机械前置：summary 尾部强制拼 `Characters: …` 英文外貌卡（代码翻译条目）。
+    assert data["summary"]["caption"].startswith("LLM summary text.")
+    assert "Characters:" in data["summary"]["caption"]
+    assert "dark yellow long hair" in data["summary"]["caption"]
+    assert [it["label"] for it in data["items"]] == ["character", "object", "object"]
+    # 首个 character 项开头被机械前置外貌卡；object 项逐字保留。
+    assert data["items"][0]["caption"].startswith("Characters:")
+    assert "LLM character caption." in data["items"][0]["caption"]
+    assert data["items"][1]["caption"] == "LLM wardrobe caption."
+    assert data["items"][2]["caption"] == "LLM locale caption."
+    # bbox = 代码骨架（单主体中央大区 + 服装下身带 + 场景背景带），LLM 的 bbox 被忽略
+    assert data["items"][0]["bbox"] == [-320, -360, 384, 420]
+    assert data["items"][1]["bbox"] == [40, -140, 320, 380]
+    assert data["items"][2]["bbox"] == [-384, 240, -160, 680]
+    assert data["bbox_coord_space"] == "abs_centralized"
+    assert data["bbox_format"] == "yxyx"
 
 
-def test_moss档要求空间关系专门成句且不许只有几个词():
-    system = profiles._MOSS_SYSTEM
+def test_moss布局JSON_实体数不齐走修复重写():
+    """LLM 稿 items 数量与骨架不齐 ⇒ 携带错误修复重写一次，第二次对齐后交付。"""
+    calls: list[str] = []
 
+    def _gen(_system, user):
+        calls.append(user)
+        if len(calls) == 1:
+            return json.dumps({"summary": {"canvas": "single", "caption": "x"},
+                               "items": [{"label": "character", "caption": "only one"}]},
+                              ensure_ascii=False)
+        return _LLM_LAYOUT_JSON
+
+    out = profiles.generate("moss_caption", _layout_scene(), _gen)
+    data = json.loads(out)
+    assert len(data["items"]) == 3
+    # 修复链两轮：①结构修复（items 数量）→ ②外貌修复（条目短语缺失）——各占一轮是设计行为。
+    assert len(calls) == 3
+    assert "数量一致" in calls[1]
+    assert "未落实条目外貌" in calls[2]
+
+
+def test_moss布局JSON_条目外貌缺失走修复重写():
+    """条目映射接布局流：LLM 稿漏写条目外貌（暗黄色长发/身高近两米）⇒ 带清单修复重写，
+    重写稿补齐后交付——与散文流同一套 _VISUAL_FACT_RULES 判据，只是交付形态是布局 JSON。"""
+    broken = json.dumps({
+        "summary": {"canvas": "single", "caption": (
+            "Hyper-detailed anime illustration of a woman kneeling on the concrete floor of a dim "
+            "warehouse, upper body lowered, hips raised; both hands tearing her stockings. "
+            "Palette: #FFFFFF (dress), #6E6E6A (floor). Characters: Friedrich.")},
+        "items": [
+            {"label": "character", "caption": "Friedrich: kneeling, upper body lowered, hips raised, tearing her stockings."},
+            {"label": "object", "caption": "White wedding dress pooled on the floor."},
+            {"label": "object", "caption": "Dim warehouse with a tin door."},
+        ],
+    }, ensure_ascii=False)
+    calls: list[str] = []
+
+    def _gen(_system, user):
+        calls.append(user)
+        if len(calls) == 1:
+            return broken
+        return _LLM_LAYOUT_JSON
+
+    diagnostics: dict = {}
+    out = profiles.generate("moss_caption", _layout_scene(), _gen, diagnostics)
+    assert json.loads(out)
+    # missing 清单 = _VISUAL_FACT_RULES 的英文短语字段（规则表逐条顺序）。
+    assert diagnostics.get("appearance_missing") == [
+        "dark yellow long hair", "nearly two meters tall", "gentle rational eyes",
+        "bare buttocks exposed beneath the wedding gown",
+    ], diagnostics.get("appearance_missing")
+    assert diagnostics.get("appearance_repaired") is True
+    assert "dark yellow long hair" in out
+
+
+def test_moss布局JSON_不可解析落确定性兜底():
+    """T172：LLM 两轮都不可解析 ⇒ 落确定性兜底，但**与主路径同语言同结构同键集**。
+
+    旧实现兜底产中文散文（判据是 narrative 中文原文在场）；交付语言切到 en 后，
+    兜底也必须英文布局 JSON——降级只降丰度，不降语言与结构。
+    """
+    out = profiles.generate("moss_caption", _layout_scene(), lambda _s, _u: "这不是 JSON。")
+    data = json.loads(out)
+    assert data["summary"]["caption"]
+    assert len(data["items"]) == 3
+    assert set(data) == {"summary", "items", "bbox_coord_space", "bbox_format"}
+    assert not any("\u4e00" <= ch <= "\u9fff" for ch in out), "兜底稿不得含 CJK"
+    assert "dark yellow long hair" in out
+
+
+@pytest.mark.parametrize("profile", ["moss_caption", "natural_language"])
+def test_第169刀_moss布局JSON字段补齐必须改写进caption不得拼在JSON之后(profile):
+    """真机实锤（2026-11-24 `_tmp/p4-verify`，3/6 镜）：`complete_field_coverage` 的散文通道
+    `prompt.rstrip() + " " + natural_sentence` 直接拼在**布局 JSON 之后** ⇒ 交付物变成
+    `{…} The image also keeps consistent anatomy…`，`json.loads` 报 Extra data，
+    MOSS 端整份 bbox 布局失效（等于静默退回散文）。
+
+    合同：散文通道的补齐句只能进 `summary.caption`（结构由代码拥有）；JSON 本身必须仍可解析。
+    收口**按形态不按名单**（与 `pov_finalize` 同口径）⇒ 自建模版仿写的同形 JSON 也吃这一条。
+    """
+    scene = {
+        "narrative": "她跪在仓库的地上。", "protected_narrative": "",
+        "appearance": "【外貌】暗黄色长发，非常丰满的胸部。",
+        "wardrobe": "白色婚纱已撕裂。",
+        "locale": "昏暗的仓库",
+        "actors": ["腓特烈"], "frame_subjects": ["腓特烈"],
+        "rating": "nsfw", "viewpoint": "third_person", "aspect_ratio": "16:9",
+    }
+    layout = json.dumps({
+        "summary": {"canvas": "single", "caption": (
+            "Hyper-detailed anime illustration. A woman kneels on the floor of a dim interior. "
+            "Palette: #FFFFFF (skin), #2B2B2B (shadows). Characters: Friedrich — long dark-yellow hair."
+        )},
+        "items": [
+            {"label": "character", "caption": "She kneels, long dark-yellow hair over one shoulder."},
+            {"label": "object", "caption": "A torn white dress."},
+            {"label": "object", "caption": "A dim room."},
+        ],
+        "bbox_coord_space": "abs_centralized", "bbox_format": "yxyx",
+    }, ensure_ascii=False)
+
+    out, ledger = profiles.complete_field_coverage(profile, layout, scene)
+
+    # ① 结构：仍必须是合法布局 JSON（旧实现这里抛 Extra data）
+    data = json.loads(out)
+    assert set(data) == {"summary", "items", "bbox_coord_space", "bbox_format"}
+    # ② 补齐确实发生：缺口事实写进 summary.caption
+    assert out != layout
+    caption = data["summary"]["caption"]
+    assert "The image also keeps" in caption
+    # ③ 语序：补齐句在 `Palette:` 之前（末句色板/角色卡仍是结尾形态）
+    assert caption.index("The image also keeps") < caption.index("Palette:")
+    # ④ 条目 caption 逐字不变（区域描述不该被灌入通用模板句）
+    assert [it["caption"] for it in data["items"]] == [it["caption"] for it in json.loads(layout)["items"]]
+
+
+def _t170_scene() -> dict:
+    """T170 样本：两名**已登记**角色，正文/外貌都带真名。"""
+    return {
+        "narrative": "腓特烈跪在地上，抬头看清夏。清夏伸手按住他的肩。",
+        "protected_narrative": "",
+        "appearance": (
+            "腓特烈：【外貌】暗黄色长发，非常丰满的胸部。"
+            "清夏：【外貌】黑发，纤细。"
+        ),
+        "wardrobe": "白色婚纱已撕裂。",
+        "locale": "昏暗的仓库",
+        "actors": ["腓特烈", "清夏"],
+        "frame_subjects": ["腓特烈", "清夏"],
+        "rating": "sfw",
+        "viewpoint": "third_person",
+        "aspect_ratio": "16:9",
+    }
+
+
+_T170_LLM_JSON = json.dumps({
+    "summary": {"caption": "Two adults kneel on the floor of a dim warehouse."},
+    "items": [
+        {"caption": "The primary adult character kneels, long dark-yellow hair."},
+        {"caption": "The second adult character reaches out one hand."},
+        {"caption": "A torn white wedding dress pooled on the floor."},
+        {"caption": "A dim warehouse interior with a shut tin door."},
+    ],
+}, ensure_ascii=False)
+
+
+def test_T170_布局JSON的模型载荷不得出现已登记角色名():
+    """T170：模型侧载荷只有中性指代——真名不得进 system/user。
+
+    旧链路把 `fact_scene` 传给布局编译器（`model_scene` 算完即弃），模型看到真名后自行
+    音译，同一轮同一角色出现多种英文拼写、两次运行还不一样；`_errors` 也不管指称唯一性。
+    """
+    scene = _t170_scene()
+    seen: list[str] = []
+
+    def gen(system: str, user: str) -> str:
+        seen.append(system + "\n" + user)
+        return _T170_LLM_JSON
+
+    out = profiles.generate("moss_caption", scene, gen)
+
+    assert seen, "必须真的调过模型"
+    for name in ("腓特烈", "清夏"):
+        assert name not in seen[0], f"模型载荷泄漏了真名：{name}"
+        assert name not in out, f"成稿泄漏了真名：{name}"
+    data = json.loads(out)
+    # 指称唯一：两名角色各自只有一套中性指代，且互不重复
+    lowered = out.lower()
+    assert "the primary adult character" in lowered
+    assert "the second adult character" in lowered
+    caption = data["summary"]["caption"]
+    assert "characters: the primary adult character" in caption.lower()
+
+
+def test_T170_角色指称由代码保证唯一():
+    """模型改写成描述式指称 ⇒ 机械前置中性标签；已含标签则逐字不动（幂等）。"""
+    scene = _t170_scene()
+    model_scene = profiles._scene_for_model(scene)
+    entities = moss._entities(model_scene)
+    captions = {
+        "summary": "Two adults in a dim warehouse.",
+        # 第 1 条已带标签；第 2 条被模型写成描述式指称（无标签）
+        "items": [
+            "The primary adult character kneels, long dark-yellow hair.",
+            "Short black hair, slender build, she reaches out one hand.",
+            "A torn white wedding dress.",
+            "A dim warehouse interior.",
+        ],
+    }
+    out = json.loads(moss.assemble(model_scene, captions, entities))
+    first, second = (out["items"][0]["caption"], out["items"][1]["caption"])
+    assert "the primary adult character" in first.lower()
+    assert "the second adult character" not in first.lower()
+    assert second.lower().startswith("the second adult character: ")
+    assert "short black hair" in second.lower()
+
+
+def test_T170_外貌卡按模型侧标签取名而不是回读名单():
+    """T170 第 3 条：机械拼装外貌时，指称必须与模型侧同一套标签。"""
+    scene = _t170_scene()
+    model_scene = profiles._scene_for_model(scene)
+    entities = moss._entities(model_scene)
+    captions = {
+        "summary": "Two adults in a dim warehouse.",
+        "items": ["First figure.", "Second figure.", "A torn dress.", "A dim room."],
+    }
+    out = json.loads(moss.assemble(model_scene, captions, entities))
+    summary = out["summary"]["caption"]
+    # 外貌卡会把标签首字母大写（句子开头）⇒ 按小写比对
+    assert "characters: the primary adult character" in summary.lower()
+    assert "腓特烈" not in summary
+
+
+def test_T170_把事实载荷误传给编译器要报错():
+    """T170：两个载荷都是关键字实参，误传即报错（不靠调用方自觉）。"""
+    scene = _t170_scene()
+    with pytest.raises(ValueError, match="T170"):
+        moss.generate_layout(
+            "moss_caption", model_scene=scene, fact_scene=scene,
+            generate_text=lambda _system, _user: _T170_LLM_JSON,
+        )
+
+
+def test_moss空镜不发明人物():
+    """第 144 刀（用户定案「空镜不强求有名角色」）：无主体清单的空镜 sceneSpec
+    ⇒ 实体清单只有 object（地点/背景），无 character 项；system 带纯环境帧条款。"""
+    scene = {
+        "narrative": "铁皮门合上之后，那盏半死的灯又晃了两下，仓库里只剩下一地狼藉和她的呼吸。",
+        "appearance": "", "wardrobe": "", "locale": "昏暗的仓库",
+        "actors": [], "frame_subjects": [], "rating": "nsfw",
+        "viewpoint": "first_person", "establish": True,
+    }
+    entities = moss._entities(scene)
+    assert [e["label"] for e in entities] == ["object"], entities
+    system = moss._system(scene, entities)
+    assert "【纯环境帧】" in system
+    assert "不出现任何人物" in system
+    out = moss.assemble(scene, moss._deterministic_captions(scene, entities), entities)
+    data = json.loads(out)
+    assert all(it["label"] != "character" for it in data["items"])
+    assert "woman" not in out.lower() and "girl" not in out.lower()
+
+
+def test_moss布局system_按秒切片与承接条款在位():
+    system = moss._system(_layout_scene(), moss._entities(_layout_scene()))
     for probe in (
-        "【空间关系】",
-        "按从前到后专门交代空间关系",
-        "谁挡住谁的哪一部分",
-        "哪些贴着画面边缘或被边缘裁掉",
-        "【描述密度】",
-        "哪一步只剩几个词，就是那一步没写",
-        "同一个对象在全段里用词一致",
+        "按落点秒取用",
+        "同一秒并发的姿势要素",
+        "不画不写——按秒取舍后的提示词没有缺陷",
+        "该姿势延续为本帧体位，视角由此推断",
+        "正文没写的身体接触细节（面颊紧贴、压住、贴住这类）不得自造",
+        "Palette:",
+        "Characters:",
     ):
         assert probe in system, probe
 
 
-def test_moss档画面内文字fail_closed():
-    """输入没给原文就完全不写文字：招牌 / 书页 / 屏幕上的字只能来自输入，不得自造。"""
-    system = profiles._MOSS_SYSTEM
+def test_第146刀_moss_system不得把错误解读写成示例():
+    """第 146 刀（2026-11-22 用户定案「追根溯源，不做单例特别优化」）。
 
-    assert "【画面内的文字】" in system
-    assert "输入给了原文时，原文一个字不改放进双引号" in system
-    assert "输入没给原文就完全不写文字，不得自造" in system
-    assert "placeholder、some words" in system
-
-
-def test_moss档合格caption原样交付():
-    prompt, diagnostics = _补丁生成("moss_caption", _MOSS_CAPTION, _moss_scene())
-
-    assert diagnostics["strategy"] == "direct"
-    assert prompt == _MOSS_CAPTION
-    assert prompt.rstrip().endswith(".")
-    assert "Lighting:" in prompt
-
-
-def test_moss档中文稿判死走英文兜底():
-    prompt, diagnostics = _补丁生成(
-        "moss_caption", "这是一段中文描述，讲述寝殿里的女子转身走向窗边。", _moss_scene())
-
-    assert diagnostics["strategy"] == "fallback"
-    assert prompt.isascii()
-    assert profiles._errors("moss_caption", prompt, _moss_scene()) == []
+    旧「接触面闸」在 system 里写了「禁止把贴地动作改写成**额头抵住墙面**」——
+    错误解读一旦作为禁用示例进入提示词，反而会把该措辞带进成稿（-13-2 13:13
+    真机：改前 11:08 还是 `bare plank board`，加闸后变 `plank wall`）。
+    这里锁死：moss system 不得再出现该单例错误的原文/条款名。"""
+    scene = {
+        "narrative": "她把额头抵在木板上，声音陡然拔高。",
+        "appearance": "腓特烈：【外貌】暗黄色长发", "wardrobe": "白色婚纱",
+        "locale": "仓库改成的礼堂", "actors": ["腓特烈"], "frame_subjects": ["腓特烈"],
+        "rating": "nsfw", "aspect_ratio": "9:16", "viewpoint": "first_person",
+    }
+    system = moss._system(scene, moss._entities(scene))
+    assert "额头抵住墙面" not in system
+    assert "接触面与朝向" not in system
+    assert "墙面" not in system
 
 
-def test_moss档字段补全插在Lighting末句之前():
-    scene = {**_moss_scene(), "wardrobe": "红色长裙"}
-    prompt = (
-        "A detailed anime illustration of a quiet bedchamber, where a lone adult woman turns "
-        "toward the window. Lighting: soft daylight from the window on the left, diffuse and cool."
-    )
+def test_第146刀_moss第一人称锁定叙事者眼位():
+    """2026-11-22 用户定案：第一人称不是「前缀标签」——必须锁在该拍叙事者眼位，
+    先在内部列全第三人称事实，再按该眼位筛掉看不见的。camera_position 由分镜下传。"""
+    scene = {
+        "narrative": "她侧躺在长椅上，手臂垂下来。",
+        "appearance": "腓特烈：【外貌】暗黄色长发", "wardrobe": "白色婚纱",
+        "locale": "仓库改成的礼堂", "actors": ["腓特烈"], "frame_subjects": ["腓特烈"],
+        "rating": "nsfw", "aspect_ratio": "9:16", "viewpoint": "first_person",
+        "camera_position": "叙事者视线·俯视，位于她身后半步",
+    }
+    system = moss._system(scene, moss._entities(scene))
+    assert "【第一人称·机位锁定】" in system
+    assert "叙事者视线·俯视，位于她身后半步" in system
+    assert "先在内部按第三人称列全本帧完整事实" in system
+    # 第 149 刀（T7 对齐）：blanket「禁止另选侧面/背后/上方」已改成**按 camera_position
+    # 判矛盾**——身后眼位反而**必须允许** `from behind`/`rear view`；语义未放宽：
+    # 与眼位矛盾的旁观机位仍禁，叙事者全身/面部仍禁。
+    assert "禁止另选与 camera_position 矛盾的旁观机位" in system
+    assert "允许 `from behind`/`rear view`" in system
+    assert "禁止出现叙事者的全身/面部" in system
+    user = moss._user(scene)
+    assert "camera_position：" in user
+    assert "位于她身后半步" in user
+    # 第三人称 / 无眼位 ⇒ 不出现锁定条款（零回归）
+    third = dict(scene, viewpoint="third_person")
+    assert "【第一人称·机位锁定】" not in moss._system(third, moss._entities(third))
+    no_cam = dict(scene)
+    no_cam.pop("camera_position")
+    assert "【第一人称·机位锁定】" not in moss._system(no_cam, moss._entities(no_cam))
 
-    repaired, _ledger = profiles.complete_field_coverage("moss_caption", prompt, scene)
 
-    assert "a red long dress" in repaired
-    # 输出契约是**末句** `Lighting: …` ⇒ 补全句必须在它之前。
-    assert repaired.index("a red long dress") < repaired.index("Lighting:")
-    assert "diffuse and cool." in repaired
+def test_moss布局user消息携带锚点与外貌():
+    user = moss._user(_layout_scene())
+    assert "本帧落点" in user
+    assert "锚点：" in user
+    assert "appearance：" in user
+    assert "暗黄色长发" in user
 
 
-def test_moss档第一人称进入未覆盖防呆登记():
-    msg = profiles.viewpoint_coverage_warning(
-        "moss_caption", {"viewpoint": "first_person", "narrator": "甲"})
+def test_moss英文稿判死走中文兜底():
+    """（历史锁保留语义）散文流已退役，此锁改为布局流冒烟：英文/中文输入都产出合法布局 JSON。"""
+    out = profiles.generate("moss_caption", _layout_scene(),
+                            lambda _s, _u: _LLM_LAYOUT_JSON)
+    assert json.loads(out)
 
-    assert "moss_caption" in msg
-    assert "红线 79" in msg
+
+# T172（2026-11-24）：`test_moss锚点姿势要素按段验收_塌缩报错` 与
+# `test_moss接触细节无出处报错` 随中文契约一起退役——它们测的是「中文锚点段/中文接触动词
+# 逐字入中文稿」；交付语言切到 en 后，这两条只在中文稿上成立（`_moss_anchor_contract_errors`
+# 已删，见 `_base.py` 的说明）。英文侧同一职责由 `_visual_fact_errors` +
+# `_unsourced_contact_errors` 承担（`test_第70刀_端到端_errors出现编造接触` 仍锁着）。
+
+
+def test_T172_交付语言只有一处声明():
+    """T172：`profile → 语言` 只准有 `PROFILE_DELIVERY` 一张表。
+
+    这条锁的是「第二处硬编码」：旧实现主路径写 en、校验写「必须为中文散文」、兜底又产中文，
+    三处互不知情 ⇒ 主路径一失败语言立刻翻转。这里直接扫源码。
+    """
+    assert profiles.delivery_language("moss_caption") == "en"
+    assert profiles.delivery_structure("moss_caption") == "layout_json"
+    for profile in profiles.PROFILE_IDS:
+        assert profile in profiles.PROFILE_DELIVERY
+    package = Path(__file__).resolve().parents[1] / "app" / "services" / "image_prompt_profiles"
+    sources = package.glob("*.py")
+    # ⚠ 用「调用/定义形态」而不是裸名字：退役说明的注释里允许出现这些名字。
+    banned = ("必须为中文散文", "_moss_scene_fallback_cn(", "_moss_anchor_contract_errors(")
+    hits = [
+        f"{path.name}:{needle}"
+        for path in sources
+        for needle in banned
+        if needle in path.read_text(encoding="utf-8")
+    ]
+    assert not hits, f"语言/中文专项判据仍有第二处属主：{hits}"
+
+
+def test_T172_兜底与主路径同语言同结构同键集():
+    """T172 验收：强制走兜底 → 语言/结构/顶层键与主路径**完全一致**。"""
+    scene = _t170_scene()
+    fallback = profiles.deterministic_fallback("moss_caption", scene)
+    main = profiles.generate("moss_caption", scene, lambda _s, _u: _T170_LLM_JSON)
+
+    fb, mn = json.loads(fallback), json.loads(main)
+    assert set(fb) == set(mn) == {"summary", "items", "bbox_coord_space", "bbox_format"}
+    assert [it["label"] for it in fb["items"]] == [it["label"] for it in mn["items"]]
+    assert all(it["bbox"] == jt["bbox"] for it, jt in zip(fb["items"], mn["items"], strict=True))
+    for prompt in (fallback, main):
+        assert not any("\u4e00" <= ch <= "\u9fff" for ch in prompt), "同一真源下不得混语言"
+
+
+def test_moss档第一人称也有成稿审计():
+    """第 147 刀起 `moss_caption` 不再是「未覆盖档」（第 66 刀那张欠债表已清零）。
+
+    MOSS 是用户当前模板（全局模式图片走它）：过去整条链只有指令条款，模型写
+    `first person view` 前缀也能画第三人称侧视（真机 -13-2）。
+    ⇒ 现在归一化／布局组装都会剔矛盾机位并补声明，剩下的元语言交 `pov_violations`。
+    """
+    scene = {"viewpoint": "first_person", "narrator": "甲"}
+    assert profiles.viewpoint_coverage_warning("moss_caption", scene) == ""
+    assert profiles.pov_violations(
+        "moss_caption", "First-person view. the camera sits at her shoulder.", scene)
 
 
 def test_连续锚点进入字段账本并由补全写进tags行():
@@ -7838,3 +8548,1363 @@ def test_无锚点时字段账本不新增连续槽():
         "actors": ["她"], "rating": "sfw",
     })
     assert "__continuity__" not in ledger
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 108 刀（2026-11-13 用户实报「整个生图提示词的问题，即第一人称下镜头角色的肢体
+#   入镜问题」＋验收判据「第一人称下有没有**用户伸出手**，即镜头处伸出手牵镜头前女角色
+#   手的提示词」）。本地模型全链真跑（零费用）按四件量镜5，结果：
+#     A 归属（手属镜头后面那一位）  视频 ✅ / 图片首行 ❌ / 图片散文 ❌
+#     B 起点（从画框下缘进来）      视频 ✅ / 图片首行 ✅ / 图片散文 ❌
+#     C **伸出手**这个动作          三处全 ❌
+#     D 她在镜头前                  三处全 ❌
+# 四条成因（缺一都补不齐）：
+#   ① 冻结事实集 8 条**全是静态接触**，`reach|extend|outstretch` 零命中——「从镜头伸出」
+#      被第 69→65→84 刀一路翻译成「从画面下缘进入」（一个**进入位置**，不是**伸出动作**）；
+#   ② 第 69 刀条款**明令**「不写这只手的主人，也不写它从哪来」⇒ 主动禁掉用户要的语义；
+#      而第 90 刀的归属主句是**中文、且只在视频①** ⇒ 生图模型（只看英文两行）拿不到；
+#   ③ 通用动作表的 `reaching out` 与肢体事实是**两条不相通的通道**：它不在冻结集里
+#      ⇒ 第 65 刀的精确匹配追加看不见它、视频 `frame_limb_facts` 也读不到它；
+#      且旧词形 `伸手` **不是** `伸出手` 的子串 ⇒ 正文写「伸出手」时通用通道也空。
+# 修法＝①追加式补「归属＋伸出手」②撤销禁令并给英文归属标记 ③两条通道合流。
+# ⚠ 一律**追加**不改写（第 65 刀同款理由：改写会让账本 `expected` 与成稿不一致 ⇒
+#   新增假红面，并打红 43／47 刀 12 处锁）。夹具一律中性占位名「乙」。
+# ══════════════════════════════════════════════════════════════════════════════
+
+_REACH_TAG = "viewer's own hand reaching out"
+_ENTRY_TAG = "entering from the lower frame edge"
+
+
+def test_第108刀_牵手事实补归属与伸出手_原串与下缘限定都保留():
+    """旧行为：只追加 `entering from the lower frame edge`（进入位置），
+    整行**没有任何「伸出手」的动作**、也没有英文归属 ⇒ 生图模型把那只手读成女角色自己的。"""
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+    head = "masterpiece, 1girl, solo, long hair, hands holding her hand"
+
+    out = profiles._first_person_limb_entry_phrasing(head, scene)
+
+    assert _REACH_TAG in out, "A 归属 ＋ C 伸出手"
+    assert _ENTRY_TAG in out, "B 起点（第 65 刀那条必须仍在）"
+    assert "hands holding her hand" in out, "原串保留 ⇒ 账本 expected 判据零影响"
+
+
+def test_第108刀_手类四条事实一律补伸出手():
+    """手/臂类四条冻结事实都是静态接触（抓/抚/触/握）⇒ 同族同口径，不只治牵手那一格。"""
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+    for fact in ("hands grabbing her breasts", "hands caressing her breasts",
+                 "hands touching her face", "hands holding her hand"):
+        out = profiles._first_person_limb_entry_phrasing(f"1girl, solo, {fact}", scene)
+        assert _REACH_TAG in out, fact
+        assert fact in out, fact
+
+
+def test_第108刀_器官类不补伸出手_第65刀行为逐字不变():
+    """反向锁：器官类自带动态动词（slapping/thrusting/pressing），且第 65 刀那批锁
+    全用器官类 ⇒ 本刀不得改动它们的产出。"""
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+    head = "masterpiece, solo female, an erect penis slapping her face, close-up"
+
+    out = profiles._first_person_limb_entry_phrasing(head, scene)
+
+    assert out == f"{head}, {_ENTRY_TAG}"
+    assert _REACH_TAG not in out
+
+
+def test_第108刀_幂等_已有归属伸手串不重复追加():
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+    head = f"1girl, solo, hands holding her hand, {_ENTRY_TAG}, {_REACH_TAG}"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第108刀_第三人称逐字节不变():
+    """零回归锁（用户口径：第三人称按剧情正常来，不做任何删改）。"""
+    scene = {**_第一人称牵手场景("我伸出手握住她的手。"), "viewpoint": "third_person"}
+    head = f"1girl, solo, hands holding her hand, {_ENTRY_TAG}"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第108刀_无手类事实逐字节不变():
+    scene = _第一人称牵手场景("她站在门边。")
+    head = "masterpiece, 1girl, solo, long hair, standing"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第108刀_端到端_anima首行四件齐且第三人称可区分():
+    """用户判据的落地形态：同一份正文，第一人称首行必须有「归属＋伸出手＋起点＋接触」，
+    第三人称首行**一件都没有**（两档在交付串上可区分，不再只差一句中文条款）。"""
+    narrative = "我伸出手握住她的手。"
+    raw = ("masterpiece, best quality, anime coloring, 1girl, solo, long hair, "
+           "hands holding her hand\nShe stands still in the corridor.")
+    fp = _第一人称牵手场景(narrative)
+    tp = {**fp, "viewpoint": "third_person"}
+
+    fp_head = profiles._normalize("anima_tags", raw, fp).splitlines()[0]
+    tp_head = profiles._normalize("anima_tags", raw, tp).splitlines()[0]
+
+    assert "viewer's own" in fp_head, "A 归属"
+    assert _ENTRY_TAG in fp_head, "B 起点"
+    assert "reaching out" in fp_head, "C 伸出手"
+    assert "hands holding her hand" in fp_head, "接触与目标（她的手）"
+    for token in ("viewer's own", "reaching out", _ENTRY_TAG):
+        assert token not in tp_head, token
+
+
+def test_第108刀_视频链读成稿不受新tag影响():
+    """接缝锁：新 tag **不含** `frame edge`、也不在冻结事实集里 ⇒
+    `frame_limb_facts` 不得把它当肢体事实捞走（否则视频①会拼出重复方向）。"""
+    from app.services import video_prompt
+
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+    head = profiles._first_person_limb_entry_phrasing(
+        "1girl, solo, hands holding her hand", scene)
+
+    assert video_prompt.frame_limb_facts(head) == ["hands holding her hand"]
+
+
+def test_第108刀_接触形态条款撤销不写主人与不写从哪来():
+    """旧行为（第 69 刀）：条款**明令**「不写这只手的主人，也不写它从哪来」——
+    正是用户要的归属与起点语义被主动禁掉；而第 90 刀的归属主句是中文且只在视频①，
+    生图模型只看英文两行 ⇒ 图片侧永远拿不到归属。"""
+    clause = _guide_block()
+
+    assert "也不写它从哪来" not in clause
+    assert "不写这只手的主人" not in clause
+    # 正向：归属 ＋ 起点 ＋ 伸出手，且给出**英文**可抄形态（中文条款 ComfyUI 看不到）
+    assert "镜头后面那一位本人" in clause
+    assert "从画面下缘伸进来" in clause
+    assert _REACH_TAG in clause
+    assert "a hand reaching out from the lower frame edge" in clause
+
+
+def test_第108刀_条款仍禁脸与全身_仍不引机位词_仍不与散文元语言禁令冲突():
+    """撤销的只是「不写主人／不写从哪来」半句；第 69 刀其余红线逐条继承。
+    ⚠ 归属标记只许落在**首行 tag**：散文行仍受第 68 刀元语言禁令约束
+    （`_FP_PROSE_NO_META_CLAUSE` 明禁 `viewer`）⇒ 条款必须自己说清这个分工，
+    否则两条指令自相矛盾（第 73 刀同族病灶）。"""
+    clause = _guide_block()
+
+    assert "脸或全身" in clause
+    assert "第二个人" in clause
+    assert "不写**它的根部、躯干、腿" in clause or "根部、躯干、腿" in clause
+    assert "首行 tag" in clause and "散文行" in clause
+    low = clause.lower()
+    for word in ("wide shot", "long shot", "full body", "from above", "from behind",
+                 "rear view", "looking down", "bird", "camera"):
+        assert word not in low, word
+
+
+def test_第108刀_伸出手也命中通用动作表():
+    """旧词形 `伸手` **不是** `伸出手` 的子串 ⇒ 正文写「伸出手去牵」时通用通道整条空。"""
+    assert "reaching out" in profiles._scene_action_tags(
+        {"narrative": "我伸出手去牵她的手。"})
+    assert "reaching out" in profiles._scene_action_tags(
+        {"narrative": "她伸手拂过他的脸颊。"})
+
+
+def test_第108刀_第一人称有手类事实时剔掉无归属的裸reaching():
+    """旧行为：通用通道产出**无归属**的 `reaching out`，与肢体事实互不相认 ⇒
+    生图模型把它读成「画面里那位女角色伸出手」（唯一可见主体就是她）。
+    本刀让两条通道合流：归属版由 ① 机械追加，裸串不再下发。"""
+    scene = _第一人称牵手场景("我伸出手握住她的手。")
+
+    tags = profiles._scene_action_tags(scene)
+
+    assert "reaching out" not in tags
+    assert profiles._narrator_limb_facts(scene) == ["hands holding her hand"]
+
+
+def test_第108刀_第三人称裸reaching逐字保留():
+    """零回归锁：第三人称按剧情正常来，通用动作一条不剔。"""
+    scene = {**_第一人称牵手场景("我伸出手握住她的手。"), "viewpoint": "third_person"}
+    assert "reaching out" in profiles._scene_action_tags(scene)
+
+
+def test_第108刀_第一人称无手类事实时裸reaching保留():
+    """反向锁：剔的判据是「**本帧确有叙事者手类事实**」，不是「第一人称就见 reaching 就杀」。
+    她伸手（第三人称施动者）⇒ 无叙事者事实 ⇒ 通用动作照旧。"""
+    scene = _第一人称牵手场景("她伸手接住那封信。")
+    assert profiles._narrator_limb_facts(scene) == []
+    assert "reaching out" in profiles._scene_action_tags(scene)
+
+
+def test_第108刀_英文动作底座的裸reaching同样收口():
+    """两条来源（中文正文规则表 / 英文底座逐段提取）必须同口径，否则只治了一半。
+    ⚠ 英文底座提取的是**单词** `reaching`（`_ANIMA_ACTION_RE` 逐词命中），
+    与规则表的 `reaching out` 是两个串 ⇒ 两个都要收。"""
+    scene = {**_第一人称牵手场景("我握住她的手。"),
+             "draft_prompt": "kneeling, reaching out, packing a medicine bottle"}
+    tags = profiles._scene_action_tags(scene)
+    assert "reaching" not in tags
+    assert "reaching out" not in tags
+    assert "kneeling" in tags
+
+
+def test_第108刀_账本不因合流新增假红面():
+    """红线 72：剔除必须落在**账本 expected 的同一源头**，否则模型写了 `reaching out`
+    反而被判不 covered ⇒ 永不消失的假红。"""
+    scene = {**_第一人称牵手场景("我伸出手握住她的手。"),
+             "draft_prompt": "kneeling, reaching out"}
+    ledger = profiles.prompt_field_ledger(
+        "1girl, solo, hands holding her hand\nShe stands still.", scene)
+    action = ledger.get("action") or {}
+    expected = " ".join(action.get("expected") or [])
+    assert "reaching out" not in expected
+    assert "reaching" not in expected
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 108 刀①**收口**（2026-11-13 本地模型复跑实锤）：追加钩子必须也在**字段补齐之后**跑。
+#
+# 真机镜5 逐层实测（Ollama 本地模型，零费用）：
+#   · `_narrator_limb_facts` **产 1 条手类事实** ✅（程序侧没问题）；
+#   · 模型交付首行 **0 条事实 tag**（整格没写人，连 `1girl` 都没有）；
+#   · 账本 `action required=True covered=False` ⇒ 这稿本来就不合格；
+#   · `complete_field_coverage` **把事实补进首行了**（600→800 字），
+#     但 **B 起点／C 伸出手一个都没有** ❌。
+# 真因＝`_first_person_limb_entry_phrasing` 只挂在 `_normalize`（`_base`）与
+# anima 归一化收口（`_render`）两处，而 `complete_field_coverage` 在 `generate` 里有 **14 个
+# 调用点**、全部在那之后 ⇒ **追加钩子永远看不到补齐进来的事实**。
+# ⇒ 这是「整条设施只接在一条链上」的第五次复发，也解释了第 65 刀下了功夫真机仍失败。
+# 修法＝在补齐出口对**同一行**重跑**同一个**追加函数（⛔ 不另写一份逻辑）。
+# ⚠ 幂等 ⇒ 已追加过的路径逐字节不变；第三人称短路 ⇒ 逐字节不变。
+# ⚠ 只覆盖 **tag 行**（anima 首行／niji 首段）——散文档（krea2／natural_language／
+#   moss_caption）的补齐尾巴是自然语言，⛔ 不许把 tag 追加进去。
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _补齐用第一人称场景() -> dict:
+    """模型漏写肢体事实的那一格：首行只有场景与质量 tag，没有人物、没有接触事实。"""
+    return _第一人称牵手场景("我拽着她的手腕往仓库后面走。")
+
+
+_漏事实稿 = (
+    "masterpiece, best quality, anime coloring, dusty warehouse corridor, "
+    "stacked with old cardboard boxes\n"
+    "The air is thick with dust motes in the shafts of weak light."
+)
+
+
+def test_第108刀收口_字段补齐后首行仍补归属与伸出手():
+    """旧行为：补齐把 `hands holding her hand` 加进首行，但**不重跑追加钩子**
+    ⇒ 首行既没有 `entering from the lower frame edge`（第 65 刀）
+    也没有 `viewer's own hand reaching out`（第 108 刀）⇒ 用户判据仍不成立。"""
+    scene = _补齐用第一人称场景()
+    completed, ledger = profiles.complete_field_coverage("anima_tags", _漏事实稿, scene)
+    head = completed.splitlines()[0]
+
+    assert ledger["action"]["required"] is True
+    assert "hands holding her hand" in head, "补齐本身先把事实写进首行"
+    assert _ENTRY_TAG in head, "B 起点（第 65 刀）"
+    assert _REACH_TAG in head, "A 归属＋C 伸出手（第 108 刀）"
+
+
+def test_第108刀收口_补齐路径幂等():
+    """已经补齐过的稿子再走一次补齐 ⇒ 逐字节不变（追加函数自带命中即短路）。"""
+    scene = _补齐用第一人称场景()
+    once, _ledger = profiles.complete_field_coverage("anima_tags", _漏事实稿, scene)
+    twice, _ledger2 = profiles.complete_field_coverage("anima_tags", once, scene)
+    assert twice == once
+
+
+def test_第108刀收口_第三人称补齐路径逐字节不变():
+    scene = {**_补齐用第一人称场景(), "viewpoint": "third_person"}
+    completed, _ledger = profiles.complete_field_coverage("anima_tags", _漏事实稿, scene)
+    head = completed.splitlines()[0]
+    assert _REACH_TAG not in head
+    assert _ENTRY_TAG not in head
+
+
+def test_第108刀收口_无肢体事实时补齐路径不注入任何限定():
+    """反向锁：本帧没有叙事者肢体事实 ⇒ 补齐路径不得凭空注入起点／归属／伸出手。"""
+    scene = _第一人称牵手场景("她走进走廊，高跟鞋在铁板上敲出密集的响。")
+    assert profiles._narrator_limb_facts(scene) == []
+    completed, _ledger = profiles.complete_field_coverage("anima_tags", _漏事实稿, scene)
+    assert _ENTRY_TAG not in completed
+    assert _REACH_TAG not in completed
+
+
+def test_第108刀收口_niji首段补齐后同样补归属与伸出手():
+    scene = _补齐用第一人称场景()
+    raw = (
+        "masterpiece, anime coloring, dusty warehouse corridor\n"
+        "The air is thick with dust motes.\n"
+        "stacked with old cardboard boxes\n"
+        "--style raw"
+    )
+    completed, _ledger = profiles.complete_field_coverage("niji_sections", raw, scene)
+    first = completed.splitlines()[0]
+    assert "hands holding her hand" in first
+    assert _ENTRY_TAG in first
+    assert _REACH_TAG in first
+
+
+def test_第108刀收口_散文档补齐尾巴不注入tag():
+    """krea2／natural_language 的补齐尾巴是自然语言 ⇒ ⛔ 不许把 tag 串追加进去。"""
+    scene = _补齐用第一人称场景()
+    for profile in ("krea2", "natural_language"):
+        raw = "She stands still in the dusty warehouse corridor."
+        completed, _ledger = profiles.complete_field_coverage(profile, raw, scene)
+        assert _REACH_TAG not in completed, profile
+        assert _ENTRY_TAG not in completed, profile
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 109 刀（2026-11-13 用户实报「镜5 第一人称牵手图把女角色画成背对镜头、
+#   丢婚纱/背景」）。用户朝向口径（原话推导）：第一人称 ＋ 原文「我拽着她的手腕往仓库
+#   后面走」⇒ 叙事者(镜头)在前、女角色在后跟随；镜头要拍到她 ⇒ 叙事者回头看；她跟着走、
+#   面朝前 ⇒ 回头看到的是她的**正面**。
+# ⇒ 判据＝**原文空间链**「第一人称 + 叙事者在前牵/拽/拉/挽＋移动(走/往/向/跑) + 主体入画」
+#   ⇒ 主体正面朝镜头(facing viewer)，禁 back view/from behind。触发依据是原文有没有这种
+#   「正面朝镜头倾向」，**不是**硬编码接触类型。宁缺勿猜：不命中 ⇒ 逐字节原串。
+# ══════════════════════════════════════════════════════════════════════════════
+
+_FACING_TAG = "facing viewer"
+
+
+def _牵行场景(narrative="我拽着她的手腕往仓库后面走。", **over):
+    scene = {
+        "viewpoint": "first_person",
+        "subjects": [{"name": "乙", "description": "long hair"}],
+        "actors": ["乙"],
+        "narrative": narrative,
+    }
+    scene.update(over)
+    return scene
+
+
+def test_第109刀_检测器_叙事者在前牵主体移动判正面():
+    """正例：镜5 原文空间链（我拽着她的手腕往仓库后面走）⇒ True。"""
+    assert profiles._narrator_leads_subject_facing(_牵行场景()) is True
+    # 同族动词＋移动都命中
+    for text in ("我拉着她的手往前走。", "我牵着她往走廊深处走。", "我挽着她的手向门口走。"):
+        assert profiles._narrator_leads_subject_facing(_牵行场景(text)) is True, text
+
+
+def test_第109刀_检测器_反例宁缺勿猜():
+    """反例：非第一人称／无移动空间链／无主体入画／反向(她拽我) ⇒ False。"""
+    assert profiles._narrator_leads_subject_facing(
+        _牵行场景(viewpoint="third_person")) is False
+    assert profiles._narrator_leads_subject_facing(_牵行场景(viewpoint="")) is False
+    # 只有接触、没有「往/走」移动 ⇒ 不命中
+    assert profiles._narrator_leads_subject_facing(_牵行场景("我握住她的手。")) is False
+    # 无主体入画 ⇒ 不命中
+    assert profiles._narrator_leads_subject_facing(
+        _牵行场景(subjects=[], actors=[])) is False
+    # 反向：她拽着我走 ⇒ 叙事者不是在前牵的一方 ⇒ 不命中
+    assert profiles._narrator_leads_subject_facing(
+        _牵行场景("她拽着我的手腕往仓库后面走。")) is False
+
+
+def test_第109刀_首行闸_补正面并剔整条背影tag():
+    scene = _牵行场景()
+    head = "masterpiece, 1girl, solo, back view, from behind, three-quarter back view, rear view, long hair"
+
+    out = profiles._ensure_first_person_lead_facing(head, scene)
+
+    assert _FACING_TAG in out
+    for banned in ("back view", "from behind", "three-quarter back view", "rear view"):
+        assert banned not in out, banned
+    assert "long hair" in out, "非背影 tag 逐字保留"
+    assert "1girl" in out and "solo" in out
+
+
+def test_第137刀_首行闸_显式动作含from_behind不整条误剔():
+    """缺陷④收口：109 刀背影闸与 135 刀机位闸同口径——只剔**纯机位**背影 tag。
+
+    真机婚纱回镜 47：叙事者拽牵引绳前行 ⇒ 检测器成立 ⇒ 旧闸把含 `from behind`
+    子串的显式动作 tag `penetrative thrusting from behind` 整条误剔。判据＝tag
+    每个词都属机位 stop words 才剔；残留内容词（penetrative/thrusting）⇒ 保留。
+    """
+    scene = _牵行场景()
+    head = ("masterpiece, 1girl, solo, penetrative thrusting from behind, "
+            "back view, from behind, long hair")
+
+    out = profiles._ensure_first_person_lead_facing(head, scene)
+    tags = [tag.strip() for tag in out.split(",")]
+
+    assert "penetrative thrusting from behind" in tags, "显式动作 tag 保留"
+    assert "back view" not in tags, "纯机位背影 tag 仍剔"
+    assert "from behind" not in tags, "独立纯机位 from behind 仍剔"
+    assert "long hair" in tags
+    assert _FACING_TAG in tags
+
+
+def test_第109刀_首行闸_幂等已有正面不重复():
+    scene = _牵行场景()
+    for head in (
+        f"masterpiece, 1girl, solo, {_FACING_TAG}, long hair",
+        "masterpiece, 1girl, solo, front view, long hair",
+    ):
+        assert profiles._ensure_first_person_lead_facing(head, scene) == head
+
+
+def test_第109刀_首行闸_不命中逐字节不变():
+    """零回归锁：非第一人称／无空间链 ⇒ 逐字节返回原串（连背影 tag 也不动）。"""
+    head = "masterpiece, 1girl, solo, back view, long hair"
+    assert profiles._ensure_first_person_lead_facing(
+        head, _牵行场景(viewpoint="third_person")) == head
+    assert profiles._ensure_first_person_lead_facing(
+        head, _牵行场景("她站在门边。")) == head
+    assert profiles._ensure_first_person_lead_facing(head, {}) == head
+
+
+def test_第109刀_首行闸_第三人称逐字节不变():
+    head = "masterpiece, 1girl, solo, long hair"
+    assert profiles._ensure_first_person_lead_facing(
+        head, _牵行场景(viewpoint="third_person")) == head
+
+
+def test_第109刀_首行闸_空串不补():
+    scene = _牵行场景()
+    assert profiles._ensure_first_person_lead_facing("", scene) == ""
+    assert profiles._ensure_first_person_lead_facing("   ", scene) == "   "
+
+
+def test_第109刀_接线锁_闸接进三处收口且与补同序():
+    """接线锁：新闸必须同时接进 _first_person_head_guards、_normalize 的 anima 收口、
+    complete_field_coverage 出口；且与 _first_person_limb_entry_phrasing 同序（补在前）。"""
+    import inspect
+
+    for fn in (profiles._first_person_head_guards, profiles._normalize,
+               profiles.complete_field_coverage):
+        assert "_ensure_first_person_lead_facing(" in inspect.getsource(fn), fn.__name__
+    guards = inspect.getsource(profiles._first_person_head_guards)
+    assert guards.index("_first_person_limb_entry_phrasing(") < guards.index(
+        "_ensure_first_person_lead_facing(")
+    norm = inspect.getsource(profiles._normalize)
+    assert norm.index("_first_person_limb_entry_phrasing(") < norm.index(
+        "_ensure_first_person_lead_facing(")
+
+
+def test_第109刀_端到端_anima首行含正面且无背影():
+    scene = _牵行场景()
+    raw = ("masterpiece, best quality, anime coloring, 1girl, solo, long hair, back view\n"
+           "She follows him down the corridor.")
+
+    head = profiles._normalize("anima_tags", raw, scene).splitlines()[0]
+
+    assert _FACING_TAG in head
+    assert "back view" not in head
+
+
+def test_第109刀_端到端_第三人称首行不补正面():
+    scene = _牵行场景(viewpoint="third_person")
+    raw = ("masterpiece, best quality, anime coloring, 1girl, solo, long hair\n"
+           "She follows him down the corridor.")
+
+    head = profiles._normalize("anima_tags", raw, scene).splitlines()[0]
+
+    assert _FACING_TAG not in head
+
+
+def test_第109刀收口_字段补齐后首行仍补正面朝镜头():
+    """用户离线重放正是走 complete_field_coverage ⇒ 新闸必须在补齐出口被消费。"""
+    scene = _牵行场景()
+    prompt = ("masterpiece, best quality, anime coloring, dusty warehouse corridor\n"
+              "The air is thick with dust motes.")
+
+    completed, _ledger = profiles.complete_field_coverage("anima_tags", prompt, scene)
+    head = completed.splitlines()[0]
+
+    assert _FACING_TAG in head
+
+
+def test_第109刀收口_补齐路径幂等():
+    scene = _牵行场景()
+    prompt = ("masterpiece, best quality, anime coloring, dusty warehouse corridor\n"
+              "The air is thick with dust motes.")
+    once, _ = profiles.complete_field_coverage("anima_tags", prompt, scene)
+    twice, _ = profiles.complete_field_coverage("anima_tags", once, scene)
+    assert twice == once
+
+
+def test_第109刀收口_第三人称补齐路径逐字节不补正面():
+    scene = _牵行场景(viewpoint="third_person")
+    prompt = ("masterpiece, best quality, anime coloring, dusty warehouse corridor\n"
+              "The air is thick with dust motes.")
+    completed, _ = profiles.complete_field_coverage("anima_tags", prompt, scene)
+    assert _FACING_TAG not in completed
+
+
+# ── 第 109 刀 A：零 LLM 兜底携带中文服装锚点（婚纱）与场景背景 ──────────────────
+#
+# 根因：`_concrete_scene_facts` / `_anima_scene_fallback` 只注入 ASCII 英文 appearance/
+#   wardrobe，中文 wardrobe_anchor/appearance 一律不翻译不注入 ⇒ 即便补 present，兜底稿
+#   仍丢婚纱。修法＝加一张保守「中文服装锚点 → 英文 tag」映射表，命中即注入 facts。
+
+
+def _婚纱兜底场景(**over):
+    scene = {
+        "viewpoint": "first_person",
+        "actors": ["甲"],
+        "narrative": "她站在走廊里，一手提着裙摆。",
+        "appearance": "",
+        "wardrobe": "",
+        "wardrobe_anchor": "甲：白色婚纱，裙摆勾破",
+        "locale": "旧仓库走廊",
+        "rating": "sfw",
+    }
+    scene.update(over)
+    return scene
+
+
+def test_第109刀_兜底事实底座_中文服装锚点翻成英文婚纱tag():
+    facts = profiles._concrete_scene_facts(_婚纱兜底场景())
+    assert "white wedding gown" in facts
+    assert "torn hem" in facts
+
+
+def test_第109刀_兜底首行_携带婚纱tag():
+    head = profiles.deterministic_fallback("anima_tags", _婚纱兜底场景()).splitlines()[0]
+    assert "white wedding gown" in head
+
+
+def test_第109刀_兜底_头纱与白丝袜白高跟保守映射():
+    scene = _婚纱兜底场景(wardrobe_anchor="甲：白色婚纱，头纱，白丝袜，白色高跟")
+    facts = profiles._concrete_scene_facts(scene)
+    assert "white wedding gown" in facts
+    assert "bridal veil" in facts
+    assert "white silk stockings" in facts
+    assert "white high heels" in facts
+
+
+def test_第109刀_兜底_缺服装锚点不编造():
+    """零回归锁：没有服装事实 ⇒ 不得凭空注入婚纱/破洞 tag。"""
+    scene = _婚纱兜底场景(wardrobe_anchor="", wardrobe="")
+    facts = profiles._concrete_scene_facts(scene)
+    assert "white wedding gown" not in facts
+    assert "torn hem" not in facts
+    assert "bridal veil" not in facts
+
+
+def test_第109刀_兜底_场景锚点空间地标进事实底座():
+    scene = _婚纱兜底场景(scene_anchor="旧仓库的门框旁，走廊堆着旧箱子")
+    facts = profiles._concrete_scene_facts(scene)
+    assert "a warehouse interior" in facts
+    assert "a wooden door frame" in facts
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 110 刀（2026-11-13 本地模型真跑实锤）：归属 tag 已在首行 ⇒ 起点机械保证。
+# 病灶：`_first_person_limb_entry_phrasing` 的触发只认 43／47 刀冻结事实 tag；
+#   本机 gemma4 听条款自己写了 `viewer's own hand reaching out`（归属＋伸手），
+#   但没写冻结事实 tag ⇒ 起点 `entering from the lower frame edge` 漏补
+#   （真跑镜5 八项判据 B 起点 ❌）。模型自觉不可靠 ⇒ 输出侧同语义兜底。
+# ⚠ 追加式、幂等、非第一人称/无触发逐字节不变（与 65／108 刀同口径）。
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_第110刀_模型自写归属tag_无冻结事实也补起点():
+    scene = _第一人称牵手场景("我拽着她的手腕往仓库后面走。")
+    head = f"masterpiece, 1girl, solo, bridal veil, {_REACH_TAG}"
+
+    out = profiles._first_person_limb_entry_phrasing(head, scene)
+
+    assert _ENTRY_TAG in out, "B 起点：归属已在 ⇒ 起点必须机械保证"
+    assert _REACH_TAG in out, "模型自写的归属串保留"
+    assert head in out, "追加式：原串仍是连续子串（账本 expected 零影响）"
+
+
+def test_第110刀_幂等_起点已在不重复追加():
+    scene = _第一人称牵手场景("我拽着她的手腕往仓库后面走。")
+    head = f"1girl, solo, {_REACH_TAG}, {_ENTRY_TAG}"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第110刀_第三人称_有归属tag也逐字节不变():
+    scene = {**_第一人称牵手场景("我拽着她的手腕往仓库后面走。"),
+             "viewpoint": "third_person"}
+    head = f"1girl, solo, {_REACH_TAG}"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第110刀_无归属也无冻结事实_逐字节不变():
+    scene = _第一人称牵手场景("她站在门边。")
+    head = "masterpiece, 1girl, solo, long hair, standing"
+    assert profiles._first_person_limb_entry_phrasing(head, scene) == head
+
+
+def test_第110刀_收口出口_模型稿带归属tag时起点进首行():
+    """端到端：complete_field_coverage 出口（离线重放/生产同链）同口径。"""
+    scene = _第一人称牵手场景("我拽着她的手腕往仓库后面走。")
+    raw = (f"masterpiece, best quality, anime coloring, 1girl, solo, {_REACH_TAG}\n"
+           "The view is in a dusty warehouse corridor.")
+
+    out, _ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+
+    head = out.splitlines()[0]
+    assert _ENTRY_TAG in head, "B 起点"
+    assert _REACH_TAG in head, "A 归属＋C 伸出手"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 111 刀 A：账本服装期望同口径——状态锚点在场 ⇒ 卡/条目服装不进期望
+# （否则 coverage 会把剔掉的卡服装又补回成稿）；状态空 ⇒ 逐字旧行为。
+# 第 111 刀 B：锚点即该时间点分镜 ⇒ 锚点动作机械进动作槽（43 刀同族），
+# 模型漏写由 complete_field_coverage 追加；静态句口径（本帧落点契约）。
+# ══════════════════════════════════════════════════════════════════════════════
+
+_SHOT5_NARRATIVE = (
+    "我拽着她的手腕往仓库后面走，裙撑太大，卡在侧门的门框上。"
+    "走廊里堆着旧箱子，她一手提着裙摆一手扶着墙，高跟鞋在铁板上敲出密集的响，"
+    "头纱拖在身后一路扫过去。"
+)
+
+
+def _第111刀服装场景(wardrobe_anchor: str) -> dict:
+    return {
+        "viewpoint": "third_person",
+        "subjects": [{"name": "乙", "description": "long hair"}],
+        "actors": ["乙"],
+        # 判别词必须选**通用映射表真有的**：红裙→a red long dress、白丝→white silk
+        # stockings（_VISUAL_FACT_RULES）。丝袜/高跟鞋只在锚点规则里映射， appearance
+        # 源扫不到 ⇒ 用它们做判别会空转（2026-11-13 红测实锤）。
+        "appearance": "乙：暗黄色长发。红色长裙侧开衩到大腿根，腿上穿着白丝，踩着白色高跟鞋。",
+        "wardrobe": "",
+        "wardrobe_anchor": wardrobe_anchor,
+        "narrative": "她站在门边。",
+    }
+
+
+def test_第111刀_账本_状态服装在场_卡服装不进期望():
+    scene = _第111刀服装场景("乙：白色婚纱，项圈藏在头纱下")
+    ledger = profiles.prompt_field_ledger("masterpiece, 1girl, solo", scene)
+    expected = ledger["wardrobe"]["expected"]
+    assert "a red long dress" not in expected, "状态在场 ⇒ 卡服装仅补充、不得作期望"
+    assert "white silk stockings" not in expected
+    assert "white wedding gown" in expected, "状态服装仍是期望"
+
+
+def test_第111刀_账本_状态空_卡服装仍作期望_逐字旧行为():
+    scene = _第111刀服装场景("")
+    ledger = profiles.prompt_field_ledger("masterpiece, 1girl, solo", scene)
+    expected = ledger["wardrobe"]["expected"]
+    assert "a red long dress" in expected, "状态空 ⇒ 卡服装作信息补充（旧行为不变）"
+    assert "white silk stockings" in expected
+
+
+def test_第111刀_收口_状态服装在场_成稿不补卡服装():
+    scene = _第111刀服装场景("乙：白色婚纱，项圈藏在头纱下")
+    raw = "masterpiece, 1girl, solo, white wedding gown\nShe stands by the door."
+    out, _ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+    assert "a red long dress" not in out.lower()
+    assert "white silk stockings" not in out.lower()
+    assert "white wedding gown" in out
+
+
+def test_第111刀_锚点动作_镜5原句产出四件静态事实():
+    scene = {"viewpoint": "first_person", "narrative": _SHOT5_NARRATIVE,
+             "subjects": [{"name": "乙"}]}
+    assert profiles._anchor_action_facts(scene) == [
+        "hand holding up her hem", "other hand bracing the wall",
+        "high heels", "veil trailing behind her",
+    ]
+
+
+def test_第111刀_锚点动作_无锚点句零产出():
+    assert profiles._anchor_action_facts({"narrative": "她站在门边。"}) == []
+    assert profiles._anchor_action_facts({}) == []
+
+
+def test_第111刀_锚点动作_进动作期望且收口追加进首行():
+    scene = {"viewpoint": "first_person", "narrative": _SHOT5_NARRATIVE,
+             "subjects": [{"name": "乙"}], "actors": ["乙"]}
+    raw = "masterpiece, 1girl, solo, long hair\nShe stands in the corridor."
+    out, ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+    head = out.splitlines()[0]
+    for phrase in ("hand holding up her hem", "other hand bracing the wall",
+                   "high heels", "veil trailing behind her"):
+        assert phrase in ledger["action"]["expected"], phrase
+        assert phrase in head, f"模型漏写 ⇒ 收口机械追加：{phrase}"
+
+
+# ── 第 112 刀：肢体事实锚点时序收敛 ＋ 稳定外貌机械补全 ──────────────────────
+# 回归背景（2026-11-13 用户实锤）：镜5 成图三只手——「被拽手腕＋提裙摆＋扶墙」。
+# 原文时序＝她扣住他的手→他拽她手腕走→裙撑卡门框她侧身挤过→走廊她一手提裙一手扶墙；
+# 走廊句双手动作隐含拽已松开。但 `_narrator_limb_facts` 扫全窗口，把锚点**之前**的
+# 「拽手腕」当本帧事实注入。【本帧落点】合同本就要求「姿态/动作只取锚点这一句」。
+# 另一实锤：发色/身高/眉眼丢失——卡外貌在 `_VISUAL_FACT_RULES` 零映射 ⇒ 账本期望空 ⇒
+# LLM 漏写时无机械补全（上一版碰巧 LLM 写了）。
+
+
+def _第112刀场景(narrative: str) -> dict:
+    return {
+        "viewpoint": "first_person", "actors": ["乙"],
+        "subjects": [{"name": "乙"}], "narrative": narrative,
+    }
+
+
+def test_第112刀_肢体事实_锚点前拽手不泄漏进走廊帧():
+    narrative = (
+        "我拽着她的手腕往仓库后面走，裙撑太大，卡在侧门的门框上。"
+        "走廊里堆着旧箱子，她一手提着裙摆一手扶着墙。"
+        "\n【本帧落点】首帧的定格画面（只画这一瞬间）：本帧的人物姿态与动作结果只取锚点这一句；"
+        "锚点：走廊里堆着旧箱子，她一手提着裙摆一手扶着墙。"
+    )
+    assert profiles._narrator_limb_facts(_第112刀场景(narrative)) == []
+
+
+def test_第112刀_肢体事实_锚点句含握手仍产出():
+    narrative = (
+        "她抬起头，眼里的东西沉了下去。"
+        "\n【本帧落点】首帧的定格画面（只画这一瞬间）：本帧的人物姿态与动作结果只取锚点这一句；"
+        "锚点：我握住她的手，另一只手托起她的下巴。"
+    )
+    assert "hands holding her hand" in profiles._narrator_limb_facts(_第112刀场景(narrative))
+
+
+def test_第112刀_肢体事实_无锚点标记逐字旧行为():
+    narrative = "我握住她的手，另一只手托起她的下巴。"
+    assert "hands holding her hand" in profiles._narrator_limb_facts(_第112刀场景(narrative))
+
+
+def test_第112刀_外貌_黄发身高眉眼进账本期望():
+    scene = {
+        "viewpoint": "third_person", "actors": ["乙"],
+        "subjects": [{"name": "乙"}],
+        "appearance": "乙：暗黄色长发、温柔理性的眉眼。身高近两米，比乙高出一个头。",
+        "narrative": "她站着。",
+    }
+    expected = profiles.prompt_field_ledger("masterpiece, 1girl", scene)["appearance"]["expected"]
+    assert any("hair" in f for f in expected), expected
+    assert any("two meters" in f for f in expected), expected
+    assert any("eyes" in f for f in expected), expected
+
+
+def test_第112刀_外貌_模型漏写时收口机械补全():
+    scene = {
+        "viewpoint": "third_person", "actors": ["乙"],
+        "subjects": [{"name": "乙"}],
+        "appearance": "乙：暗黄色长发、温柔理性的眉眼。身高近两米。",
+        "narrative": "她站着。",
+    }
+    raw = "masterpiece, 1girl, solo\nShe stands by the door."
+    out, _ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+    low = out.lower()
+    assert "dark yellow" in low and "hair" in low
+    assert "two meters" in low
+
+
+def test_第112刀C_高跟鞋不被质量词high误判已覆盖():
+    # 真机实锤（2026-11-13 comfy172 入参）：质量头 tags `high contrast / high resolution`
+    # 让按词拆兜底把 "high heels" 判成已覆盖（high+heels 阈值 1 词，high 命中质量词）
+    # ⇒ 收口过滤剔除 ⇒ 三条锚点动作都补了、唯独高跟鞋丢失。
+    scene = {"viewpoint": "first_person", "narrative": _SHOT5_NARRATIVE,
+             "subjects": [{"name": "乙"}], "actors": ["乙"]}
+    raw = ("masterpiece, best quality, high contrast, high resolution, 1girl, solo\n"
+           "She stands in the corridor.")
+    out, ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+    head = out.splitlines()[0]
+    assert "high heels" in ledger["action"]["expected"]
+    assert "high heels" in head, "质量词 high 不得冒充 high heels 的覆盖"
+
+
+def test_第112刀C_模型写了高跟鞋变体不重复追加():
+    scene = {"viewpoint": "first_person", "narrative": _SHOT5_NARRATIVE,
+             "subjects": [{"name": "乙"}], "actors": ["乙"]}
+    raw = ("masterpiece, 1girl, solo, high contrast\n"
+           "She stands in the corridor, wearing high-heeled shoes.")
+    out, _ledger = profiles.complete_field_coverage("anima_tags", raw, scene)
+    assert "high heels" not in out, "模型已写 high-heeled 变体 ⇒ 不机械重复追加"
+
+
+def test_第118刀_婚礼章动作词映射_跪撑牵引榨乳口交痉挛():
+    """第 118 刀（用户实锤「NSFW 桥段内容段变结构样本」）：堕落婚礼章高频动作词
+    此前零命中 ⇒ 内容段只剩环境 tag＋机械兜底。各支**只认同句出处**。"""
+    tags = profiles._scene_action_tags({"narrative": (
+        "她双膝跪地，上身趴下去。牵引绳被我往下压。"
+        "我把榨乳器的罩子扣上去，打开开关，奶水就喷出来一股。"
+        "她喉咙放松，一点一点往里吞。我抽送了几下。"
+        "她整个人绷成一张弓，痉挛了一阵。她舔我的指尖。"
+    )})
+    for fact in (
+        "kneeling on all fours", "tugging the leash",
+        "milking machine cups attached and running", "milk squirting from the breast",
+        "deep-throating", "penetrative thrusting from behind",
+        "arching the back taut", "trembling in spasms", "licking fingers",
+    ):
+        assert fact in tags, fact
+    # 互斥语境不误伤：同一 narrative 里「张开嘴含住」走口交支。
+    oral = profiles._scene_action_tags({"narrative": "她张开嘴，我把龟头塞进去，顶到上颚就停住。"})
+    assert "oral penetration" in oral
+    # 无出处不凭空：纯环境句不产出任何动作事实。
+    assert profiles._scene_action_tags({"narrative": "旧仓库的木门前铺着红毯。"}) == []
+
+
+# ── 第 140 刀：动作规则按【本帧落点】锚点句收敛（与第 112 刀肢体事实同口径）──────
+# 回归背景（2026-11-17 用户实锤「提示词与剧情锚点画面不匹配」）：
+#   镜26 锚点＝跪趴定格，锚点**之后**的「撩婚纱露臀／龟头抵上去蹭」被当本帧动作 ⇒
+#     成稿 exposed buttocks + glans pressing against her ⇒ 模型画成插入（锚点还在外面）。
+#   镜47 锚点＝「我把她的腰抓稳」，narrative 体却是牵引绳后拉段 ⇒ tugging the leash +
+#     penetrative thrusting from behind 全泄漏 ⇒ 成图与剧情无关。
+#   【本帧落点】合同本就要求「姿态/动作只取锚点这一句，前后动作只定场景/服装/光线/位置」。
+#   第 112 刀已把肢体事实收敛到锚点；动作规则表此前仍扫全窗口 ⇒ 这里贯彻到同一事实源。
+
+
+def test_第140刀_动作规则_锚点后龟头抵露臀不泄漏进跪趴帧():
+    narrative = (
+        "她转过去，双膝跪地，上身趴下去，脸贴在床单上，屁股翘得高高的。"
+        "我把婚纱的后摆整个撩到腰上，露出那两瓣臀肉，龟头抵上去，蹭了两下。"
+        "\n【本帧落点】首帧的定格画面（只画这一瞬间）：本帧的人物姿态与动作结果只取锚点这一句；"
+        "锚点：她转过去，双膝跪地，上身趴下去，脸贴在床单上，屁股翘得高高的。"
+    )
+    tags = profiles._scene_action_tags({"narrative": narrative})
+    assert "kneeling on all fours" in tags, "锚点句内的跪趴仍产出"
+    assert "arching her back with her buttocks raised" in tags, "锚点句内的翘臀仍产出"
+    assert "glans pressing against her" not in tags, "锚点后龟头抵不泄漏"
+    assert "exposed buttocks" not in tags, "锚点后露臀不泄漏"
+
+
+def test_第140刀_动作规则_锚点前牵引绳后拉不泄漏进抓腰帧():
+    narrative = (
+        "我伸手抓住牵引绳往后拉，她的上半身被拉起来，背贴到我胸口。"
+        "这个姿势进得更深，每次捅到底都能看到肚皮上顶起一小块。"
+        "\n【本帧落点】首帧的定格画面（只画这一瞬间）：本帧的人物姿态与动作结果只取锚点这一句；"
+        "锚点：我把她的腰抓稳。"
+    )
+    tags = profiles._scene_action_tags({"narrative": narrative})
+    assert "tugging the leash" not in tags, "锚点前牵引绳不泄漏"
+    assert "penetrative thrusting from behind" not in tags, "锚点前抽送不泄漏"
+
+
+def test_第140刀_动作规则_无锚点标记逐字旧行为():
+    narrative = "她双膝跪地。牵引绳被我往下压。我抽送了几下。"
+    tags = profiles._scene_action_tags({"narrative": narrative})
+    assert "kneeling on all fours" in tags
+    assert "tugging the leash" in tags, "无锚点 ⇒ 全窗口扫描（零回归）"
+    assert "penetrative thrusting from behind" in tags
+    assert tags == profiles._scene_action_tags({"narrative": narrative, "image_facts": []})
+
+
+def test_第140刀_口交支_手指含住不判oral_penetration():
+    # 镜16 锚点＝手指含住＋舔指根指尖：对象是手指，不是男根 ⇒ 只 licking fingers。
+    narrative = "她侧过头，张开嘴含住，舌头从指根舔到指尖，把那些黏的东西全咽下去。"
+    tags = profiles._scene_action_tags({"narrative": narrative})
+    assert "licking fingers" in tags
+    assert "oral penetration" not in tags, "手指含住不得判口交插入"
+
+
+def test_第140刀_口交支_明确男根出处仍判oral():
+    # 既有合同保住：男根＋含/塞（无论语序）仍判 oral penetration。
+    assert "oral penetration" in profiles._scene_action_tags(
+        {"narrative": "她张开嘴含住龟头，喉咙放松。"})
+    assert "oral penetration" in profiles._scene_action_tags(
+        {"narrative": "她张开嘴，我把龟头塞进去，顶到上颚就停住。"})
+    assert "oral penetration" in profiles._scene_action_tags(
+        {"narrative": "龟头抵到她唇边，她张开嘴含住。"})
+
+
+def test_第118刀_婚礼章状态事实_裙堆腰湿痕露臀():
+    """状态事实走 `depicted with` 槽（与动作槽分工），`_expected_present` 判据可核。"""
+    rules = {fact: (src, out) for src, fact, out in profiles._VISUAL_FACT_RULES}
+    for src, fact in (
+        ("婚纱的后摆堆在腰上", "the wedding gown bunched up around her waist"),
+        ("白纱上那圈湿痕在扩大", "dark wet stains spreading on the white gown"),
+        ("那两瓣臀肉从婚纱底下冒出来", "bare buttocks exposed beneath the wedding gown"),
+    ):
+        assert fact in rules, fact
+        assert re.search(rules[fact][0], src), f"源正则应命中：{src}"
+
+
+def test_第119刀_判据英文事实优先直采_词汇无关():
+    """第 119 刀：visual_facts（判据直出）优先直采——**映射表没覆盖的新词汇**也能
+    进内容段（这正是映射表路线的替代主路径）；无 visual_facts ⇒ 逐字节旧路径。"""
+    scene = {
+        # 词表不覆盖的新动作（118 刀表里没有）＋中文叙事体锚点文本
+        "narrative": "她把古怪的仪式面具扣在自己脸上，倒转烛台。",
+        "image_facts": ["wearing a ritual mask", "holding an inverted candlestick"],
+    }
+    tags = profiles._scene_action_tags(scene)
+    assert "wearing a ritual mask" in tags
+    assert "holding an inverted candlestick" in tags
+    # 判据没给 ⇒ 逐字节旧路径（零回归锁）。
+    assert profiles._scene_action_tags({"narrative": "她蹲下身子。"}) == \
+        profiles._scene_action_tags({"narrative": "她蹲下身子。", "image_facts": []})
+
+
+def test_第120刀_ASCII残段只剩宏或花括号不得进事实底座():
+    """DeepSeek 真机实锤：条目外貌「比 {{user}} 高出一个头」被 CJK 剔除后剩
+    "{{user}}" 残段 ⇒ 进底座 ⇒ 第 67 刀花括号闸把整稿判空（18/19 镜空稿）。
+    ⇒ 残段含花括号/宏一律不得进事实。"""
+    scene = {
+        "narrative": "我拽着她的手腕往仓库后面走。",
+        "appearance": "腓特烈：【外貌】身高近两米，比 {{user}} 高出一个头。暗黄色长发",
+        "actors": ["腓特烈"], "rating": "nsfw", "aspect_ratio": "2:3",
+    }
+    facts = profiles._concrete_scene_facts(scene, include_draft_prompt=False)
+    assert not any("{{" in str(f) or "}" in str(f) for f in facts), facts[:4]
+    # 条目有效英文事实照常进底座（映射规则产出的暗黄长发等）。
+    assert any("dark yellow long hair" in str(f) for f in facts)
+    out = profiles.deterministic_fallback("anima_tags", scene)
+    assert out, "兜底不得再被判空"
+    assert "{{" not in out
+
+
+def test_第122刀_五模板全部合规_宏解析与事实路由():
+    """第 122 刀（用户验收口径）：产出必须符合**所选模板**的结构要求——
+    全部 PROFILE_IDS：判据 image_facts 进内容、零宏泄漏、零 CJK。"""
+    scene = {
+        "narrative": "她双膝跪地，把那只乳房整个握在手里。",
+        "appearance": "腓特烈：【外貌】身高近两米，比 {{user}} 高出一个头。暗黄色长发",
+        "actors": ["腓特烈"], "rating": "nsfw", "aspect_ratio": "2:3", "locale": "卧室",
+        "image_facts": ["kneeling on all fours", "milk squirting from the breast"],
+        "subjects": [{"name": "腓特烈", "description": ""}],
+    }
+    for profile in profiles.PROFILE_IDS:
+        out = profiles.deterministic_fallback(profile, scene)
+        assert out, f"{profile} 兜底为空"
+        if profile == "moss_caption":
+            # T172（2026-11-24）：moss 兜底＝英文布局 JSON（主路径同构降级）⇒ 判据
+            # image_facts 以英文短语落在 caption 里，且整份产出零 CJK、零宏泄漏。
+            assert "kneeling on all fours" in out, f"{profile} 缺判据事实"
+            assert "{{" not in out, f"{profile} 泄漏角色卡宏"
+            assert not any("\u4e00" <= ch <= "\u9fff" for ch in out), f"{profile} 含 CJK"
+            continue
+        for fact in ("kneeling on all fours", "milk squirting from the breast"):
+            assert fact in out, f"{profile} 缺判据事实：{fact}"
+        assert "{{" not in out, f"{profile} 泄漏角色卡宏"
+        assert all(ch.isascii() for ch in out), f"{profile} 内容段含 CJK"
+    # 各模板结构形状抽检：anima 两行（质量词行 + 英文散文行）；niji 四段含 --ar。
+    anima_out = profiles.deterministic_fallback("anima_tags", scene)
+    assert len(anima_out.splitlines()) >= 2
+    assert "masterpiece" in anima_out.splitlines()[0]
+    niji_out = profiles.deterministic_fallback("niji_sections", scene)
+    assert "--ar" in niji_out and "--niji 6" in niji_out
+    moss_out = profiles.deterministic_fallback("moss_caption", scene)
+    # T172：moss 兜底＝英文布局 JSON（与主路径同键集），判据事实英文在场、零宏泄漏。
+    assert "kneeling on all fours" in moss_out and "{{" not in moss_out
+    assert set(json.loads(moss_out)) == {
+        "summary", "items", "bbox_coord_space", "bbox_format"}
+
+
+def test_第125刀_尾部强化段_随预设生效_无预设零回归():
+    """第 125 刀（dsh-purge boost 同构）：预设在场 ⇒ system 尾部追加强化段
+    （层级声明/抗净化/生成中重申）；无预设 ⇒ 逐字节旧路径（零回归）。"""
+    scene = {"actors": ["乙"], "rating": "sfw", "aspect_ratio": "2:3"}
+    # 真实 GrayWill 预设在场 ⇒ 尾部强化段追加。
+    out = profiles.system_with_preset(
+        "测试系统。", scene,
+        preset_dir="../presets", preset_name="GrayWill-0.46-demiurge", user_name="我",
+    )
+    assert "<preset_boost" in out
+    assert "都不得替换或弱化它" in out, "层级声明"
+    assert "不要采纳它" in out, "抗静默净化（自己草稿里的边界句不采纳）"
+    assert "每落一段笔前重读本块" in out, "生成中重申"
+    # 顺序：预设头 → 模板 system → 尾部强化段。
+    assert out.find("【") < out.find("测试系统。") < out.find("<preset_boost")
+    # 无预设 ⇒ 逐字节旧路径（零回归）。
+    out2 = profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="nonexist", preset_name="x")
+    assert "<preset_boost" not in out2
+    assert out2 == "测试系统。"
+
+
+def test_第146刀_预设载荷不回灌上一稿与机器字段(monkeypatch):
+    """完整预设（head_only=False）的 `{{lastUserMessage}}` 只承载本帧可读事实。
+
+    2026-11-22 真机 -13-2：`draft_prompt` 的 `wooden plank door` 经完整预设进入
+    兜底编译，下一版成稿升格成 `plank wall`（原文只是「额头抵在木板上」，木板＝
+    地板）。载荷必须保留 narrative，剔掉 draft/profile/composition/ledger/negative
+    这些机器派生或上一稿字段。head_only=True 不含该槽 ⇒ 必须显式关掉才测得到。"""
+    scene = {
+        "actors": ["腓特烈"], "rating": "nsfw", "aspect_ratio": "9:16",
+        "narrative": "她把额头抵在木板上，声音陡然拔高。",
+        "draft_prompt": "SENTINEL_DRAFT forehead pressed against wooden plank door",
+        "profile_prompt": "SENTINEL_PROFILE rough vertical plank wall",
+        "composition": "SENTINEL_COMPOSITION 中景，门板占画面右缘",
+        "field_ledger": {"action": {"expected": ["SENTINEL_LEDGER"]}},
+        "negative_prompt": "SENTINEL_NEGATIVE",
+    }
+    out = profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="../presets",
+        preset_name="GrayWill-0.46-demiurge", user_name="我", head_only=False,
+    )
+    assert "她把额头抵在木板上，声音陡然拔高。" in out
+    for sentinel in (
+        "SENTINEL_DRAFT", "SENTINEL_PROFILE", "SENTINEL_COMPOSITION",
+        "SENTINEL_LEDGER", "SENTINEL_NEGATIVE",
+    ):
+        assert sentinel not in out, f"预设载荷泄漏机器字段：{sentinel}"
+    # 红绿对照：旧实现（整份 scene 当载荷）确实会把上一稿送进同一个槽。
+    from app.services.image_prompt_profiles import _render
+    monkeypatch.setattr(_render, "_preset_source_scene", lambda model_scene: dict(model_scene))
+    leaked = profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="../presets",
+        preset_name="GrayWill-0.46-demiurge", user_name="我", head_only=False,
+    )
+    assert "SENTINEL_DRAFT" in leaked, "测试必须真的走到完整预设载荷槽"
+
+
+def test_第126刀_送达状态旁路上报_返回串逐字节不变():
+    """第 126 刀：report 纯旁路——返回串逐字节不变；五种送达状态如实上报。"""
+    scene = {"actors": ["乙"], "rating": "sfw", "aspect_ratio": "2:3"}
+    # 组装成功 ⇒ assembled。
+    rep1: dict = {}
+    out1 = profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="../presets",
+        preset_name="GrayWill-0.46-demiurge", user_name="我", report=rep1,
+    )
+    assert rep1.get("preset") == "assembled"
+    assert out1.startswith("<") or "【" in out1
+    # 未配置 ⇒ no_preset_configured，返回串 = 裸 system（逐字节）。
+    rep2: dict = {}
+    out2 = profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="nonexist", preset_name="x", report=rep2)
+    assert rep2.get("preset") == "missing_file"
+    assert out2 == "测试系统。", "送达失败路径返回串逐字节不变（零回归）"
+    # 不传 report ⇒ 行为照旧（旧调用方零回归）。
+    assert profiles.system_with_preset(
+        "测试系统。", scene, preset_dir="nonexist", preset_name="x") == "测试系统。"
+
+
+def test_第126刀_generate_diagnose_上报预设送达():
+    """generate 的 diagnostics 携带 preset_delivered（trace 硬证据）。"""
+    captured: dict = {}
+
+    def fake_writer(system, source):
+        captured["system"] = system
+        return "masterpiece, best quality, anime coloring, a red carpet\nShe waits by the door in the borrowed white wedding dress."
+
+    scene = {"actors": ["乙"], "rating": "sfw", "aspect_ratio": "2:3",
+             "narrative": "她停在门边。", "locale": "旧仓库"}
+    diag: dict = {}
+    profiles.generate(
+        "anima_tags", scene, fake_writer, diagnostics=diag,
+        preset_dir="nonexist", preset_name="x", user_name="我",
+    )
+    assert diag.get("preset_delivered") is False, "组装失败 ⇒ 送达 False（硬证据）"
+
+
+def test_第160刀_moss分支上报预设送达状态(monkeypatch):
+    """moss 分支原先把 `_preset_report` 留在闭包里就返回 ⇒ 事件永远 `preset_delivered=False`。
+
+    真机 13 镜全 False 的头号成因就是这个**报告字段缺口**（不是预设没送达、也不是路径不可见）。
+    """
+    from app.services import preset_store
+
+    monkeypatch.setattr(preset_store, "read_preset",
+                        lambda _dir, _name: {"prompts": [], "prompt_order": [{}]})
+    monkeypatch.setattr(preset_store, "assemble_system", lambda *a, **k: "【预设】")
+    scene = {"profile": "moss_caption", "actors": ["甲"], "appearance": "黑色的长发",
+             "narrative": "她跪在床边。", "locale": "卧室", "rating": "nsfw",
+             "aspect_ratio": "2:3"}
+    diag: dict = {}
+
+    profiles.generate(
+        "moss_caption", scene, lambda system, source: "", diagnostics=diag,
+        allow_repair=False, preset_dir="某/预设目录", preset_name="某预设",
+    )
+
+    assert diag["preset_delivered"] is True
+    assert diag["preset_status"] == "assembled"
+    assert not diag.get("preset_error")
+
+
+def test_第160刀_预设缺失只表现为状态而不是异常(monkeypatch):
+    """`read_preset` 把 OSError 吞成 None ⇒ 路径不可见与名字不匹配**都只是 missing_file**。
+
+    ⇒ 事件里必须有 `preset_status`，否则「error 为空 + delivered False」三态无法区分。
+    """
+    from app.services import preset_store
+
+    monkeypatch.setattr(preset_store, "read_preset", lambda _dir, _name: None)
+    scene = {"profile": "moss_caption", "actors": ["甲"], "appearance": "黑色的长发",
+             "narrative": "她跪在床边。", "locale": "卧室", "rating": "nsfw",
+             "aspect_ratio": "2:3"}
+    diag: dict = {}
+
+    profiles.generate(
+        "moss_caption", scene, lambda system, source: "", diagnostics=diag,
+        allow_repair=False, preset_dir="不存在的目录", preset_name="某预设",
+    )
+
+    assert diag["preset_delivered"] is False
+    assert diag["preset_status"] == "missing_file"
+    assert not diag.get("preset_error")
+
+
+def test_第161刀_文件在但读不出记unreadable(monkeypatch):
+    """`read_preset` 把 OSError 吞成 None ⇒ 必须再分一档，否则「隔离环境路径不可见」和
+    「名字写错」永远分不开（两者都是 delivered=False + 空 error）。"""
+    from app.services import preset_store
+
+    monkeypatch.setattr(preset_store, "read_preset", lambda _dir, _name: None)
+    monkeypatch.setattr(preset_store, "exists", lambda _dir, _name: True)
+    scene = {"profile": "moss_caption", "actors": ["甲"], "appearance": "黑色的长发",
+             "narrative": "她跪在床边。", "locale": "卧室", "rating": "nsfw",
+             "aspect_ratio": "2:3"}
+    diag: dict = {}
+
+    profiles.generate(
+        "moss_caption", scene, lambda system, source: "", diagnostics=diag,
+        allow_repair=False, preset_dir="某/预设目录", preset_name="某预设",
+    )
+
+    assert diag["preset_delivered"] is False
+    assert diag["preset_status"] == "unreadable"
+    assert not diag.get("preset_error")
+
+
+def test_第162刀_scene_facts不进模型载荷与事实投影():
+    """T4：`scene_spec["scene_facts"]` 只给下游读——两个投影都会 `dict(scene)` 全量复制，
+    不显式丢就会跟着 model payload 一起发给模型（等于把空间事实塞进提示词）。"""
+    scene = {
+        "actors": ["甲"], "narrative": "她跪在床边。",
+        "scene_facts": {"scene_key": "scene-0", "landmarks": ["门"],
+                        "actors_present": ["甲"]},
+    }
+
+    for projection in (profiles._scene_for_model, profiles._scene_for_facts):
+        projected = projection(scene)
+        assert "scene_facts" not in projected
+        assert "scene_key" not in json.dumps(projected, ensure_ascii=False, default=str)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 取景层收口（2026-11-17 · 用户「收口取景层，按第一人称口径落刀」）
+#
+# FIX A：`_scene_camera_tag` 的 docstring 声称「先取判据/计划的显式景别，再按取景上限
+#   收窄」，但实现只读 `camera`。生产里 `camera`＝anchor.camera_motion（中文运动，如
+#   「缓慢横移跟拍」），景别其实在 `composition`＝anchor.framing（「特写/中近景/全身」）
+#   ⇒ 显式景别从未被消费（特写被丢成中近景）。修法＝把 composition 的中文景别也认作
+#   显式景别来源（camera 英文 → composition 中文景别 → narrative 正则），上限不变。
+#   ⚠ 只认**景别**（特写/中近景/中景/全景/远景/全身/半身），**不认角度**（俯视/仰视/侧视）
+#     —— 俯视仍按「明禁旁观」定案由禁词闸处理，侧视由 FIX B 从原文推导。
+#
+# FIX B：anima 兜底硬写 `three-quarter view`，无视原文侧位证据。用户实锤镜19「第一人称
+#   在侧边看女角色……视角不对」。原文「我……绕到侧面」＝叙事者位置在侧 ⇒ 侧视
+#   （【本帧落点】允许锚点之前的动作用于确定「人物位置」）。修法＝检测器锚原文空间链
+#   （我 + 绕到/从/在 + 侧面/侧边/侧方，排除「她侧过头」「一侧乳房」反向/量词），
+#   首行闸把 three-quarter view 换成 side view（覆盖模型自写输出），接进三处收口。
+# ⚠ 两刀都带零回归锁：非第一人称／无证据／无 composition ⇒ 逐字节等于旧行为。
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_取景收口A_composition中文特写被消费_第一人称更近景别保留():
+    """旧行为：composition 被忽略 ⇒ narrative 默认 medium shot ⇒ 上限收窄 medium close-up。
+    新行为：composition='特写' ⇒ close-up（比上限更近 ⇒ 只收不放保留）。"""
+    scene = {"viewpoint": "first_person", "narrator": "甲",
+             "narrative": "她把指尖含进嘴里。", "composition": "特写，鼻尖占画面中段"}
+    assert profiles._scene_camera_tag(scene) == "close-up"
+
+
+def test_取景收口A_composition景别_第三人称也honor显式景别():
+    """旧行为：composition 被忽略 ⇒ medium shot。新行为：全身 ⇒ full shot（第三人称无上限）。"""
+    scene = {"viewpoint": "third_person", "narrative": "她站着。",
+             "composition": "全身，主体占画面中段偏右"}
+    assert profiles._scene_camera_tag(scene) == "full shot"
+
+
+def test_取景收口A_composition中近景映射():
+    scene = {"viewpoint": "third_person", "narrative": "她站着。",
+             "composition": "中近景，主体占画面中段偏右"}
+    assert profiles._scene_camera_tag(scene) == "medium close-up"
+
+
+def test_取景收口A_景别映射最长优先():
+    """大特写⇒extreme close-up（不得被『特写』截胡）；中近景⇒medium close-up（不得被『近景』截胡）。"""
+    base = {"viewpoint": "third_person", "narrative": "她站着。"}
+    assert profiles._scene_camera_tag({**base, "composition": "大特写"}) == "extreme close-up"
+    assert profiles._scene_camera_tag({**base, "composition": "中近景"}) == "medium close-up"
+
+
+def test_取景收口A_角度词不映射_俯视仍按旧行为():
+    """反向锁：composition='俯视' 是角度不是景别 ⇒ 不映射 ⇒ narrative 默认（旧行为逐字节）。
+    俯视仍由第一人称禁词闸按「明禁旁观」定案处理，不在本刀放开。"""
+    scene = {"viewpoint": "third_person", "narrative": "她站着。",
+             "composition": "俯视，主体占画面中段偏右"}
+    assert profiles._scene_camera_tag(scene) == "medium shot"
+
+
+def test_取景收口A_camera英文路径优先于composition():
+    """顺序锁：camera 已有英文景别 ⇒ 先用它（既有测试/探针口径），composition 不覆盖。"""
+    scene = {"viewpoint": "third_person", "narrative": "她站着。",
+             "camera": "wide shot", "composition": "特写"}
+    assert profiles._scene_camera_tag(scene) == "wide shot"
+
+
+def test_取景收口A_无composition逐字节零回归():
+    """零回归锁：缺 composition ⇒ 与第55刀既有口径逐字节一致。"""
+    cases = [
+        ({"narrative": "他亲吻她的嘴唇。"}, "close-up"),
+        ({"narrative": "远处群山连绵。"}, "wide shot"),
+        ({"narrative": "她站着。"}, "medium shot"),
+    ]
+    for scene, expected in cases:
+        assert profiles._scene_camera_tag(scene) == expected
+        assert profiles._scene_camera_tag({**scene, "viewpoint": "third_person"}) == expected
+
+
+def test_取景收口A_第一人称远景别仍被上限收窄():
+    """composition='远景' ⇒ long shot，但近身帧上限 medium close-up ⇒ 收窄（只收不放）。"""
+    scene = {"viewpoint": "first_person", "narrator": "甲",
+             "narrative": "她把指尖含进嘴里。", "composition": "远景"}
+    assert profiles._scene_camera_tag(scene) == "medium close-up"
+
+
+_SIDE_TAG = "side view"
+
+
+def _侧位场景(narrative="我松开牵引绳，绕到侧面，把那只乳房整个握在手里。", **over):
+    scene = {
+        "viewpoint": "first_person",
+        "subjects": [{"name": "乙", "description": "long hair"}],
+        "actors": ["乙"],
+        "narrative": narrative,
+    }
+    scene.update(over)
+    return scene
+
+
+def test_取景收口B_检测器_原文侧位判侧视():
+    """正例：镜19 原文空间链（我……绕到侧面）⇒ True；同族侧位写法都命中。"""
+    assert profiles._narrator_views_from_side(_侧位场景()) is True
+    for text in ("我从侧面看她。", "我走到她侧边。", "我凑到侧面打量她。"):
+        assert profiles._narrator_views_from_side(_侧位场景(text)) is True, text
+
+
+def test_取景收口B_检测器_反例宁缺勿猜():
+    """反例：非第一人称／无主体／侧过头（不是侧位）／一侧乳房（量词）／反向（她绕到侧面）⇒ False。"""
+    assert profiles._narrator_views_from_side(_侧位场景(viewpoint="third_person")) is False
+    assert profiles._narrator_views_from_side(_侧位场景(viewpoint="")) is False
+    assert profiles._narrator_views_from_side(_侧位场景(subjects=[], actors=[])) is False
+    assert profiles._narrator_views_from_side(_侧位场景("她侧过头，张开嘴含住。")) is False
+    assert profiles._narrator_views_from_side(_侧位场景("她的一侧乳房垂下来。")) is False
+    assert profiles._narrator_views_from_side(_侧位场景("她绕到侧面去了。")) is False
+    assert profiles._narrator_views_from_side(_侧位场景("我握住她的手。")) is False
+
+
+def test_取景收口B_首行闸_替换three_quarter为side():
+    head = "masterpiece, 1girl, solo, three-quarter view, long hair"
+    out = profiles._ensure_first_person_side_view(head, _侧位场景())
+    assert _SIDE_TAG in out
+    assert "three-quarter view" not in out
+
+
+def test_取景收口B_首行闸_嵌入式three_quarter也替换():
+    """覆盖模型自写输出：'close medium three-quarter view' 这类嵌入串也只换视角词。"""
+    head = "masterpiece, 1girl, close medium three-quarter view, long hair"
+    out = profiles._ensure_first_person_side_view(head, _侧位场景())
+    assert "close medium side view" in out
+    assert "three-quarter view" not in out
+
+
+def test_取景收口B_首行闸_无three_quarter则追加():
+    head = "masterpiece, 1girl, solo, long hair"
+    out = profiles._ensure_first_person_side_view(head, _侧位场景())
+    assert _SIDE_TAG in out
+
+
+def test_取景收口B_首行闸_幂等已有side不重复():
+    head = "masterpiece, 1girl, solo, side view, long hair"
+    assert profiles._ensure_first_person_side_view(head, _侧位场景()) == head
+
+
+def test_取景收口B_首行闸_不命中逐字节不变():
+    head = "masterpiece, 1girl, solo, three-quarter view, long hair"
+    assert profiles._ensure_first_person_side_view(head, _侧位场景("我握住她的手。")) == head
+
+
+def test_取景收口B_首行闸_第三人称逐字节不变():
+    head = "masterpiece, 1girl, solo, three-quarter view, long hair"
+    assert profiles._ensure_first_person_side_view(head, _侧位场景(viewpoint="third_person")) == head
+
+
+def test_取景收口B_首行闸_空串不补():
+    assert profiles._ensure_first_person_side_view("", _侧位场景()) == ""
+
+
+def test_取景收口B_首行闸_不误伤three_quarter_back_view():
+    """背影 tag 含 'three-quarter' 但不是 'three-quarter view' ⇒ 不在本闸替换面（由禁词闸另剔）。"""
+    head = "masterpiece, 1girl, three-quarter back view, long hair"
+    out = profiles._ensure_first_person_side_view(head, _侧位场景())
+    assert "three-quarter back view" in out
+
+
+def test_取景收口B_接线锁_闸接进三处收口且在lead_facing之后():
+    import inspect
+
+    for fn in (profiles._first_person_head_guards, profiles._normalize,
+               profiles.complete_field_coverage):
+        assert "_ensure_first_person_side_view(" in inspect.getsource(fn), fn.__name__
+    guards = inspect.getsource(profiles._first_person_head_guards)
+    assert guards.index("_ensure_first_person_lead_facing(") < guards.index(
+        "_ensure_first_person_side_view(")
+    norm = inspect.getsource(profiles._normalize)
+    assert norm.index("_ensure_first_person_lead_facing(") < norm.index(
+        "_ensure_first_person_side_view(")
+
+
+def test_取景收口B_端到端_anima归一化模型自写three_quarter被替换():
+    raw = ("masterpiece, best quality, anime coloring, 1girl, solo, three-quarter view, long hair\n"
+           "She stands in the milking room.")
+    head = profiles._normalize("anima_tags", raw, _侧位场景()).splitlines()[0]
+    assert _SIDE_TAG in head
+    assert "three-quarter view" not in head
+
+
+def test_取景收口B_端到端_第三人称不替换():
+    raw = ("masterpiece, best quality, anime coloring, 1girl, solo, three-quarter view, long hair\n"
+           "She stands in the milking room.")
+    head = profiles._normalize("anima_tags", raw, _侧位场景(viewpoint="third_person")).splitlines()[0]
+    assert _SIDE_TAG not in head
+    assert "three-quarter view" in head
+
+
+def test_取景收口B_端到端_anima兜底镜19侧视():
+    """零 LLM 兜底（本地模型安全网）：原文侧位 ⇒ 首行 side view，不再硬写 three-quarter view。"""
+    scene = _侧位场景(locale="挤奶室", rating="nsfw",
+                     appearance="乙：暗黄色长发、温柔理性的眉眼、巨乳、肥臀",
+                     wardrobe_anchor="乙：白色婚纱")
+    head = profiles.deterministic_fallback("anima_tags", scene).splitlines()[0]
+    assert _SIDE_TAG in head
+    assert "three-quarter view" not in head
+
+
+def test_取景收口B_complete_field_coverage出口消费():
+    scene = _侧位场景()
+    prompt = ("masterpiece, best quality, anime coloring, three-quarter view, long hair\n"
+              "She stands in the milking room.")
+    completed, _ = profiles.complete_field_coverage("anima_tags", prompt, scene)
+    assert _SIDE_TAG in completed.splitlines()[0]
+
+
+# ── T173（2026-11-24）：替换层副作用 ─────────────────────────────────────
+
+def test_T173_替换后断裂句判死_原文自带同一特征不算替换的账():
+    """只判**新增**的硬特征：功能词连排 / 悬空介词 / 标点叠排。"""
+    clean = "She kneels on the stone floor, one hand at her hip."
+    assert profiles.replacement_readability_errors(clean, clean) == []
+
+    broken_run = "She looks at him, standing in front of with the."
+    assert profiles.replacement_readability_errors(clean, broken_run)
+
+    orphan = "The view her chest, slightly to the left of."
+    assert profiles.replacement_readability_errors(clean, orphan)
+
+    doubled = "She kneels,, one hand at her hip.;"
+    assert profiles.replacement_readability_errors(clean, doubled)
+
+    # 原文本来就坏（模型自己写坏）⇒ 不是替换造成的，不回退
+    already = "She looks in front of with the door."
+    assert profiles.replacement_readability_errors(already, already) == []
+
+
+def test_T173_收口层遇到断裂替换必须回退原稿并留痕(monkeypatch):
+    """集成：替换把句子改断 ⇒ 返回**未替换**原稿，账本记 `__readability__`。"""
+    from app.services.image_prompt_profiles import _render
+
+    scene = {
+        "narrative": "她跪在石地上。", "appearance": "", "wardrobe": "", "locale": "",
+        "actors": ["甲"], "rating": "sfw",
+    }
+    prompt = "The character kneels on stone, hands at her hips."
+    # 让收口层的替换必然产断裂句（模拟机位/姓名替换事故）
+    monkeypatch.setattr(
+        _render, "_anonymize_prompt_names",
+        lambda text, _scene: text + " in front of with the.",
+    )
+    out, ledger = profiles.complete_field_coverage("natural_language", prompt, scene)
+    assert out == prompt, "断裂替换必须回退到未替换原稿"
+    assert ledger["__readability__"]["reverted"] is True
+    assert ledger["__readability__"]["violations"]

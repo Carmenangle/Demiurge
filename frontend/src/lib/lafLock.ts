@@ -3,8 +3,33 @@
 // 重造 URL 拼接、post 信封、来源守卫。握手时序各页不同故不强合并，仅收口这三个原语。
 
 // 锁定画布的 iframe 地址：ComfyUI 带 ?laf_lock=1 进入受控模式。
-export function lockUrl(comfyUrl: string): string {
-  return `${comfyUrl.replace(/\/$/, "")}/?laf_lock=1`;
+// laf_type 让子帧只取本图节点定义，避免启动时同步枚举数千个无关节点。
+export function lockUrl(comfyUrl: string, nodeTypes: readonly string[] = []): string {
+  const types = [...new Set(nodeTypes.map((type) => type.trim()).filter(Boolean))];
+  const query = types.map((type) => `&laf_type=${encodeURIComponent(type)}`).join("");
+  return `${comfyUrl.replace(/\/$/, "")}/?laf_lock=1${query}`;
+}
+
+export function workflowNodeTypes(workflow: unknown): string[] {
+  const types: string[] = [];
+  const addNodes = (nodes: unknown) => {
+    if (!Array.isArray(nodes)) return;
+    for (const node of nodes) {
+      const type = node && typeof node === "object"
+        ? (node as { type?: unknown; class_type?: unknown }).type
+          ?? (node as { class_type?: unknown }).class_type
+        : null;
+      if (typeof type === "string" && type.trim()) types.push(type.trim());
+    }
+  };
+  if (!workflow || typeof workflow !== "object" || Array.isArray(workflow)) return [];
+  addNodes((workflow as { nodes?: unknown }).nodes);
+  const definitions = (workflow as { definitions?: { subgraphs?: unknown } }).definitions;
+  for (const subgraph of Array.isArray(definitions?.subgraphs) ? definitions.subgraphs : []) {
+    addNodes((subgraph as { nodes?: unknown } | null)?.nodes);
+  }
+  if (!Array.isArray((workflow as { nodes?: unknown }).nodes)) addNodes(Object.values(workflow));
+  return [...new Set(types)];
 }
 
 // 完整功能画布地址：ComfyUI 带 ?laf_full=1，保留全部原生交互 + 父页面双向同步协议。

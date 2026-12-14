@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { NODE_VERIFY_GAPS_MS, isSoloNodeGraph, isNodeSizeFor } from "./workflowNodeGuard";
+import { NODE_VERIFY_GAPS_MS, isSoloNodeGraph, isNodeSizeFor, isSharedWorkflowGraph } from "./workflowNodeGuard";
 
 const graph = (nodes: unknown[]) => ({ workflow: { nodes } });
 
@@ -24,6 +24,27 @@ describe("isSoloNodeGraph", () => {
     expect(isSoloNodeGraph(undefined, "20")).toBe(false);
     expect(isSoloNodeGraph({}, "20")).toBe(false);
     expect(isSoloNodeGraph({ workflow: {} }, "20")).toBe(false);
+  });
+});
+
+describe("isSharedWorkflowGraph", () => {
+  const required = [
+    { id: 18, type: "KSampler" },
+    { id: 20, type: "EmptyLatentImage" },
+    { id: 22, type: "SaveImage" },
+  ];
+
+  it("完整图与所选节点同时存在时通过，允许 AI 追加节点", () => {
+    expect(isSharedWorkflowGraph(graph([...required, { id: 30, type: "LoadImage" }]), required, ["18", "22"])).toBe(true);
+  });
+
+  it("缺少未选中的上游节点也判失败，避免捕获残缺拓扑", () => {
+    expect(isSharedWorkflowGraph(graph(required.slice(0, 2)), required, ["18", "20"])).toBe(false);
+  });
+
+  it("所选节点缺失或类型被替换时判失败", () => {
+    expect(isSharedWorkflowGraph(graph(required.slice(0, 2)), required, ["18", "22"])).toBe(false);
+    expect(isSharedWorkflowGraph(graph([{ ...required[0], type: "Other" }, ...required.slice(1)]), required, ["18"])).toBe(false);
   });
 });
 

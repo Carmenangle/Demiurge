@@ -92,6 +92,10 @@ class TemplateRequest(BaseModel):
     video_size_from_template: bool = False
     # 2026-11-12：可选预编译 API 快照（AIO 子图展开后修复过的扁平图）；有它时提交直接用它
     api_workflow: dict | None = None
+    # 2026-11-17：整份原始工作流。单文件导入时前端没有 source_path（onPickFile 置空），
+    # 模板要独立于源文件就必须把图随保存一起带进来；缺了它这类模板存得下、提交却永远
+    # 400「缺少原始工作流文件」。扫目录建模板时可省略（后端自己读 source_path）。
+    workflow_data: dict | None = None
 
 
 @router.get("/templates")
@@ -161,6 +165,12 @@ def update_template(template_id: str, req: TemplateRequest) -> dict:
     if ("video_size_from_template" not in req.model_fields_set
             and existing.get("video_size_from_template")):
         data["video_size_from_template"] = True
+    # 同理：缺席≠删除。只改描述/参数的老请求不带 workflow_data，若按 None 落盘，
+    # save_template 会退回读 source_path；而单文件导入的模板 source_path 为空，
+    # 这一次「无关的编辑保存」就会把唯一一份整图抹掉，模板从此再也提交不了。
+    if ("workflow_data" not in req.model_fields_set
+            and isinstance(existing.get("workflow_data"), dict)):
+        data["workflow_data"] = existing["workflow_data"]
     return template_store.save_template(data, template_id)
 
 

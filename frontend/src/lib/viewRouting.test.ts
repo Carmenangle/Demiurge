@@ -109,16 +109,36 @@ describe("edit mode", () => {
 });
 
 describe("system navigation", () => {
-  it("places LoRA data beside tools and between model downloads and node management", () => {
+  it("keeps LoRA data between model downloads and node management, and no longer owns tools", () => {
+    // 2026-11-24：多功能工具提为一级栏目，system 只剩这三项
     expect(SECTION_SUBNAV.system.map((item) => item.id)).toEqual([
-      "models", "lora-data", "node-manager", "tools",
+      "models", "lora-data", "node-manager",
     ]);
   });
 });
 
+describe("tools navigation", () => {
+  it("is a top-level entry between system and guide (系统管理下方、新手指引上方)", () => {
+    expect(NAV_SECTIONS.map((s) => s.id)).toEqual([
+      "home", "assets", "workflows", "system", "tools", "guide",
+    ]);
+    expect(SECTION_SUBNAV.tools.map((item) => item.id)).toEqual(["all"]);
+  });
+
+  it("keeps the old #/system/tools deep link pointing at the tools page", () => {
+    // 旧书签不能静默掉到 system 首项（模型下载）
+    expect(parseRouteHash("#/system/tools")).toEqual(
+      { kind: "section", section: "tools", subView: "all", browseRepoId: null },
+    );
+    expect(parseRouteHash("#/tools/all")).toEqual(
+      { kind: "section", section: "tools", subView: "all", browseRepoId: null },
+    );
+  });
+});
+
 describe("guide navigation", () => {
-  it("is a top-level entry placed after system (新手指引在系统管理下方)", () => {
-    expect(NAV_SECTIONS.map((s) => s.id)).toEqual(["home", "assets", "workflows", "system", "guide"]);
+  it("is the last top-level entry (新手指引在多功能工具下方)", () => {
+    expect(NAV_SECTIONS.map((s) => s.id)).toEqual(["home", "assets", "workflows", "system", "tools", "guide"]);
   });
 
   it("drills into guide sections starting with quick-start", () => {

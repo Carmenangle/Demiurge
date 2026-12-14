@@ -299,6 +299,13 @@ def cancel(task_id: str) -> dict | None:
     if controller:
         controller.set()
     with get_connection() as connection:
+        connection.execute("begin immediate")
+        row = connection.execute(
+            "select session_id, need from workflow_build_tasks where id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            connection.rollback()
+            return None
         changed = connection.execute(
             """
             update workflow_build_tasks
@@ -308,10 +315,13 @@ def cancel(task_id: str) -> dict | None:
             """,
             (_now(), task_id),
         ).rowcount
-        if changed == 0 and connection.execute(
-            "select 1 from workflow_build_tasks where id=?", (task_id,)
-        ).fetchone() is None:
-            return None
+        connection.commit()
+    if changed == 1:
+        # 取消必须给会话留一条 assistant 终态消息。否则前端「思考中」消失、
+        # 用户消息后面没有回复，看起来就像对话链路被删除按钮截断了。
+        build_session_store.apply_task_cancelled(
+            str(row["session_id"]), task_id, str(row["need"] or ""),
+        )
     cleanup_finished()
     with _WAKE:
         _WAKE.notify_all()

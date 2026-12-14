@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { IMPORT_MEDIA_PER_BATCH, importStemKey, planImportBatches } from "./importBatches";
+import { IMPORT_MEDIA_PER_BATCH, importStemKey, planImportBatches, syncOpenDetailFromReceipt } from "./importBatches";
 
 const media = (names: string[]) => names.map((n) => new File([new Uint8Array(1)], n, { type: "image/png" }));
 const texts = (names: string[]) => names.map((n) => new File(["prompt"], n, { type: "text/plain" }));
@@ -66,5 +66,41 @@ describe("planImportBatches", () => {
       const txtCount = b.length - mediaCount;
       expect(txtCount).toBe(mediaCount);
     }
+  });
+});
+
+describe("syncOpenDetailFromReceipt", () => {
+  // 2026-11-20 用户报障：重拖「仅更新提示词」后，开着的详情弹窗仍显示旧提示词，
+  // 必须手动刷新前端才看得到。根因＝refresh 只重拉列表 items，active 是独立快照不跟着变。
+  const row = (id: string, prompt: string) => ({ id, prompt, repo_id: "r1" });
+
+  it("详情没开 ⇒ 不动、不重拉版本", () => {
+    const m = new Map([["a", row("a", "new")]]);
+    expect(syncOpenDetailFromReceipt(null, m)).toEqual({ next: null, refreshId: "" });
+  });
+
+  it("开着的详情不在回执里 ⇒ 原样不动（它的提示词这次没改）", () => {
+    const open = { id: "z", prompt: "old", repoId: "r1" };
+    const m = new Map([["a", row("a", "new")]]);
+    const r = syncOpenDetailFromReceipt(open, m);
+    expect(r.next).toBe(open);
+    expect(r.refreshId).toBe("");
+  });
+
+  it("命中回执 ⇒ 用新行覆盖弹窗内容、回报要重拉版本的 id，且保留 repoId", () => {
+    const open = { id: "a", prompt: "old", repoId: "r1", tags: ["x"] };
+    const m = new Map([["a", { id: "a", prompt: "new", repo_id: "r1", tags: [] as string[] }]]);
+    const r = syncOpenDetailFromReceipt(open, m);
+    expect(r.refreshId).toBe("a");
+    expect(r.next).not.toBe(open);
+    expect(r.next).toEqual({ id: "a", prompt: "new", repoId: "r1", repo_id: "r1", tags: [] });
+  });
+
+  it("回执含多条时只同步开着的那一条", () => {
+    const open = { id: "b", prompt: "old" };
+    const m = new Map([["a", row("a", "na")], ["b", row("b", "nb")]]);
+    const r = syncOpenDetailFromReceipt(open, m);
+    expect(r.refreshId).toBe("b");
+    expect(r.next?.prompt).toBe("nb");
   });
 });

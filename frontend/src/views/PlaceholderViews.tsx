@@ -5,6 +5,7 @@ import { ConfirmModal, PromptModal } from "../components/Modal";
 import { AssetFolderCards } from "../components/AssetFolderCards";
 import { useRepos } from "../stores/repos";
 import { resolvedEmbedModel, useSettings } from "../stores/settings";
+import { type Generation } from "../api/ai/rag";
 import { RepoGallery, type GenWithRepo } from "../components/RepoGallery";
 import {
   createAssetGroup, deleteAssetGroup, listAssetFolders, listAssetGroups,
@@ -13,8 +14,9 @@ import {
 } from "../api/ai";
 import {
   childFolderCards, childGroupCards, groupAncestorPath, groupFolderCards, repoFolderCards,
-  sortFolderCards, type FolderCard,
+  repoGroupCards, mergeSameDirNames, sortFolderCards, type FolderCard,
 } from "../lib/assetFolders";
+import { focusToScope, type FocusScope } from "../lib/assetFocus";
 import { repoChoicesFromRepos } from "../lib/repoPickTree";
 
 // 资产库：全站聚合 + 文件夹式导航（2026-11-16）。
@@ -30,22 +32,22 @@ import { repoChoicesFromRepos } from "../lib/repoPickTree";
 // provenance/市场搜索）；其 RAG 资产记录仍在合成库 `repo_web-materials`（source=
 // web/pixiv/danbooru），留作后续「上网素材页接检索」时复用，不进本聚合列表。
 
-type Scope =
-  | { kind: "root" }
-  | { kind: "repo"; repoId: string }
-  | { kind: "group"; groupId: string };
+type Scope = FocusScope;   // 落点判定纯函数 focusToScope 在 lib/assetFocus（2026-11-18 归位）
 
 type Dialog =
-  | { kind: "new"; parentId: string }
+  | { kind: "new"; parentId: string; repoId?: string }
   | { kind: "rename"; card: FolderCard }
   | { kind: "delete"; card: FolderCard }
   | null;
 
-export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }: {
+export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas, focusAsset, onConsumeFocus }: {
   /** 传完整生成记录（此前只传 image_url ⇒ 溯源元数据在发送链路上丢失） */
   onSendToChat: (g: GenWithRepo) => void;
   onSendAsRecipe?: (g: GenWithRepo) => void;
   onBatchSendToCanvas?: (items: GenWithRepo[]) => void;
+  /** 首页资产卡深链焦点（2026-11-18，一次性）：挂载即落组/作品 scope，并把资产交给画廊开详情弹窗 */
+  focusAsset?: Generation | null;
+  onConsumeFocus?: () => void;
 }) {
   const { repos } = useRepos();
   const { settings } = useSettings();
@@ -59,7 +61,9 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
   const repoChoices = useMemo(() => repoChoicesFromRepos(repos), [repos]);
   const repoSignature = repoIds.join(",");
 
-  const [scope, setScope] = useState<Scope>({ kind: "root" });
+  // 首页深链焦点：scope 与待打开的资产都在首帧取值（渲染期一次性），导航即落组/作品视图，不闪根目录
+  const [scope, setScope] = useState<Scope>(() => focusToScope(focusAsset));
+  const [focusGen, setFocusGen] = useState<Generation | null>(() => focusAsset ?? null);
   const [folders, setFolders] = useState<Record<string, AssetFolderSummary>>({});
   const [groups, setGroups] = useState<AssetGroupSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -119,30 +123,61 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
     if (!groups.some((g) => g.id === scope.groupId)) setScope({ kind: "root" });
   }, [groups, loading, scope]);
 
-  const rootCards = useMemo(
-    () => sortFolderCards([...repoFolderCards(repos, folders), ...groupFolderCards(groups)]),
-    [repos, folders, groups]);
+  // 深链焦点在挂载后到达（理论上只发生在已在资产库页时）：落 scope 并交给画廊，随即清空 App 的一次性状态
+  useEffect(() => {
+    if (!focusAsset) return;
+    setScope(focusToScope(focusAsset));
+    setFocusGen(focusAsset);
+    onConsumeFocus?.();
+  }, [focusAsset, onConsumeFocus]);
 
-  const repoScope = scope.kind === "repo" ? repos.find((r) => r.id === scope.repoId) : undefined;
+  // 根目录＝顶层仓库卡 + 归属根目录的组卡；同目录同名才合并（2026-12-02 用户语义：
+  // 「同一文件夹目录下不会有两个同名文件夹」，跨目录同名互不相干）。
+  const rootCards = useMemo(
+    () => sortFolderCards(mergeSameDirNames(
+      repoFolderCards(repos, folders),
+      groupFolderCards(groups, repoIds),
+    )),
+    [repos, folders, groups, repoIds]);
+
+  const repoScope = scope.kind === "repo" || scope.kind === "repoGroup"
+    ? repos.find((r) => r.id === scope.repoId) : undefined;
   const parentRepo = repoScope?.parentId ? repos.find((r) => r.id === repoScope.parentId) : undefined;
-  const groupScope = scope.kind === "group" ? groups.find((g) => g.id === scope.groupId) : undefined;
-  const childCards = useMemo(
-    () => (scope.kind === "repo" ? sortFolderCards(childFolderCards(repos, scope.repoId, folders)) : []),
-    [repos, folders, scope]);
+  const groupScope = scope.kind === "group" || scope.kind === "repoGroup"
+    ? groups.find((g) => g.id === scope.groupId) : undefined;
+  // 仓库视图的卡片区：直属子仓库 + 归属本仓库的顶层组（2026-11-25）。
+  // 组卡带「组」标签、右上角可改名/删组；点进去是组视图（组内图可来自任意仓库）。
+  const repoFolderAndGroups = useMemo(
+    () => (scope.kind === "repo"
+      // 同目录同名合并（2026-12-02）：本仓库视图里「子文件夹」与「挂在本仓库的组」同名 ⇒ 合成一张卡
+      ? sortFolderCards(mergeSameDirNames(
+        childFolderCards(repos, scope.repoId, folders),
+        repoGroupCards(groups, scope.repoId, repoIds),
+      ))
+      : []),
+    [repos, folders, groups, scope, repoIds]);
   const childGroups = useMemo(
     () => (scope.kind === "group" ? sortFolderCards(childGroupCards(groups, scope.groupId)) : []),
     [groups, scope]);
 
   const openFolder = (card: FolderCard) => {
+    // 同目录同名合并卡：进 union 视图（子仓库未归组图 + 同名组图同屏）
+    if (card.kind === "repo" && card.mergedGroupId) {
+      setScope({ kind: "repoGroup", repoId: card.id, groupId: card.mergedGroupId });
+      return;
+    }
     setScope(card.kind === "repo" ? { kind: "repo", repoId: card.id } : { kind: "group", groupId: card.id });
   };
 
-  // 新建组：根目录/组内新建、以及图片网格「批量转移到组」共用同一条链路（唯一写入口）
-  const createGroup = useCallback(async (name: string, parentId = ""): Promise<AssetGroupSummary | null> => {
+  // 新建组：根目录/仓库视图/组内新建、以及图片网格「批量转移到组」共用同一条链路（唯一写入口）。
+  // repoId 非空＝挂在那个仓库视图下（如「anima / 素材」）；子组忽略它、由后端继承父组归属。
+  const createGroup = useCallback(async (
+    name: string, parentId = "", repoId = "",
+  ): Promise<AssetGroupSummary | null> => {
     try {
-      const r = await createAssetGroup(name, parentId);
+      const r = await createAssetGroup(name, parentId, repoId);
       await reload();
-      showNote(`已新建组「${r.group.name}」`);
+      showNote(`已新建组「${r.group.name}」${repoId && !parentId ? "（在本仓库下）" : ""}`);
       return r.group;
     } catch (e) {
       showNote(`新建组失败：${(e as Error).message}`, true);
@@ -191,21 +226,40 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
   const crumbs: { label: string; onClick?: () => void }[] = [{ label: "资产库", onClick: () => setScope({ kind: "root" }) }];
   if (scope.kind === "group") {
     const path = groupAncestorPath(groups, scope.groupId);
+    // 归属仓库在组路径之前（资产库 / anima / 素材）：组挂在仓库下时，面包屑要能一级点回仓库
+    const top = path[0];
+    const homeRepo = top && !top.parent_id && top.repo_id
+      ? repos.find((r) => r.id === top.repo_id) : undefined;
+    if (homeRepo) {
+      crumbs.push({ label: homeRepo.name, onClick: () => setScope({ kind: "repo", repoId: homeRepo.id }) });
+    }
     path.forEach((group, i) => crumbs.push({
       label: group.name,
       onClick: i < path.length - 1 ? () => setScope({ kind: "group", groupId: group.id }) : undefined,
     }));
     if (path.length === 0) crumbs.push({ label: "组" });
   }
-  if (scope.kind === "repo") {
+  if (scope.kind === "repo" || scope.kind === "repoGroup") {
     if (parentRepo) {
       crumbs.push({ label: parentRepo.name, onClick: () => setScope({ kind: "repo", repoId: parentRepo.id }) });
     }
-    crumbs.push({ label: repoScope?.name || "仓库" });
+    if (scope.kind === "repoGroup") {
+      // 合并视图：文件夹名已代表「子文件夹 + 同名组」，不再重复追加组名
+      crumbs.push({ label: repoScope?.name || groupScope?.name || "文件夹",
+        onClick: () => setScope({ kind: "repo", repoId: scope.repoId }) });
+    } else {
+      crumbs.push({ label: repoScope?.name || "仓库" });
+    }
   }
+
+  // 深链焦点消费回调（稳定引用：RepoGallery 的打开 effect 以它为依赖，别让它每次渲染换身份）
+  const releaseFocus = useCallback(() => setFocusGen(null), []);
 
   const gallery = (props: {
     repoIds: string[]; groupId?: string; groupName?: string; ungroupedOnly?: boolean;
+    newGroupRepoId?: string;
+    /** 同目录同名合并视图（2026-12-02）：显示「未归组图 + 这些组内的图」的并集 */
+    includeGroupIds?: string[];
   }) => (
     <RepoGallery
       repoIds={props.repoIds}
@@ -220,9 +274,13 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
       groupId={props.groupId}
       groupName={props.groupName}
       ungroupedOnly={props.ungroupedOnly}
+      includeGroupIds={props.includeGroupIds}
+      newGroupRepoId={props.newGroupRepoId}
       assetGroups={groups}
       onMoveToGroup={moveToGroup}
       onCreateGroup={createGroup}
+      focusGen={focusGen}
+      onFocusOpened={releaseFocus}
     />
   );
 
@@ -238,6 +296,12 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
         <button className="btn primary" onClick={() => setDialog({ kind: "new", parentId: scope.groupId })}
           title="在这个组里新建子组（组中组，可无限嵌套；组只是分类，不落盘）">
           <Plus size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />新建子组
+        </button>
+      ) : scope.kind === "repo" ? (
+        <button className="btn primary"
+          onClick={() => setDialog({ kind: "new", parentId: "", repoId: scope.repoId })}
+          title="在这个仓库下新建组：组卡会出现在本文件夹里（可随时改名/删除；组只是分类，不落盘）">
+          <Plus size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />新建组
         </button>
       ) : undefined}
     >
@@ -264,7 +328,9 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
               <span className="asset-crumb-hint">
                 {scope.kind === "group"
                   ? "组：虚拟文件夹，可无限嵌套子组；删组/移出组都不删图"
-                  : "文件夹：张数不含已转移到组的图"}
+                  : scope.kind === "repoGroup"
+                    ? "合并视图：同一目录下同名的文件夹与组合为一张，这里显示全部图"
+                    : "文件夹：张数不含已转移到组的图"}
               </span>
             </div>
           )}
@@ -291,14 +357,25 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
           )}
           {scope.kind === "repo" && (
             <>
-              {childCards.length > 0 && (
+              {repoFolderAndGroups.length > 0 && (
                 <>
-                  <div className="asset-section-title">子文件夹（{childCards.length}）</div>
-                  <AssetFolderCards cards={childCards} onOpen={openFolder} />
+                  <div className="asset-section-title">子文件夹与组（{repoFolderAndGroups.length}）</div>
+                  <AssetFolderCards cards={repoFolderAndGroups} onOpen={openFolder}
+                    onRenameGroup={(card) => setDialog({ kind: "rename", card })}
+                    onDeleteGroup={(card) => setDialog({ kind: "delete", card })}
+                    onNewGroup={() => setDialog({ kind: "new", parentId: "", repoId: scope.repoId })} />
                 </>
               )}
-              {gallery({ repoIds: [scope.repoId], ungroupedOnly: true })}
+              {gallery({ repoIds: [scope.repoId], ungroupedOnly: true, newGroupRepoId: scope.repoId })}
             </>
+          )}
+          {scope.kind === "repoGroup" && (
+            // 同目录同名合并视图（2026-12-02）：子文件夹未归组图 + 同名组图同屏（如 Anima/角色甲 4+6=10 张）
+            gallery({
+              repoIds: [scope.repoId],
+              includeGroupIds: [scope.groupId],
+              newGroupRepoId: scope.repoId,
+            })
           )}
           {scope.kind === "group" && (
             <>
@@ -321,13 +398,16 @@ export function AssetsView({ onSendToChat, onSendAsRecipe, onBatchSendToCanvas }
       {/* 组名输入（新建/重命名共用 PromptModal；空名由 PromptModal 自身拦下） */}
       {dialog?.kind === "new" && (
         <PromptModal
-          title={dialog.parentId ? "新建子组（组中组）" : "新建组（资产库虚拟文件夹）"}
+          title={dialog.parentId
+            ? "新建子组（组中组）"
+            : dialog.repoId ? "新建组（挂在当前仓库下）" : "新建组（资产库虚拟文件夹）"}
           confirmText="创建"
           defaultValue="" onCancel={() => setDialog(null)}
           onConfirm={(value) => {
             const parentId = dialog.parentId;
+            const repoId = dialog.repoId || "";
             setDialog(null);
-            void createGroup(value, parentId);
+            void createGroup(value, parentId, repoId);
           }} />
       )}
       {dialog?.kind === "rename" && (

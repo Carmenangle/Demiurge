@@ -131,6 +131,7 @@ def _preprocess(image_path: Path, input_size: int = _INPUT_SIZE, layout: str = "
     """图片 → [1,N,N,3] 或 [1,3,N,N] float32（白底 pad 正方形 → BICUBIC → RGB→BGR，保持 0–255）。"""
     import numpy as np
     from PIL import Image, ImageOps
+    from app.services import image_guard  # noqa: F401 — 解码像素上限属主
 
     with Image.open(image_path) as opened:
         img = ImageOps.exif_transpose(opened).convert("RGB")

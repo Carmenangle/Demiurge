@@ -124,6 +124,19 @@ def test_task_plan_and_failure_are_persisted_without_recreating_deleted_session(
     assert bss.apply_task_result("missing", "task", "direct", "继续", result={}) is False
 
 
+def test_cancelled_task_appends_stop_notice_once_without_touching_graph():
+    bss.save_session("cancel", "C", [{"role": "user", "text": "二次采样"}], {"old": {}})
+
+    assert bss.apply_task_cancelled("cancel", "task-cancel", "帮我搭建二次采样文生图")
+    assert bss.apply_task_cancelled("cancel", "task-cancel", "帮我搭建二次采样文生图")
+
+    saved = bss.get_session("cancel")
+    notices = [msg for msg in saved["msgs"] if msg.get("task_id") == "task-cancel"]
+    assert len(notices) == 1
+    assert "已停止" in notices[0]["text"]
+    assert saved["graph"] == {"old": {}}
+
+
 def test_stale_frontend_save_does_not_erase_unseen_task_result():
     old_graph = {"old": {}}
     new_graph = {"new": {}}

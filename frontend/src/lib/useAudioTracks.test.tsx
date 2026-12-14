@@ -461,7 +461,11 @@ describe("T2.2-C1 视图接线形态锁", () => {
     // IllustrationSubmit 的 8 个 shot 字段、事件透传与 `:merged` 重试分支（+30 行）。
     // 2026-11-13 视频链／参考图槽位接线把视图从 1700 行推到 1748 行；新基线 1750，
     // 仍然只降不升 —— 音频家族若被搬回视图会涨 90+ 行，本闸照样拦得住。
-    expect(viewLines).toBeLessThanOrEqual(1750);
+    // 2026-11-24：基线 1750 → 1752。原因是第 165 刀 T10 分镜序列字段透传（shotSequenceId /
+    // shotTotal / shotType 等）落在 useChatSession，涨 2 行——属**功能增长**，不是
+    // 质量退化；本闸的本意是防「音频家族搬回视图」这类膨胀，不是禁止加字段。
+    // ⛔ 不许为了过闸去 trim 代码；要再涨就得再论证一次。
+    expect(viewLines).toBeLessThanOrEqual(1752);
     expect(seamLines).toBeLessThanOrEqual(240);
   });
 

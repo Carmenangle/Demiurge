@@ -1064,3 +1064,21 @@ def test_fetch_page_text_重定向循环超限判失败(monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", LoopClient)
     assert ws.fetch_page_text("https://loop.test/start") == ""
+
+
+# ── filter_relevance 开关（节点仓库推荐域自带判据，需绕过散文过滤） ──
+
+def test_filter_relevance_默认过滤_显式关闭则保留():
+    """默认行为不变（散文相关性过滤生效）；filter_relevance=False 时原样返回。
+
+    为什么需要开关：camelCase 节点名（ImageUpscaleWithModel）与仓库标题的
+    token 对不上，散文过滤会把精确同名仓库误杀——git 域调用方要自带判据。
+    """
+    class IrrelevantAdapter:
+        def search(self, query, max_results=6, proxy=""):
+            return [{"title": "完全无关的词条", "snippet": "无关", "url": "https://x.test"}]
+
+    ws.register_adapter("test-nofilter", IrrelevantAdapter())
+    assert ws.web_search("雪村八千代", provider="test-nofilter") == []
+    kept = ws.web_search("雪村八千代", provider="test-nofilter", filter_relevance=False)
+    assert len(kept) == 1 and kept[0]["url"] == "https://x.test"

@@ -384,6 +384,20 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
   const [showThinking, setShowThinking] = useState(false); // 思考默认折叠（2026-08-31 深夜用户反馈：28k 长思考自动展开吞掉正文区），可手动展开
   // 非流式 agent「执行过程」面板：流式中自动展开实时可见；replace 后保留可折叠回看
   const [showTrace, setShowTrace] = useState(false);
+  // 2026-11-23 用户实锤：执行中展开思考/过程后**收不回来**——旧渲染是
+  // `(showTrace || streaming)`，流式期间强制常开，点标题只转箭头不收起。
+  // 现在只在「进入流式」这一刻自动展开一次；之后一律听用户的 showTrace。
+  const prevStreamingRef = useRef(false);
+  useEffect(() => {
+    if (streaming && !prevStreamingRef.current) {
+      setShowTrace(true);
+      // 2026-12-05 用户实锤（对比 DSH 对话流）：非剧情模式下 agent 的工具调用过程要像
+      // 「实时全部展示」那样在框内逐条滚出。流式开始即自动展开「工具/思考」chip，
+      // 让 agent-trace-call-entry 边执行边可见；完成后保留展开供回看，用户仍可手动折叠。
+      setTraceExpanded(new Set(["calls", "thinks"]));
+    }
+    prevStreamingRef.current = !!streaming;
+  }, [streaming]);
   // 执行耗时（WorkBuddy 式「已完成 2m28s」）：流式开始记时，结束时定格。
   // 计时只活在本次挂载内 ⇒ 刷新/重开对话后为 null，标题自动退回「思考 N · 工具 M」口径。
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
@@ -854,7 +868,7 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
                 style={{ transform: showTrace ? "none" : "rotate(-90deg)", transition: "transform .15s" }}
               />
             </button>
-            {(showTrace || streaming) && (
+            {showTrace && (
               <div className="agent-trace-body">
                 {msg.thinking && (
                   <div className="agent-trace-think">
@@ -862,9 +876,18 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
                     <div className="agent-trace-think-body">{msg.thinking}</div>
                   </div>
                 )}
-                {traceSummary.plains.map((p, pi) => (
-                  <div className="agent-trace-line" key={`p${pi}`}>{p.text}</div>
-                ))}
+                {traceSummary.plains.map((p, pi) => {
+                  // 进行中的状态行（正在分析请求 / 已读取文件 / 已搜索代码并读取文件…）
+                  // 以与正文不同色的「步骤标签」呈现；流式中带从左到右流动的亮光（shimmer）。
+                  const isLive = streaming && /正在|分析中|thinking|检索中|搜索中|读取中/.test(p.text);
+                  const stepLabel = /已读取文件|已搜索代码并读取文件|已写入文件|正在分析请求|执行了命令|已写入文件并执行命令/
+                    .test(p.text) ? p.text : null;
+                  return (
+                    <div className={`agent-trace-line${stepLabel ? " agent-trace-step" : ""}${isLive ? " is-live" : ""}`} key={`p${pi}`}>
+                      {stepLabel ? <span className="agent-trace-step-chip">{stepLabel}</span> : p.text}
+                    </div>
+                  );
+                })}
                 {(traceSummary.thinks.length > 0 || traceSummary.calls.length > 0
                   || traceSummary.cites.length > 0) && (
                   <div className="agent-trace-chips">
@@ -919,10 +942,11 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
                               c.ok === undefined ? "is-running" : c.ok ? "is-ok" : "is-fail"
                             }`}
                           />
-                          <span className="agent-trace-op">{c.op}</span>
+                          <span className="agent-trace-op">{c.label || c.op}</span>
                           {c.ok === undefined && <span className="agent-trace-badge is-running">运行中</span>}
                           {c.ok === false && <span className="agent-trace-badge is-fail">失败</span>}
                         </div>
+                        <div className="agent-trace-detail agent-trace-op-raw">工具：{c.op}</div>
                         {c.args && <div className="agent-trace-detail">{c.args}</div>}
                         {c.result && <div className="agent-trace-detail">{c.result}</div>}
                       </div>
@@ -1213,13 +1237,13 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
             {recipeOffers.map((offer) => recipeActions[offer.id] ? (
               <span key={offer.id} className="cmd-chip" style={{ opacity: 0.8 }}>
                 {recipeActions[offer.id] === "kept"
-                  ? `已保留固化流程《${offer.name}》（设置 → 智能体 → 固化流程预设可管理）`
+                  ? `已保存为新 skill《${offer.name}》（设置 → 智能体 → 固化流程预设可管理）`
                   : `已不保留《${offer.name}》`}
               </span>
             ) : (
               <span key={offer.id} style={{ display: "inline-flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                 <span className="cmd-chip" style={{ opacity: 0.75 }}>
-                  把这次流程固化为预设《{offer.name}》？
+                  把这次做法保存为新 skill《{offer.name}》？
                 </span>
                 <button
                   className="cmd-chip"
@@ -1232,7 +1256,7 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
                       console.warn("keepRecipe failed", e);
                     }
                   }}
-                  title="保留后进入固化流程清单，后续同类目标可整条重放（省 token，durable/expensive 步骤照常审批）"
+                  title="保存后成为可复用 skill，后续同类目标可整条重放（省 token，durable/expensive 步骤照常审批）"
                 >
                   <Check size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
                   保留
@@ -1516,20 +1540,49 @@ export function InspirationCard({
 }
 
 // 输入口编排计划卡：展示 AI 规划的「各输入口放什么」，用户确认后写入画布
+//
+// ★ 它同时是**一条消息**（2026-11-30 用户实锤：「输入口编排怎么不能像正常消息一样编辑删除」）。
+// 改造前这张卡只有「应用到画布 / 忽略」两个业务按钮，没有任何消息级操作——用户想删掉
+// 一张不想要的计划、或想直接改 AI 写的提示词，都只能改完画布再回头处理，等于被卡住。
+// 现在补上与普通 AI 消息一致的「…」操作菜单（编辑 / 复制 / 删除），删除走
+// ChatView 的 handleDeleteMessage（含确认 → 墓碑 → 快照落库），与别的消息同域。
 export function PortsPlanCard({
   plan,
   onApply,
   onIgnore,
   onEditOp,
+  onDelete,
 }: {
   plan: NonNullable<ChatMessage["portsPlan"]>;
   onApply: () => void;
   onIgnore: () => void;
   onEditOp?: (opIndex: number, value: string) => void;
+  /** 删除整张计划卡（与普通消息同一路径：确认 + 墓碑 + 快照落库）。 */
+  onDelete?: () => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copyOpen, setCopyOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [menuOpen]);
   // 文本类 op（set_widget、文本 replace_output）的 value 可在执行前内联编辑
   const isEditableText = (op: PortOp) =>
     op.action === "set_widget" || (op.action === "replace_output" && op.kind !== "image");
+  // 计划卡的「纯文本」= 摘要 + 每条 op 的目标与内容：复制出去就是一个完整方案描述。
+  const planAsText = () => {
+    const head = plan.summary ? plan.summary : "";
+    const lines = plan.ops.map((op) => {
+      const port = op.action === "replace_output" ? op.output : op.input;
+      return `#${op.node_id} · ${port} → ${String(op.value ?? "")}`;
+    });
+    return [head, ...lines].filter(Boolean).join("\n");
+  };
   const actionLabel = (op: PortOp) => {
     if (op.action === "set_image") return `放入图${op.image_index || "?"}（新建/接入图像节点）`;
     if (op.action === "replace_output") {
@@ -1545,6 +1598,51 @@ export function PortsPlanCard({
         <Workflow size={18} />
       </div>
       <div className="bot-content" style={{ width: "100%" }}>
+        {/* 消息级操作菜单（与普通 AI 消息同款）：计划卡也是一条消息，必须能编辑/复制/删除 */}
+        {onDelete && (
+          <div className="bot-msg-actions" ref={menuRef}>
+            {!menuOpen ? (
+              <button
+                type="button" className="bot-msg-act" title="操作" aria-label="展开操作"
+                onClick={() => setMenuOpen(true)}
+              >
+                <MoreHorizontal size={15} />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button" className="bot-msg-act" title="查看/复制计划全文" aria-label="查看/复制计划全文"
+                  onClick={() => { setCopyOpen(true); setMenuOpen(false); }}
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  type="button" className="bot-msg-act" title="复制" aria-label="复制计划"
+                  onClick={() => { navigator.clipboard?.writeText(planAsText()).catch(() => {}); setMenuOpen(false); }}
+                >
+                  <CopyPlus size={13} />
+                </button>
+                <button
+                  type="button" className="bot-msg-act bot-msg-act-danger" title="删除该消息" aria-label="删除该消息"
+                  onClick={() => { onDelete(); setMenuOpen(false); }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {copyOpen && (
+          <PromptModal
+            title="编排计划全文（可复制）"
+            defaultValue={planAsText()}
+            multiline
+            copyable
+            confirmText="关闭"
+            onConfirm={() => setCopyOpen(false)}
+            onCancel={() => setCopyOpen(false)}
+          />
+        )}
         <div style={{ marginBottom: 8 }}>
           <strong>工作流输入口编排</strong>
           {plan.status === "applied" && (
@@ -1600,14 +1698,21 @@ export function PortsPlanCard({
             })}
           </ul>
         )}
-        {plan.status === "pending" && plan.ops.length > 0 && (
-          <div style={{ display: "flex", gap: 8 }}>
+        {plan.ops.length > 0 && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {/* 待执行 → 「应用到画布」；已应用 → 「重新应用到画布」。
+                ★ 已应用也必须能重试（2026-11-30 用户实锤）：卡片标「已应用」只代表
+                外层派发过，不等于卡片真的接管写入（画布没载入完 / 已确认过 / 画布忙 /
+                LoRA 框没人处理都会失败）。失败后用户只能重打一遍整条需求，很折磨。
+                这里统一给一个可重入的入口，且不必重新跑 AI 编排。 */}
             <button className="btn primary" onClick={onApply}>
-              应用到画布
+              {plan.status === "applied" ? "重新应用到画布" : "应用到画布"}
             </button>
-            <button className="btn" onClick={onIgnore}>
-              忽略
-            </button>
+            {plan.status === "pending" && (
+              <button className="btn" onClick={onIgnore}>
+                忽略
+              </button>
+            )}
           </div>
         )}
       </div>

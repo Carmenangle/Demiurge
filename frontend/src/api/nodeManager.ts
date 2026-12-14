@@ -40,6 +40,13 @@ export function listMarket(url: string) {
   return apiGet<{ items: NodePack[] }>(`/node-manager/market${q(url)}`);
 }
 
+// 市场搜不到时的联网仓库推荐（只读；安装仍走 startTrackedInstall）
+export interface RepoCandidate { title: string; url: string; snippet: string; }
+export function searchNodeRepos(node: string, proxy = "") {
+  return apiGet<{ query: string; candidates: RepoCandidate[]; provider: string }>(
+    `/node-manager/search-repos?node=${encodeURIComponent(node)}&proxy=${encodeURIComponent(proxy)}`);
+}
+
 export function queueStatus(url: string) {
   return apiGet<QueueStatus>(`/node-manager/queue-status${q(url)}`);
 }

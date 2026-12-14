@@ -13,6 +13,8 @@ SECRET_KEYS = frozenset({
     "pixivRefreshToken",
     "danbooruLogin",
     "danbooruApiKey",
+    "baiduTranslateKey",
+    "googleTranslateKey",
 })
 MODEL_LIST_KEYS = ("chatModels", "imageModels", "videoModels", "vlmPresets", "embedPresets")
 MODEL_OBJ_KEYS = ("embedModel", "vlmModel")

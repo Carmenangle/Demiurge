@@ -407,6 +407,7 @@ describe("多元数据插入 · 重定妆候选与删除", () => {
 describe("多元数据插入 · 首尾帧参考生成确认", () => {
   const FIRSTLAST: MediaInsertPreset = {
     ...PRESET, firstlast: true, videoMode: "firstlast", videoTemplateId: "vid-1",
+    shotSequence: false,
   };
 
   it("缺底图 + 模板有参考槽 ⇒ 明确列出缺图角色，一键补齐后写回该行", async () => {
@@ -460,7 +461,7 @@ describe("多元数据插入 · 首尾帧参考生成确认", () => {
       { ...FIRSTLAST, characterLoras: { 甲: { baseImage: "D:/works/甲.png" } } },
       RUNTIME, [TEMPLATE, VIDEO_TEMPLATE],
     );
-    expect(container.textContent).toContain("首尾帧视频按参考生成");
+    expect(container.textContent).toContain("旧整楼首尾帧视频（仅兼容老作品）");
     expect(container.textContent).not.toContain("缺失底图");
     expect(container.textContent).not.toContain("补齐缺失底图");
   });

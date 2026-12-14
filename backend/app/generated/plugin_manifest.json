@@ -1,0 +1,56 @@
+{
+  "api_version": 1,
+  "kinds": [
+    "agent_route",
+    "capability",
+    "agent_loop",
+    "media_renderer",
+    "turn_stage",
+    "data_pack",
+    "binding_ui",
+    "view",
+    "ui_decl",
+    "provider_endpoint"
+  ],
+  "plugins": [
+    {
+      "id": "demo-provider",
+      "label": "示例网关接入插件",
+      "version": "0.1.0",
+      "api_version": 1,
+      "source": "builtin",
+      "description": "内置示例：验证插件装载、贡献点登记与权限交叉校验（不含任何真实网络调用）",
+      "permissions": [
+        "needs_model:chat",
+        "provider:demo-provider",
+        "view:settings.plugins",
+        "data:demo",
+        "turn_stage:assemble"
+      ],
+      "entry": "app.builtin_plugins.demo_provider:on_load",
+      "contributions": [
+        {
+          "kind": "provider_endpoint",
+          "id": "demo-provider",
+          "base_url": "http://127.0.0.1:9/v1",
+          "auth": "user_state",
+          "models_ref": "app.builtin_plugins.demo_provider:list_models",
+          "health_ref": "app.builtin_plugins.demo_provider:health"
+        },
+        {
+          "kind": "ui_decl",
+          "surface": "settings.plugins"
+        },
+        {
+          "kind": "data_pack",
+          "pack_type": "demo"
+        },
+        {
+          "kind": "turn_stage",
+          "phase": "assemble",
+          "stage_ref": "app.builtin_plugins.demo_provider:on_load"
+        }
+      ]
+    }
+  ]
+}

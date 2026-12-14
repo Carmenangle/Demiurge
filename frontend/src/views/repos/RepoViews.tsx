@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Boxes, Images, Link2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { type Repo } from "../../stores/repos";
 import { useSettings } from "../../stores/settings";
@@ -120,6 +120,7 @@ export function RepoCover({ src, name }: { src?: string; name: string }) {
 export function RepoGrid({
   repos,
   emptyText,
+  emptyAction,
   coverOf,
   onOpen,
   onBind,
@@ -131,6 +132,8 @@ export function RepoGrid({
 }: {
   repos: Repo[];
   emptyText: string;
+  /** 空态内联动作（如「新建作品」）：空态不再只指路，就地可点。搜索无结果时不传。 */
+  emptyAction?: ReactNode;
   coverOf: (r: Repo) => string | undefined;
   onOpen: (r: Repo) => void;
   onBind: (r: Repo) => void;
@@ -160,6 +163,7 @@ export function RepoGrid({
       <div className="empty-state">
         <Boxes size={32} strokeWidth={1.4} style={{ opacity: 0.5 }} />
         <p style={{ margin: 0 }}>{emptyText}</p>
+        {emptyAction && <div className="empty-state-actions">{emptyAction}</div>}
       </div>
     );
   }
@@ -273,7 +277,13 @@ export function ReposView({
     >
       <RepoGrid
         repos={pagedRepos}
-        emptyText={kw ? `没有名称含「${q}」的仓库。` : "还没有仓库，点击「新建仓库」创建一个。"}
+        emptyText={kw ? `没有名称含「${q}」的仓库。` : "还没有仓库，先创建一个吧。"}
+        emptyAction={!kw ? (
+          <button className="btn primary" onClick={onNew}>
+            <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+            新建仓库
+          </button>
+        ) : undefined}
         coverOf={coverOf}
         onOpen={onOpen}
         onBind={onBind}
@@ -298,6 +308,7 @@ export function RepoDetailView({
   onRename,
   onDelete,
   onNewSub,
+  onBrowseCards,
   onGeneratedCover,
 }: {
   repo: Repo;
@@ -310,6 +321,8 @@ export function RepoDetailView({
   onRename: (r: Repo) => void;
   onDelete: (r: Repo) => void;
   onNewSub: () => void;
+  /** 空态次动作「从角色卡创建」：跳角色卡源库。 */
+  onBrowseCards?: () => void;
   onGeneratedCover?: (id: string, cover: string) => void;
 }) {
   const [subQ, setSubQ] = useState("");
@@ -328,21 +341,32 @@ export function RepoDetailView({
       actions={
         <button className="btn" onClick={onNewSub}>
           <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-          新建小仓库
+          新建作品
         </button>
       }
     >
-      <h3 style={{ margin: "4px 0 12px", fontSize: 15 }}>小仓库（角色 / 画风等）</h3>
+      <h3 style={{ margin: "4px 0 12px", fontSize: 15 }}>作品</h3>
       {children.length > 0 && (
         <div className="search-field" style={{ marginBottom: 12 }}>
           <Search size={14} style={{ position: "absolute", left: 9, top: 9, color: "var(--text-muted)" }} />
-          <input style={{ width: "100%", paddingLeft: 28, boxSizing: "border-box" }} placeholder="搜索小仓库名称…"
+          <input style={{ width: "100%", paddingLeft: 28, boxSizing: "border-box" }} placeholder="搜索作品名称…"
             value={subQ} onChange={(e) => { setSubQ(e.target.value); setSubPage(1); }} />
         </div>
       )}
       <RepoGrid
         repos={shownChildren}
-        emptyText={kw ? `没有名称含「${subQ}」的小仓库。` : "还没有小仓库，点击「新建小仓库」来存放角色、画风等内容。"}
+        emptyText={kw ? `没有名称含「${subQ}」的作品。` : "还没有作品。新建一个空白作品，或从角色卡一键创建。"}
+        emptyAction={!kw ? (
+          <>
+            <button className="btn primary" onClick={onNewSub}>
+              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+              新建作品
+            </button>
+            {onBrowseCards && (
+              <button className="btn" onClick={onBrowseCards}>从角色卡创建</button>
+            )}
+          </>
+        ) : undefined}
         coverOf={coverOf}
         onOpen={onOpen}
         onBind={onBind}
@@ -354,32 +378,4 @@ export function RepoDetailView({
       <Pager page={subCur} pageCount={subPageCount} onPage={setSubPage} />
     </PageShell>
   );
-}
-
-export function HomeRecentWorks({
-  works, parents, coverOf, settings, childrenOf, onOpen, onBind, onRename, onDelete, onGeneratedCover,
-}: {
-  works: Repo[];
-  parents: Repo[];
-  coverOf: (repo: Repo) => string | undefined;
-  settings: Settings;
-  childrenOf: ChildrenOf;
-  onOpen: (repo: Repo) => void;
-  onBind: (repo: Repo) => void;
-  onRename: (repo: Repo) => void;
-  onDelete: (repo: Repo) => void;
-  onGeneratedCover?: (id: string, cover: string) => void;
-}) {
-  const assetCounts = useAssetCounts(works, () => [], settings, onGeneratedCover);
-  if (!works.length) {
-    return <div className="need-work"><p>在上方选择仓库与作品</p>
-      <small>使用过的作品会在这里显示，最多保留最近 5 个</small></div>;
-  }
-  return <PageShell title="最近使用的作品">
-    <p className="field-hint home-recent-hint">双击作品进入对话；仓库、作品与我的设定仍可在顶部直接切换。</p>
-    <RepoGrid repos={works} emptyText="暂无最近作品" coverOf={coverOf} onOpen={onOpen}
-      onBind={onBind} onRename={onRename} onDelete={onDelete}
-      childrenOf={childrenOf} assetCounts={assetCounts}
-      displayNameOf={(work) => `${parents.find((parent) => parent.id === work.parentId)?.name || "仓库"} · ${work.name}`} />
-  </PageShell>;
 }

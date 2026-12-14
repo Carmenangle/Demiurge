@@ -9,7 +9,14 @@ from app.services.agent_contracts import CtxLike
 import re
 import time
 
-from app.services import agent_context, llm as _llm, prompt_clean, run_trace
+from app.services import (
+    agent_context,
+    llm as _llm,
+    output_lang,
+    prompt_clean,
+    run_trace,
+)
+from app.services.actor_names import same_actor_name as _same_actor_name
 from app.services.agent_context_assembly import _apply_regex, _mentioned_bound_names
 from app.services.agent_retrieval import _repo_tables_for_facts
 from app.services.agent_support import _proxy_kw
@@ -182,7 +189,9 @@ def _filter_illustration_appearance(
     for line in source.splitlines():
         match = marker.match(line)
         if match:
-            include = match.group(1).strip() in selected
+            include = any(
+                _same_actor_name(match.group(1).strip(), name) for name in selected
+            )
         if include:
             kept.append(line)
     return "\n".join(kept).strip()
@@ -205,6 +214,8 @@ def _resolve_prev_tail_desc(ctx: CtxLike) -> str:
 
 # 判据档单次调用的墙钟上限（项目红线：一切外部调用必须带超时，禁止无超时挂起）。
 _ANCHOR_INTENT_TIMEOUT_SECONDS = 60.0
+# shots 全文覆盖：本地 12B 一次要写整本分镜（实测云端 3.7 万字），60s 物理不够。
+_STORYBOARD_ANCHOR_TIMEOUT_SECONDS = 300.0
 
 def _frame_subject_names(raw) -> list[str]:
     """归一化「本帧主体名集合」（判据档 `subjects` / 词表档在场角色全集）。
@@ -303,7 +314,7 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
     返回 `(anchor, detail)`：`detail` 供**取材层**判「锚点句是否自带画面」（A′ 用
     `subjects`），与 trace 字段同源；anchor 为空时 detail 恒为 `{}`。四态 trace 字段不动。
     """
-    from app.services import illustration_prompt_store, scene_illustration
+    from app.services import illustration_prompt_store, scene_illustration, shot_reliability
 
     rubric = illustration_prompt_store.effective_climax_anchor_rubric()
     if not rubric:
@@ -326,26 +337,89 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
         )
         return "", {}
     actors = [str(name).strip() for name in (sig.get("present") or []) if str(name).strip()]
+    # 第 113 刀：shots 模式走「生成型全文覆盖」——编剧序言 + 编号正文 + 长超时 +
+    # 截断续写 + 有界补段；非 shots 模式的 system/user/超时/调用次数逐字不变。
+    storyboard = str(ctx.get("video_mode") or "") == "shots"
+    viewpoint_hint = _anchor_intent_viewpoint_hint(ctx)
     user = "\n\n".join(part for part in (
         # 第 57 刀 ④：画面人称（只 disclose，不约束判据正文）。未手选 ⇒ 空串 ⇒ 逐字不变。
-        _anchor_intent_viewpoint_hint(ctx),
+        viewpoint_hint,
         f"在场角色：{'、'.join(actors)}" if actors else "",
-        f"剧情正文：\n{text}",
+        f"剧情正文（按自然段编号）：\n{scene_illustration.numbered_paragraphs(text)}"
+        if storyboard else f"剧情正文：\n{text}",
     ) if part)
     started = time.monotonic()
-    system = scene_illustration.anchor_intent_system(
-        rubric, storyboard=str(ctx.get("video_mode") or "") == "shots",
+    _lang = str(ctx.get("output_lang") or "").strip().lower()
+    _lang = _lang if _lang in ("zh", "en", "ja", "ko") else output_lang.output_lang_from_state()
+    system = scene_illustration.anchor_intent_system(rubric, storyboard=storyboard, lang=_lang)
+    if storyboard:
+        system = scene_illustration.STORYBOARD_GENERATION_PREAMBLE + system
+    # 第 121 刀（2026-11-15 DeepSeek 消融实锤）：防拦截预设按**模型来源**条件挂载。
+    # 2026-10-19 的「不要套」是用**本机模型**测的（套上 → 空话且更贵）⇒ 本机继续跳过；
+    # 云端模型**无预设 ⇒ 自我净化**（消融对照：NSFW 锚 8→0、image_facts 99→23、
+    # 露骨事实 11→0，覆盖虽满但内容全空）⇒ 云端必须挂（A 方案 2026-11-10 判据同口径
+    # 的生产延伸；probe `judge_anchors` 一直有，生产 `_illustration_anchor_intent` 是缺口）。
+    _chat_base = str(ctx.get("chat_base") or "")
+    _local_model = scene_illustration.is_local_chat_base(_chat_base)
+    _preset_dir = str(ctx.get("preset_dir") or "")
+    _preset_name = str(ctx.get("preset_name") or "")
+    if _preset_dir.strip() and _preset_name.strip() and _local_model:
+        # 2026-11-18：本机跳过（第 121 刀口径）必须可观测——本机中转转发云端模型会被
+        # 误判本机 ⇒ 云端静默净化（消融实锤 NSFW 锚 8→0），静默让用户无从排查。
+        run_trace.emit(
+            ctx, "illustration.anchor_intent", status="info",
+            note="本机端点跳过防拦截预设（第 121 刀口径）；若 chat_base 是本机中转"
+                 "转发云端模型，预设被跳过会导致云端静默净化，请改直连或等待显式来源配置",
+        )
+    if _preset_dir.strip() and _preset_name.strip() and not _local_model:
+        _preset_report: dict = {}
+        try:
+            from app.services import image_prompt_profiles
+            system = image_prompt_profiles.system_with_preset(
+                system,
+                {"actors": actors, "appearance": "", "narrative": text[:2000]},
+                preset_dir=_preset_dir, preset_name=_preset_name,
+                user_name=str(ctx.get("user_name") or ""),
+                task_label="内部分镜判据任务",
+                report=_preset_report,
+            )
+            # 第 126 刀：送达 canary——组装失败/文件缺失不再静默裸奔。
+            if _preset_report.get("preset") != "assembled":
+                run_trace.emit(
+                    ctx, "illustration.anchor_intent", status="warning",
+                    warning=f"防拦截预设未送达（{_preset_report.get('preset')}）"
+                            "——本跑按无预设口径归因",
+                )
+        except Exception as exc:  # noqa: BLE001 预设组装失败不阻断（与生图链同口径）
+            run_trace.emit(
+                ctx, "illustration.anchor_intent", status="warning",
+                warning=f"防拦截预设组装失败：{type(exc).__name__}: {exc}"[:200],
+            )
+    timeout = (
+        _STORYBOARD_ANCHOR_TIMEOUT_SECONDS if storyboard
+        else _ANCHOR_INTENT_TIMEOUT_SECONDS
     )
     # ⚠ 2026-10-19 实测：这里**不要**套 `system_with_preset`（生图/视频链那层防拦截预设）。
     # 用同一段 R-18 正文对照过：不套 → 模型明确拒答「I can't analyze this content…」（311 字）；
     # 套上 → 变成一句空话「What can I help you with?」（25 字），**更糟且更贵**（+7,319 字预设）。
     # 锚点判定是「可选增强」，拒答时词表兜底本来就是正确路径，不必为它加防拦截层。
-    try:
-        raw = _llm.chat(
+    def _chat(prompt: str) -> str:
+        return _llm.chat(
             ctx["chat_base"], ctx["chat_key"], ctx["chat_model"],
-            system, user,
-            temperature=0.2, timeout=_ANCHOR_INTENT_TIMEOUT_SECONDS, **_proxy_kw(ctx),
+            system, prompt,
+            temperature=0.2, timeout=timeout, **_proxy_kw(ctx),
+            # 成本观测（第 150 刀审计）：判据单次可能 190s、输出巨大，此前不落 usage
+            # ⇒ 一轮对话的成本无法归因（真机 40 次调用只有 roleplay 1 条 usage）。
+            on_usage=lambda stats: run_trace.emit(
+                ctx, "model.usage", agent="anchor_intent",
+                model=str(ctx.get("chat_model") or ""), usage=stats,
+            ),
         )
+
+    try:
+        # 本地小模型 num_predict 有物理上限：截断的多锚点 JSON 只解析出 1 条，
+        # 必须续写拼全（shots 专用；非 shots 保持单次调用逐字不变）。
+        raw = shot_reliability.chat_json(_chat, user) if storyboard else _chat(user)
     except Exception as exc:  # noqa: BLE001 判据是可选增强：任何失败都必须静默降级到词表
         run_trace.emit(
             ctx, "illustration.anchor_intent", status="error",
@@ -353,7 +427,9 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
             elapsed_seconds=round(time.monotonic() - started, 1),
         )
         return "", {}
-    anchor, detail = scene_illustration.resolve_anchor_intent(text, raw or "")
+    # 第 156 刀：出处闸观测（判据凭空补的手被丢弃了多少）。整轮一份，随 trace 出。
+    pose_report: dict = {}
+    anchor, detail = scene_illustration.resolve_anchor_intent(text, raw or "", pose_report)
     # 拒答识别（2026-10-19）：拒答是「正常 200 + 一段拒绝说明」，不是异常 ⇒ 必须单独判，
     # 否则永远被记成 `invalid`（「解析不出锚点」），和真正的 JSON 格式错混在一起无法区分。
     refused = bool(prompt_clean.REFUSAL_RE.search(prompt_clean.restore_jailbreak(raw or "")))
@@ -361,9 +437,47 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
     # ⚠ 只在能解析出锚点时写；单张路径的返回值 `(anchor, detail)` **逐字不变**
     #   （`resolve_anchor_intent` 仍是「分最高那条」的老语义 —— 零回归锁）。
     if anchor:
-        ctx["illustration_anchor_intents"] = _resolve_anchor_intent_list(
-            ctx, text, raw or "",
-        )
+        if storyboard:
+            items = scene_illustration.dedupe_anchor_intents(
+                scene_illustration.parse_anchor_intents(raw or ""), text,
+            )
+            # 覆盖账本补段（有界：≤6 轮、每轮 ≤4 批、无进展即停、总墙钟 20 分钟——
+            # 轮×批×单判据超时叠出来最坏 ~2h，同 thread 排队消息会一直让位重试，
+            # 2026-11-18 加总预算）；补段失败不拖垮主判定——退回初始锚点，
+            # 缺口如实进 trace 与 ctx，由分镜层显式告警。
+            error = ""
+            try:
+                items, gap_diag = scene_illustration.fill_storyboard_gaps(
+                    text, items, chat=_chat, viewpoint_hint=viewpoint_hint,
+                    budget_seconds=1200.0, report=pose_report,
+                )
+            except Exception as exc:  # noqa: BLE001 同上：可选增强必须有失败上界
+                error = f"{type(exc).__name__}: {exc}"[:500]
+                gap_diag = {
+                    "gap_passes": 0, "added": 0,
+                    "coverage": scene_illustration.paragraph_coverage(text, items),
+                }
+            ctx["illustration_anchor_intents"] = scene_illustration.coverage_anchor_intents(
+                items, 0,
+            )
+            coverage = gap_diag["coverage"]
+            ctx["illustration_coverage_gaps"] = list(coverage["gaps"])
+            run_trace.emit(
+                ctx, "illustration.coverage",
+                status="error" if error else (
+                    "warning" if coverage["gaps"] else "ok"
+                ),
+                total=coverage["total"], covered=coverage["covered"],
+                gaps=coverage["gaps"], gap_passes=gap_diag["gap_passes"],
+                added=gap_diag["added"],
+                **({"error_message": error} if error else {}),
+                **({"budget_stop": gap_diag["budget_stop"]}
+                   if gap_diag.get("budget_stop") else {}),
+            )
+        else:
+            ctx["illustration_anchor_intents"] = _resolve_anchor_intent_list(
+                ctx, text, raw or "",
+            )
     elapsed = round(time.monotonic() - started, 1)
     if not anchor:
         run_trace.emit(
@@ -388,6 +502,14 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
         # （含 score）记下来 —— 此前只记「选中那条」，打分发生了却丢掉。
         # ⚠ 仅进诊断 trace，不进提示词（score 不外泄到生图链路）。
         anchors=(ctx.get("illustration_anchor_intents") or [])[:8],
+        # 第 156 刀：出处闸（判据给出的 hands 在本帧文本里找不到任何手部线索 ⇒ 已丢弃）。
+        # 只在该轮真丢了东西时出现——空列表不写，旧 trace 字段形状不变。
+        **({"pose_facts_dropped": pose_report["pose_facts_dropped"]}
+           if pose_report.get("pose_facts_dropped") else {}),
+        # 第 158 刀：`target`↔`relation` 不自洽的**观测计数**（只统计；成稿已由
+        # target 优先保护 ⇒ 这组数字只服务「T3 要不要升硬闸」的决策）。
+        **({"pose_conflicts": pose_report["pose_conflicts"]}
+           if pose_report.get("pose_conflicts") else {}),
     )
     return anchor, detail
 
@@ -405,6 +527,21 @@ def _illustration_anchor_offset(reply: str, request: dict) -> int | None:
     # （2026-08-29 用户验收问题①），firstlast 不走那套纠偏。
     if str(request.get("video_mode") or "") == "firstlast":
         offset: int | None = scene_illustration.first_frame_anchor_offset(reply)
+        return snap(reply, offset) if offset is not None else None
+    if str(request.get("video_mode") or "") == "shots":
+        # 第 167 刀（C）：分镜锚点走三级定位；全不匹配 ⇒ 丢槽（None），
+        # **绝不回退高潮段**（回退到无关段落会制造假事实且不留痕）。
+        from app.services import shot_plan as _shot_plan
+
+        location = _shot_plan.locate_shot_anchor(
+            reply, str(request.get("anchor") or ""))
+        if location["tier"] == "missing":
+            request["anchor_missing"] = True
+            return None
+        if location["tier"] == "fuzzy":
+            request["anchor_relocated"] = True
+            request["anchor_similarity"] = location["similarity"]
+        offset = location["offset"]
         return snap(reply, offset) if offset is not None else None
     offset = scene_illustration.illustration_anchor_offset(
         reply, str(request.get("anchor") or ""),

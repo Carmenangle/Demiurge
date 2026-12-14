@@ -27,6 +27,14 @@ import {
 import { LiquidGlassWallpaperLibrary } from "./LiquidGlassWallpaperLibrary";
 
 const ROPE_POS_KEY = "demiurge_liquid_glass_rope_pos";
+const MASCOT_X_KEY = "demiurge_liquid_glass_mascot_x";
+const MASCOT_Y_KEY = "demiurge_liquid_glass_mascot_y";
+// 静止时绳顶藏在视口上方 7px：只露角色本体，拖下来才看得见绳子。
+const MASCOT_REST_Y = -7;
+const MASCOT_PULL_THRESHOLD = 60;
+const MASCOT_RETURN_MS = 380;
+// jsdom / 首帧拿不到布局高度时的兜底（与 CSS 里 58px 的图片高度一致）。
+const MASCOT_FALLBACK_HEIGHT = 58;
 
 // 迁移映射跨盘符/大小写比较：统一分隔符 + 小写（Windows 路径不区分大小写）
 function pathKey(path: string): string {
@@ -395,6 +403,14 @@ export function LiquidGlassDock({
     const raw = Number(localStorage.getItem(ROPE_POS_KEY));
     return Number.isFinite(raw) && raw > 0 && raw < 100 ? raw : 52;
   });
+  // 吉祥物挂在视口顶缘，横纵都能拖；下拉松手回顶，其他拖拽原地停留。
+  const [mascotX, setMascotX] = useState(() => {
+    const raw = Number(localStorage.getItem(MASCOT_X_KEY));
+    return Number.isFinite(raw) && raw > 0 && raw < 100
+      ? Math.min(95, Math.max(5, raw))
+      : 50;
+  });
+  const [mascotY, setMascotY] = useState(MASCOT_REST_Y);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [storeInfo, setStoreInfo] = useState<WallpaperStoreInfo | null>(null);
@@ -407,14 +423,26 @@ export function LiquidGlassDock({
   const [storeNonce, setStoreNonce] = useState(0);
   const [workshopInfo, setWorkshopInfo] = useState<WallpaperWorkshopPage | null>(null);
   const [hoveredWallpaper, setHoveredWallpaper] = useState<string | null>(null);
+  const [mascotReturning, setMascotReturning] = useState(false);
+  const returnTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const dragRef = useRef<{
-    startY: number; startX: number; startPos: number; moved: boolean; left: number;
+    startY: number; startX: number; startPos: number; startXPercent: number; startMascotY: number;
+    mascotHeight: number; moved: boolean; left: number; down: number; dx: number;
+    mascotX: number; mascotY: number;
   } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const active = lg.wallpapers.find((w) => w.id === lg.activeWallpaperId) || null;
 
   useEffect(() => subscribeFloatingPanels("glass", () => setOpen(false)), []);
+
+  useEffect(() => {
+    try { localStorage.setItem(MASCOT_Y_KEY, String(MASCOT_REST_Y)); } catch { /* 隐私模式忽略 */ }
+  }, []);
+
+  useEffect(() => () => {
+    if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -462,7 +490,14 @@ export function LiquidGlassDock({
   }, [tab]);
 
   useEffect(() => {
-    const onResize = () => setPos((p) => Math.min(94, Math.max(6, p)));
+    const onResize = () => {
+      setPos((p) => Math.min(94, Math.max(6, p)));
+      setMascotX((x) => Math.min(95, Math.max(5, x)));
+      setMascotY((y) => Math.min(
+        window.innerHeight - MASCOT_FALLBACK_HEIGHT,
+        Math.max(MASCOT_REST_Y, y),
+      ));
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -472,10 +507,27 @@ export function LiquidGlassDock({
     try { localStorage.setItem(ROPE_POS_KEY, String(next)); } catch { /* 隐私模式忽略 */ }
   };
 
+  const persistMascotX = (next: number) => {
+    setMascotX(next);
+    try { localStorage.setItem(MASCOT_X_KEY, String(next)); } catch { /* 隐私模式忽略 */ }
+  };
+
+  const persistMascotY = (next: number) => {
+    setMascotY(next);
+    try { localStorage.setItem(MASCOT_Y_KEY, String(next)); } catch { /* 隐私模式忽略 */ }
+  };
+
   const onPointerDown = (e: React.PointerEvent) => {
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+    returnTimerRef.current = undefined;
+    setMascotReturning(false);
+    // 视觉高度含 --lg-rope-scale；夹取纵向范围时按真实高度，放大后也不会拖出屏幕。
+    const height = e.currentTarget.getBoundingClientRect().height || MASCOT_FALLBACK_HEIGHT;
     dragRef.current = {
-      startY: e.clientY, startX: e.clientX, startPos: pos, moved: false, left: 0,
+      startY: e.clientY, startX: e.clientX, startPos: pos, startXPercent: mascotX,
+      startMascotY: mascotY, mascotHeight: height,
+      moved: false, left: 0, down: 0, dx: 0, mascotX, mascotY,
     };
   };
 
@@ -483,9 +535,25 @@ export function LiquidGlassDock({
     const drag = dragRef.current;
     if (!drag) return;
     const dy = e.clientY - drag.startY;
-    const dx = drag.startX - e.clientX;
-    drag.left = Math.max(0, dx);
-    if (Math.abs(dy) > 3 || drag.left > 3) drag.moved = true;
+    const rawDx = e.clientX - drag.startX;
+    drag.left = Math.max(0, drag.startX - e.clientX);
+    drag.down = Math.max(drag.down, Math.max(0, dy));
+    drag.dx = rawDx;
+    if (Math.abs(dy) > 3 || drag.left > 3 || Math.abs(rawDx) > 3) drag.moved = true;
+    if (lg.ropeForm === "mascot") {
+      // 两轴同时跟手；松手按下拉峰值决定回弹和开面板，横拖仍自由停留。
+      const nextX = Math.min(95, Math.max(5,
+        drag.startXPercent + (rawDx / window.innerWidth) * 100));
+      const nextY = Math.min(
+        window.innerHeight - drag.mascotHeight,
+        Math.max(MASCOT_REST_Y, drag.startMascotY + dy),
+      );
+      drag.mascotX = nextX;
+      drag.mascotY = nextY;
+      setMascotX(nextX);
+      setMascotY(nextY);
+      return;
+    }
     if (Math.abs(dy) > 2) {
       const next = Math.min(94, Math.max(6, drag.startPos + (dy / window.innerHeight) * 100));
       setPos(next);
@@ -497,6 +565,24 @@ export function LiquidGlassDock({
     dragRef.current = null;
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 已释放 */ }
     if (!drag) return;
+    if (lg.ropeForm === "mascot") {
+      persistMascotX(drag.mascotX);
+      if (drag.down > 3) {
+        setMascotReturning(true);
+        persistMascotY(MASCOT_REST_Y);
+        if (drag.down >= MASCOT_PULL_THRESHOLD) setOpen(true);
+        if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+        returnTimerRef.current = setTimeout(() => {
+          setMascotReturning(false);
+          returnTimerRef.current = undefined;
+        }, MASCOT_RETURN_MS);
+        return;
+      }
+      persistMascotY(drag.mascotY);
+      // 没位移才算点击，单击开关面板。
+      if (!drag.moved) setOpen((v) => !v);
+      return;
+    }
     if (drag.left > 56) {
       persistPos(pos);
       setOpen(true);
@@ -600,12 +686,22 @@ export function LiquidGlassDock({
     <>
       {!open && (
         <div
-          className="lg-rope"
-          style={{ top: `${pos}%`, "--lg-rope-scale": lg.ropeScale } as React.CSSProperties}
+          className={`lg-rope${lg.ropeForm === "mascot" ? " lg-rope--mascot" : ""}${mascotReturning ? " lg-rope--returning" : ""}`}
+          style={{
+            // 吉祥物位置由 --lg-mascot-x/y 决定（可任意拖）；光球仍用 top 百分比。
+            ...(lg.ropeForm === "mascot" ? {} : { top: `${pos}%` }),
+            "--lg-rope-scale": lg.ropeScale,
+            "--lg-mascot-x": `${mascotX}%`,
+            "--lg-mascot-y": `${mascotY}px`,
+          } as React.CSSProperties}
           role="button"
           tabIndex={0}
-          aria-label="液态玻璃控制台拉绳：点击或向左拉打开参数面板"
-          title="液态玻璃控制台 · 点击或向左拉打开"
+          aria-label={lg.ropeForm === "mascot"
+            ? "液态玻璃控制台吉祥物：可拖动到任意位置，下拉 60px 或点击打开参数面板"
+            : "液态玻璃控制台拉绳：点击或向左拉打开参数面板"}
+          title={lg.ropeForm === "mascot"
+            ? "液态玻璃控制台 · 自由拖动；下拉 60px 或点击打开"
+            : "液态玻璃控制台 · 点击或向左拉打开"}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
@@ -617,13 +713,13 @@ export function LiquidGlassDock({
             }
           }}
         >
-          <span className="lg-rope__grip" aria-hidden="true" />
+          {lg.ropeForm !== "mascot" && <span className="lg-rope__grip" aria-hidden="true" />}
           <span className="lg-rope__art" aria-hidden="true">
-            {lg.ropeForm === "icon"
-              ? <img src="/demiurge-icon.png" alt="" draggable={false} />
+            {lg.ropeForm === "mascot"
+              ? <img src="/liquid-glass-mascot.png" alt="" draggable={false} />
               : <span className="lg-rope__orb" />}
           </span>
-          <span className="lg-rope__hint">玻璃</span>
+          {lg.ropeForm !== "mascot" && <span className="lg-rope__hint">玻璃</span>}
         </div>
       )}
 
@@ -969,7 +1065,7 @@ export function LiquidGlassDock({
                       <span className="lg-field__label">形态</span>
                       <div className="lg-segmented">
                         {([
-                          ["icon", "徽记"],
+                          ["mascot", "吉祥物"],
                           ["orb", "光球"],
                         ] as [LiquidGlassRopeForm, string][]).map(([value, label]) => (
                           <button
@@ -989,9 +1085,22 @@ export function LiquidGlassDock({
                   <section className="lg-section">
                     <h4>操作</h4>
                     <p className="lg-empty">
-                      上下拖动拉绳可移动位置；向左拉或点击打开此面板；Esc 收起。
-                      面板关闭后，参数立即生效。
+                      吉祥物形态可自由拖动；下拉松手回顶，达到 60px 打开此面板。
+                      光球形态上下拖动可移动位置；Esc 收起。面板关闭后，参数立即生效。
                     </p>
+                    <div className="lg-btn-row">
+                      <button
+                        type="button"
+                        className="lg-btn"
+                        onClick={() => {
+                          persistPos(52);
+                          persistMascotX(50);
+                          persistMascotY(MASCOT_REST_Y);
+                        }}
+                      >
+                        浮标归位（吉祥物回顶部中央）
+                      </button>
+                    </div>
                     <button
                       type="button"
                       className="lg-btn"

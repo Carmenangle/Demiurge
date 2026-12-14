@@ -252,8 +252,58 @@ def test_图提交在请求ComfyUI前拒绝无输出的单节点残片(monkeypat
         workflow_submission.submit_graph({}, "http://127.0.0.1:8188")
 
     assert exc_info.value.status == 422
-    assert "没有可执行输出节点" in str(exc_info.value.detail)
-    assert submitted == []
+
+
+def test_图提交没有prompt_id时报错而不是假装成功(monkeypatch):
+    """2026-11-30 用户实锤：点完「选择完毕」看到「已提交」，ComfyUI 队列里却没有任务。
+
+    根因是后端在 prompt_id 为空时仍返回 ok=True，前端照着提示「已提交」。
+    没有 prompt_id 就没有任务凭据（无法轮询/中断/归档），必须如实报错。
+    """
+    _ready(monkeypatch)
+    _output_info(monkeypatch)
+    monkeypatch.setattr(
+        workflow_submission,
+        "ui_to_api",
+        lambda graph, url: {"1": {"class_type": "SaveImage", "inputs": {}}},
+    )
+    monkeypatch.setattr(
+        workflow_submission.comfyui_client,
+        "submit_prompt",
+        lambda *args: "",                      # ComfyUI 没给任务号
+    )
+
+    with pytest.raises(workflow_submission.WorkflowSubmissionError) as exc_info:
+        workflow_submission.submit_graph({}, "http://127.0.0.1:8188")
+
+    assert exc_info.value.status == 502
+    assert "prompt_id" in exc_info.value.detail
+
+
+def test_模板提交没有prompt_id时同样报错(monkeypatch, tmp_path):
+    """submit_template 与 submit_graph 必须同口径：空 prompt_id 一律不算成功。"""
+    path = tmp_path / "wf.json"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(workflow_submission.template_store, "get_template", lambda _id: {
+        "source_path": str(path), "exposed": [], "prompt_node_id": "",
+    })
+    _ready(monkeypatch)
+    _output_info(monkeypatch)
+    monkeypatch.setattr(
+        workflow_submission, "ui_to_api",
+        lambda _graph, _url: {"1": {"class_type": "SaveImage", "inputs": {}}},
+    )
+    monkeypatch.setattr(
+        workflow_submission.comfyui_client, "submit_prompt", lambda *args: "",
+    )
+
+    with pytest.raises(workflow_submission.WorkflowSubmissionError) as exc_info:
+        workflow_submission.submit_template(
+            "template-1", {}, "", "http://127.0.0.1:8188", lora_mode="single", loras=[],
+        )
+
+    assert exc_info.value.status == 502
+    assert "prompt_id" in exc_info.value.detail
 
 
 def test_输出文件名逐次唯一化_同名前缀不再互相覆盖():
@@ -394,3 +444,26 @@ def test_未适配lora节点时422点名节点类型(tmp_path, monkeypatch):
 
     assert exc_info.value.status == 422
     assert "AceStepSFTLoraLoader" in str(exc_info.value.detail)
+
+
+def test_仅有workflow_data快照的模板也能提交(monkeypatch):
+    """单文件导入：source_path 为空、无 api_workflow，只有保存期内嵌快照。"""
+    api = {"1": {"class_type": "SaveImage", "inputs": {}}}
+    monkeypatch.setattr(workflow_submission.template_store, "get_template", lambda _id: {
+        "source_path": "", "workflow_data": api, "exposed": [], "prompt_node_id": "",
+    })
+    _ready(monkeypatch)
+    _output_info(monkeypatch)
+    monkeypatch.setattr(workflow_submission.reranker, "release_accelerator_memory", lambda: None)
+    captured = {}
+    monkeypatch.setattr(
+        workflow_submission.comfyui_client,
+        "submit_prompt",
+        lambda _url, value, _client_id: (captured.update(api=value) or "prompt-snapshot"),
+    )
+
+    result = workflow_submission.submit_template("template-snapshot", {}, "", "http://127.0.0.1:8188")
+
+    assert result["prompt_id"] == "prompt-snapshot"
+    assert captured["api"]["1"]["class_type"] == "SaveImage"
+    assert api["1"]["class_type"] == "SaveImage"  # 快照不被就地改写

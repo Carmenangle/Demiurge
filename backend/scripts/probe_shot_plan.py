@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import sys
@@ -30,9 +31,10 @@ BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
 from app.services import (  # noqa: E402
-    image_prompt_extract, image_prompt_profiles, illustration_prompt_store,
-    llm, repo_meta, scene_card_llm, scene_illustration, scene_reference, shot_plan,
-    shot_reliability, video_prompt,
+    agency_scene_comfy, character_state_card, image_prompt_extract, image_prompt_profiles,
+    prompt_clean,
+    illustration_prompt_store, llm, repo_meta, scene_card_llm, scene_illustration,
+    scene_reference, shot_plan, shot_reliability, video_prompt,
 )
 
 # ── 演示剧情（判据 LLM 真实运行时由正文自动选锚点；这里手工给出等价输出）─────────
@@ -97,6 +99,14 @@ DEMO_ANCHORS = [
         "original_index": 5,
     },
 ]
+
+# 视频画幅单一真源（2026-11-13 收口）：H3 首帧模板是 9:16 竖屏，与
+# `_tmp/enrich_beats_local.py` 的默认 864x1536 同源。11-12 新批曾因 simulate() 里
+# video_config 硬写 1280x720 而整批 16:9，与 11-11 的 30 镜 9:16 定稿冲突。
+# 宽屏只作显式对比：`--video-size 1280x720` 或直接改本模块变量，不得改默认值。
+# ⚠ BASE_SPEC["aspect_ratio"] 是**图片侧**画幅证据字段，与这里两路未收口
+#   （第 79 刀已知技术债）：shot 模式不读它，climax 的机位契约才读。本刀只收口视频侧。
+VIDEO_SIZE = "864x1536"
 
 BASE_SPEC = {
     "appearance": "林屿(深灰风衣+黑伞)、纪含章(米色针织开衫)、苏绾(墨绿围裙+短发)",
@@ -210,7 +220,6 @@ def spec_from_status(status: dict[str, str], base: dict) -> dict:
     spec = dict(base)
     present = status.get("在场") or ""
     actors: list[str] = []
-    appearance: list[str] = []
     for clause in _split_top_level(present):
         clause = clause.strip()
         if not clause:
@@ -220,12 +229,19 @@ def spec_from_status(status: dict[str, str], base: dict) -> dict:
         if not name or name in ("我", "玩家", "{{user}}") or name in actors:
             continue
         actors.append(name)
-        # ⛔ 括号里是状态/动作（如「入夜检查功法→睡中」），不是外貌；不能拼进 appearance
-        #    并带到每一镜（2026-11-10 用户实锤）。衣着由 [衣着] 行单独承载。
-        appearance.append(name)
+    # 第 115 刀：① 物件/群像（蛮啾若干）不进人物槽——人物槽只收人物，画面内容由
+    # 叙事承担；② appearance 不再写名字串（旧实现写「腓特烈、蛮啾」＝无事实的假数据），
+    # 固定外貌由采集层（条目/表格/卡，`_collect_character_facts`）按真源填充；
+    # ③ 叙事者真源取 `<status>` 玩家（2026-11-10 的按名剔除依赖它非空，漏传即失效）。
+    actors = shot_plan.filter_person_subjects(actors)
     if actors:
         spec["actors"] = actors
-        spec["appearance"] = "、".join(appearance)
+    # ⛔ 真实会话必须清空演示 BASE_SPEC 的外貌/衣着（与 locale 同一清空锁，2026-11-09
+    # 实锤）：演示数据覆盖真实作品 ⇒ 固定外貌由采集层（`_collect_character_facts`）填充。
+    spec["appearance"] = ""
+    narrator = str(status.get("玩家") or "").strip()
+    if narrator:
+        spec["narrator"] = narrator
     # 生产的所在键是 `[所在]`（见 agency_scene_state），`[地点]` 只作旧作品兼容。
     # 两者都没有时**必须清空**，不能沿用演示 BASE_SPEC 的「老面馆」——否则真实作品的
     # 场景事实会被假数据覆盖（2026-11-09 多文段实测）。
@@ -238,11 +254,101 @@ def spec_from_status(status: dict[str, str], base: dict) -> dict:
         spec["locale"] = ""
     if status.get("衣着"):
         spec["wardrobe"] = status["衣着"]
-    elif appearance:
+    else:
         # 没有 `[衣着]` 行就不编：⛔ 不能把 `[在场]` 括号再塞进 wardrobe，
         # 否则 ③ 会输出「腓特烈（婚纱），腓特烈(婚纱)…」的重复（模拟实锤）。
+        # 剧情服装状态走 `_collect_character_facts` 的在场服装分句 → wardrobe_by_actor。
         spec["wardrobe"] = ""
     return spec
+
+
+def _collect_character_facts(repo_dir: Path, status: dict, base_spec: dict) -> dict:
+    """外貌/服装多源采集（第 115 刀）：条目/表格 → 固定外貌；`<status>` → 剧情状态服装。
+
+    与生产同真源（零 LLM、确定性）：
+    - worldbook.json（仓库根/任意 SAVE 层，先到先得）→ `worldbook_store` 的
+      条目匹配＋视觉候选抽取（`repo_visual_profiles` 的同源内件）；
+    - tables.json（同上）→ `scene_illustration.supplement_actor_table_appearance`
+      第三态融合（条目在前、表格补缺；表格行名吸附与 `filter_anchor_subjects` 同口径）；
+    - `<status>[在场]` 括号里的**服装分句**按人归桶 ⇒ 剧情状态服装（正文当前位置 >
+      延续状态 > 状态表 > 角色卡；本镜正文派生会在 simulate 里覆盖它）。
+
+    缺源/坏源不阻断出图：appearance 留空由生产的 `appearance_missing_actors` 告警
+    如实暴露；采集结果与来源诊断打到 stdout（探针口径）。
+    """
+    actors = [str(a).strip() for a in (base_spec.get("actors") or []) if str(a).strip()]
+    narrator = str(base_spec.get("narrator") or status.get("玩家") or "").strip()
+    status_wardrobe: dict[str, str] = {}
+    clothing_cues = character_state_card._TEXT_CLOTHING_CUES
+    for clause in _split_top_level(str(status.get("在场") or "")):
+        clause = clause.strip()
+        if not clause:
+            continue
+        name = re.split(r"[（(]", clause)[0].strip()
+        name = re.sub(r"(若干|们|等)$", "", name).strip()
+        bracket = re.search(r"[（(]([^）)]*)[）)]", clause)
+        if not name or not bracket or not shot_plan.is_person_subject(name):
+            continue
+        clothing = "，".join(
+            part.strip() for part in re.split(r"[，,]", bracket.group(1))
+            if part.strip() and any(cue in part for cue in clothing_cues)
+        )
+        if clothing:
+            status_wardrobe[name] = prompt_clean.resolve_card_macros(
+                clothing, user_name=narrator, char_name=name)
+    if not actors:
+        return status_wardrobe
+    appearance_lines: list[str] = []
+    try:
+        from app.services import worldbook_edit, worldbook_store
+        for wb in [repo_dir / "worldbook.json", *sorted(repo_dir.glob("SAVE*/worldbook.json"))]:
+            if appearance_lines or not wb.is_file():
+                continue
+            book = json.loads(wb.read_text(encoding="utf-8"))
+            entries = worldbook_edit.list_entries(book)
+            for actor in actors:
+                hits = [it for it in entries if worldbook_store._entry_matches(it, actor)]
+                candidate = "\n".join(
+                    str(worldbook_store._visual_profile_candidate(it) or "")
+                    for it in hits
+                ).strip()
+                if not candidate:
+                    continue
+                # 第 120 刀：角色卡宏（{{user}}/{{char}}）先解析成真实称呼——
+                # 原样进提示词会触发第 67 刀花括号闸 ⇒ 整稿判空（真机 18/19 镜空稿实锤）。
+                candidate = prompt_clean.resolve_card_macros(
+                    candidate, user_name=narrator, char_name=actor)
+                # 候选自带段落头（「腓特烈大帝：【外貌】…」）⇒ 不重复前置角色名。
+                if scene_illustration._APPEARANCE_HEAD_RE.match(candidate):
+                    appearance_lines.append(candidate)
+                else:
+                    appearance_lines.append(f"{actor}：{candidate}")
+    except Exception as exc:  # noqa: BLE001 缺源不阻断
+        print(f"条目采集降级：{type(exc).__name__}: {exc}", flush=True)
+    tables: list = []
+    try:
+        for tb in [repo_dir / "tables.json", *sorted(repo_dir.glob("SAVE*/tables.json"))]:
+            if tables or not tb.is_file():
+                continue
+            data = json.loads(tb.read_text(encoding="utf-8"))
+            loaded = data.get("tables") if isinstance(data, dict) else data
+            if isinstance(loaded, list):
+                tables = loaded
+    except Exception as exc:  # noqa: BLE001 缺源不阻断
+        print(f"表格采集降级：{type(exc).__name__}: {exc}", flush=True)
+    merged = scene_illustration.supplement_actor_table_appearance(
+        "\n".join(appearance_lines), actors, tables,
+    )
+    if merged.strip():
+        base_spec["appearance"] = merged
+        sources = scene_illustration.actor_appearance_sources(merged, actors, tables)
+        print(f"外貌采集（第三态来源）：{json.dumps(sources, ensure_ascii=False)}", flush=True)
+    else:
+        print(
+            "外貌采集：条目/表格均无固定外貌（缺源不阻断，"
+            "appearance_missing 走生产告警口径）", flush=True,
+        )
+    return status_wardrobe
 
 
 def _chat_model() -> tuple[str, str, str, str]:
@@ -279,31 +385,6 @@ _RUNTIME_LLM = {"mode": "mock", "ollama_model": "gemma4:latest"}
 def _ollama_chat_model(model_name: str) -> tuple[str, str, str, str]:
     """本机 Ollama（项目支持的本机模型链路）：0 费用，不走付费 key。"""
     return "http://127.0.0.1:11434/v1", "ollama", model_name, ""
-
-
-STORYBOARD_GENERATION_PREAMBLE = (
-    "【分镜编剧任务】\n"
-    "你现在以本作品编剧/导演的身份工作，不是在挑一张「高潮图」。\n"
-    "把下面正文按自然段逐段转成可拍分镜：每个自然段至少落到一个关键帧，"
-    "或明确写进相邻关键帧的 video_beats；动作过程、对白口型、环境/时间变化、"
-    "性描写段落都不得跳过。每个关键帧只出一张图；近景/硬切写进该帧 video_beats。"
-    "⛔ 单个关键帧最多覆盖 4 个自然段、最多 4 拍；超过 4 段或 4 拍必须拆成多个关键帧，"
-    "不能把十几段塞进一镜。\n"
-    "所有镜头描述用直白可视语言：拟人/比喻转成可见的光线、位置、动作"
-    "（「晨光爬上树冠」→「晨光照在树冠上」），不要照抄文学化句子；"
-    "每段 beats 只写本镜时间窗口内的画面，不得把其他段落的对话/动作塞进来；"
-    "anchor 必须是画面动作句，不能是纯对白。\n"
-    "身体部位必须带归属：镜头角色写「镜头角色的XX」，其他角色写「角色名的XX」；"
-    "不得只写「柱身/胸/手/腰」这类裸部位名。\n"
-    "只输出严格 JSON（格式见最后的输出合同），不要写解释或正文续写。\n\n"
-)
-
-
-def _numbered_paragraphs(text: str) -> str:
-    """按空行给自然段编号，供生成型分镜逐段覆盖（模型输出时能对齐段号）。"""
-    import re as _re
-    parts = [part.strip() for part in _re.split(r"\n\s*\n", text) if part.strip()]
-    return "\n\n".join(f"[段 {index}]\n{part}" for index, part in enumerate(parts))
 
 
 def _paragraph_list(text: str) -> list[str]:
@@ -353,42 +434,6 @@ def _gap_groups(scores: list[float], threshold: float = 0.35) -> list[list[int]]
     if current:
         groups.append(current)
     return groups
-
-
-def _infer_anchor_paragraphs(text: str, item: dict) -> dict:
-    """判据漏写 `paragraphs` 时，用 anchor 逐字落段兜底（只认逐字命中）。"""
-    if item.get("paragraphs"):
-        return item
-    anchor = str(item.get("anchor") or "").strip()
-    if not anchor:
-        return item
-    for index, paragraph in enumerate(_paragraph_list(text)):
-        if anchor in paragraph:
-            item["paragraphs"] = [index]
-            break
-    return item
-
-
-def _coverage_gap_batches(
-    text: str, items: list[dict], *, size: int = 8, limit: int = 4,
-) -> tuple[list[list[int]], dict]:
-    """按覆盖账本找未覆盖段，切成连续批次（每批 ≤ size 段，每轮 ≤ limit 批）。"""
-    from app.services import scene_illustration
-
-    coverage = scene_illustration.paragraph_coverage(text, items)
-    gaps = list(coverage.get("gaps") or [])
-    if not gaps:
-        return [], coverage
-    batches: list[list[int]] = []
-    current: list[int] = []
-    for index in gaps:
-        if current and (index != current[-1] + 1 or len(current) >= size):
-            batches.append(current)
-            current = []
-        current.append(index)
-    if current:
-        batches.append(current)
-    return batches[:limit], coverage
 
 
 LOCALE_SYSTEM = "你是场记。只回答镜头所在地点（2–12 字），不要解释、不要引号。"
@@ -457,12 +502,30 @@ def judge_anchors(
     viewpoint: str = "", preset_dir: str = "", preset_name: str = "",
     mode: str = "generation", llm_mode: str = "mock", mock_anchors_path: str = "",
     ollama_model: str = "gemma4:latest",
+    checkpoint_path: str = "", fresh: bool = False,
 ) -> tuple[list[dict], dict]:
-    """跑判据 LLM（生成型/分析型）或离线 mock，返回锚点与诊断。"""
+    """跑判据 LLM（生成型/分析型）或离线 mock，返回锚点与诊断。
+
+    `checkpoint_path` 注入时：生成型补段每批落盘锚点＋覆盖账本＋正文指纹；
+    同正文重跑自动读断点续跑（跳过首遍与已覆盖段），`fresh=True` 强制全新。
+    """
+    checkpoint_file = Path(checkpoint_path) if checkpoint_path else None
+    resume_state = None
+    if checkpoint_file is not None and not fresh and checkpoint_file.is_file():
+        try:
+            resume_state = scene_illustration.load_storyboard_checkpoint(
+                text, json.loads(checkpoint_file.read_text(encoding="utf-8")),
+            )
+        except (OSError, ValueError):
+            resume_state = None
     mock_state: dict = {}
+    preset_status = "none"
+    preset_delivered = False
     if llm_mode == "mock":
         # 默认离线：不发任何网络请求。用已有 anchors JSON 模拟一次 502 + 一次截断续写。
         raw, model, base, key, proxy, mock_state = _mock_judge_raw(mock_anchors_path)
+        if resume_state is not None:
+            raw = ""
         preset_name = "mock"
         mode_effective = "generation"
         system = ""
@@ -482,16 +545,24 @@ def judge_anchors(
         system = scene_illustration.anchor_intent_system(rubric, storyboard=True)
         if mode == "generation":
             # 生成型：先编剧任务，再用户判据与输出合同；不是「选一张图」的分析口吻。
-            system = STORYBOARD_GENERATION_PREAMBLE + system
+            system = scene_illustration.STORYBOARD_GENERATION_PREAMBLE + system
         # A 方案（用户 2026-11-10 定案）：判据也带对话预设的防拦截上下文，
         # 与正常图片提示词链（`system_with_preset`）同口径；预设缺失时保持原 system。
         if preset_dir.strip() and preset_name.strip():
+            preset_report: dict = {}
             system = image_prompt_profiles.system_with_preset(
                 system,
                 {"actors": actors, "appearance": "", "narrative": text[:2000]},
                 preset_dir=preset_dir, preset_name=preset_name,
                 task_label="内部分镜判据任务", head_only=False,
+                report=preset_report,
             )
+            # 第 126 刀：预设送达状态进判据诊断（trace/审阅页硬证据）。
+            preset_status = preset_report.get("preset") or "none"
+            preset_delivered = preset_status == "assembled"
+            if not preset_delivered:
+                print(f"⚠ 防拦截预设未送达（{preset_status}）——本跑按无预设口径归因",
+                      flush=True)
         # 人称提示与生产同源（第一人称才注入；未指定时 user 消息不加该段）。
         from app.services import agency_illustration_actors
         viewpoint_hint = agency_illustration_actors._anchor_intent_viewpoint_hint(
@@ -500,21 +571,33 @@ def judge_anchors(
         user = "\n\n".join(part for part in (
             viewpoint_hint,
             f"在场角色：{'、'.join(actors)}" if actors else "",
-            f"剧情正文（按自然段编号）：\n{_numbered_paragraphs(text)}" if mode == "generation"
+            f"剧情正文（按自然段编号）：\n{scene_illustration.numbered_paragraphs(text)}" if mode == "generation"
             else f"剧情正文：\n{text}",
         ) if part)
-        raw = llm.chat(
-            base, key, model, system, user,
-            temperature=0.2,
-            timeout=300.0 if llm_mode == "ollama" else (180.0 if mode == "generation" else 90.0),
-            proxy=proxy,
-        )
+        raw = ""
+        if resume_state is None:
+            raw = shot_reliability.chat_json(
+                lambda prompt: llm.chat(
+                    base, key, model, system, prompt,
+                    temperature=0.2,
+                    timeout=300.0 if llm_mode == "ollama" else (180.0 if mode == "generation" else 90.0),
+                    proxy=proxy,
+                ),
+                user,
+            )
         mode_effective = mode
         gap_enabled = mode == "generation"
         locale_enabled = True
-    items = scene_illustration.dedupe_anchor_intents(
-        scene_illustration.parse_anchor_intents(raw or ""), text,
-    )
+    if resume_state is not None:
+        items = [dict(item) for item in resume_state["anchors"]]
+        raw_head = str(resume_state.get("raw_head") or "")
+        raw_total = int(resume_state.get("raw_total") or 0)
+    else:
+        items = scene_illustration.dedupe_anchor_intents(
+            scene_illustration.parse_anchor_intents(raw or ""), text,
+        )
+        raw_head = (raw or "")[:300]
+        raw_total = len(raw or "")
     items = [dict(item, original_index=index) for index, item in enumerate(items)]
     if mode_effective != "generation":
         # ⚠ 生成型不能再按 score>0 过滤：非高潮段（环境/过程/性描写）本来就低分，
@@ -522,52 +605,38 @@ def judge_anchors(
         items = [item for item in items if int(item.get("score") or 0) > 0]
 
     gap_passes = 0
-    raw_total = len(raw or "")
     if gap_enabled:
-        # 覆盖账本审计：判据漏写的段按 `paragraphs` 找出来，只对缺口段再生成并合并。
-        for item in items:
-            _infer_anchor_paragraphs(text, item)
-        paragraphs = _paragraph_list(text)
-        for _ in range(6):
-            batches, _coverage = _coverage_gap_batches(text, items)
-            if not batches:
-                break
-            added = 0
-            for group in batches:
-                gap_text = "\n\n".join(
-                    f"[段 {index}]\n{paragraphs[index]}" for index in group
-                )
-                gap_user = "\n\n".join(part for part in (
-                    viewpoint_hint,
-                    f"只补以下自然段（段号 {group[0]}–{group[-1]}）的分镜："
-                    "每段至少一个关键帧或写进相邻关键帧的 video_beats；"
-                    "每个关键帧必须写 `paragraphs`（只列你覆盖的段号）；"
-                    "不要重复已有锚点；只输出 anchors JSON。",
-                    gap_text,
-                ) if part)
-                raw_gap = llm.chat(
-                    base, key, model, system, gap_user,
+        # 覆盖账本补段：属主在 scene_illustration（第 113 刀下沉），这里只注入调用。
+        def _gap_chat(prompt: str) -> str:
+            nonlocal raw_total
+            raw_gap = shot_reliability.chat_json(
+                lambda gap_prompt: llm.chat(
+                    base, key, model, system, gap_prompt,
                     temperature=0.2,
                     timeout=300.0 if llm_mode == "ollama" else 180.0,
                     proxy=proxy,
-                )
-                raw_total += len(raw_gap or "")
-                new_items = scene_illustration.dedupe_anchor_intents(
-                    scene_illustration.parse_anchor_intents(raw_gap or ""), text,
-                )
-                for item in new_items:
-                    _infer_anchor_paragraphs(text, item)
-                if new_items:
-                    items = scene_illustration.dedupe_anchor_intents(items + new_items, text)
-                    added += len(new_items)
-            gap_passes += 1
-            if added == 0:
-                break
-        items.sort(key=lambda item: (
-            text.find(str(item.get("anchor") or ""))
-            if text.find(str(item.get("anchor") or "")) >= 0 else len(text)
-        ))
-        items = [dict(item, original_index=index) for index, item in enumerate(items)]
+                ),
+                prompt,
+            )
+            raw_total += len(raw_gap or "")
+            return raw_gap or ""
+
+        def _checkpoint(state: dict) -> None:
+            if checkpoint_file is None:
+                return
+            payload = dict(state)
+            payload["raw_total"] = raw_total
+            payload["raw_head"] = raw_head
+            checkpoint_file.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+
+        items, gap_diag = scene_illustration.fill_storyboard_gaps(
+            text, items, chat=_gap_chat, viewpoint_hint=viewpoint_hint,
+            checkpoint=_checkpoint if checkpoint_file is not None else None,
+            resume=resume_state,
+        )
+        gap_passes = int(gap_diag.get("gap_passes") or 0)
 
     # 全文覆盖：generation 模式不设 12 镜上限（0=不抽样）；显式 batch>0 才封顶。
     items = scene_illustration.coverage_anchor_intents(
@@ -592,16 +661,20 @@ def judge_anchors(
     diag = {
         "model": model,
         "preset": preset_name,
+        "preset_status": preset_status,
+        "preset_delivered": preset_delivered,
         "mode": "mock" if llm_mode == "mock" else mode,
         "mock_calls": int(mock_state.get("calls") or 0),
         "mock_retries": int(mock_state.get("retries") or 0),
         "mock_continuations": int(mock_state.get("continuations") or 0),
         "cost_cny": 0 if llm_mode == "mock" else None,
         "raw_chars": raw_total,
-        "raw_head": (raw or "")[:300],
+        "raw_head": raw_head,
         "anchor_count": len(items),
         "gap_passes": gap_passes,
         "locale_calls": locale_calls,
+        "resumed": resume_state is not None,
+        "checkpoint": str(checkpoint_file) if checkpoint_file is not None else "",
         # 覆盖账本（段号级）；旧 2-gram 分数另存，便于对照。
         "coverage": coverage,
         "paragraph_scores": _paragraph_scores(text, items),
@@ -656,10 +729,28 @@ def _spec_for(
     known = set(base_spec.get("actors") or [])
     subjects = [str(name).strip() for name in (anchor.get("subjects") or [])]
     scoped = [name for name in subjects if name in known]
-    if item.shot_type == "establish":
-        # 环境空镜默认不选主要角色/外貌；但锚点/上下文已解析出**具体角色**时
-        # （如「她把剑搁在门后」→ 示例角色甲），必须保留该角色的条目外貌，否则图片
-        # 只剩「A woman」，用不上银发/狐耳/眼罩等设定（用户 2026-11-11 实锤）。
+    # 空 subjects 只决定图片环境载荷，不把锚点镜型改写成 establish。
+    environment_frame = (
+        item.shot_type == "establish"
+        or ("subjects" in anchor and not subjects)
+    )
+    # T171（2026-11-24）：取材窗口进数据层 —— 图片与视频节拍同源同界。
+    spec["frame_scope"] = shot_plan.frame_scope_for_item(item)
+    if environment_frame:
+        # T174-3（2026-11-25）：本刀**只放宽判定**——`_PERSON_SIGNAL_RE` 里混进的作品专名
+        # 已移除，纯环境锚点不再被群演/吉祥物名误判成「有人物」。
+        # ⚠ 清空规则本身**保持条件式**：2026-11-11 用户定案「锚点点名了角色 ⇒ 不是纯环境镜，
+        #   人物槽位照旧保留」（否则只剩 A woman，条目设定全丢）。
+        # 🔴 遗留不一致（本刀**不动**，谁为准未定）：生产 `_environment_scene_spec` 是
+        #   **无条件**清主要角色/外貌，与这里条件式口径不同。改成哪一边都会动既有行为，
+        #   需要单独定案，⛔ 不要顺手统一。
+        environment_only = (
+            ("subjects" in anchor and not subjects)
+            or shot_plan.environment_only_establish(
+                item.shot_type, str(item.start_anchor or ""))
+        )
+        if environment_only:
+            scoped = []
         spec.update({
             "establish": True,
             "actors": scoped,
@@ -670,6 +761,15 @@ def _spec_for(
         if item.camera_motion:
             spec["camera"] = item.camera_motion
         spec["wardrobe_anchor"] = ""
+        if environment_only:
+            spec["subjects"] = []
+            spec["frame_subjects"] = []
+            spec["establish_environment_only"] = True
+        # 第 119 刀：环境镜同样透传判据英文事实（环境/光线/挂饰类可见事实）。
+        spec["image_facts"] = [
+            str(item).strip() for item in (anchor.get("image_facts") or [])
+            if str(item).strip()
+        ]
         return spec
     if subjects:
         # 锚点点名谁，本镜主体就是谁：未进配置的角色（红发的女人/孩子们/蛮啾）保留原名，
@@ -680,23 +780,64 @@ def _spec_for(
         if not scoped:
             # 没有条目外貌可继承：交给正文/状态事实，别把配置名单的卡面塞给锚点人物。
             spec["wardrobe"] = ""
-    if item.framing:
-        spec["composition"] = item.framing
+    # 图片锁在视频第 N 秒：那一拍的景别才是本帧构图（与生产 build_shot_requests 同口径）。
+    # 同景别的措辞细化不覆盖（`image_beat_framing` 只在核心景别不同时返回）。
+    beat_framing = shot_plan.image_beat_framing(item)
+    resolved_framing = beat_framing or item.framing
+    if resolved_framing:
+        spec["composition"] = resolved_framing
     if item.camera_motion:
         spec["camera"] = item.camera_motion
-    # 第一人称：已知主人公＝镜头，不能出现在任何主体列表里（2026-11-10 用户实锤：
-    # 「主人公的肩入画」）。只按姓名剔除，不动正文；第三人称不生效。
-    if str(base_spec.get("viewpoint") or "") == "first_person":
+    # 第 146 刀生产口径对齐（2026-11-24 实测补）：图片编译只拿到 `viewpoint` 却拿不到
+    # **这一拍的叙事者眼位** ⇒ Profile 只能自己猜机位（真机 -13-2 成图变第三人称侧视）。
+    # 生产 `build_shot_requests` 把该拍 `camera_position` 原样下传（`agency_scene_comfy`
+    # 的 `beat_camera`）；审阅链不传 ⇒ 同一段正文在这里看起来「POV 没落地」，
+    # 而生产其实是好的。两链必须同源，否则审核结论会指错方向。
+    if item.shot_type != "establish":
+        beat_camera = str((shot_plan.image_beat(item) or {}).get("camera_position") or "").strip()
+        if beat_camera:
+            spec["camera_position"] = beat_camera
+    # 第一人称：叙事者（本名＋元语言别名「叙事者/镜头角色/我/主角…」）＝镜头，
+    # 不能出现在任何主体列表里（2026-11-10 用户实锤：「主人公的肩入画」）。
+    # 第 115 刀改走与生产同口径的**别名剔除**——判据把叙事者写成「叙事者/镜头角色」
+    # 时，旧的按名精确剔除剔不掉 ⇒ 叙事者全出镜。第三人称/未指明 ⇒ 原样保留。
+    viewpoint_value = str(base_spec.get("viewpoint") or "")
+    if viewpoint_value == "first_person":
         narrator = str(base_spec.get("narrator") or "").strip()
-        if narrator:
-            for key in ("actors", "subjects", "frame_subjects"):
-                value = spec.get(key)
-                if isinstance(value, list):
-                    spec[key] = [name for name in value if name != narrator]
+        for key in ("actors", "subjects", "frame_subjects"):
+            value = spec.get(key)
+            if isinstance(value, list):
+                spec[key] = shot_plan.filter_narrator_subjects(
+                    value, narrator=narrator, viewpoint=viewpoint_value,
+                )
+    # 第 115 刀：物件/群像（戒指/蛮啾）不进图片主体槽——人物槽只收人物；
+    # 画面内容由叙事与分镜拍承担（蛮啾挂花/司仪念词都还在叙事里）。
+    for key in ("actors", "subjects", "frame_subjects"):
+        value = spec.get(key)
+        if isinstance(value, list):
+            spec[key] = shot_plan.filter_person_subjects(value)
+    # 第 119 刀：判据直出的英文可见事实＝内容段事实主路径（词汇无关），逐镜透传。
+    spec["image_facts"] = [
+        str(item).strip() for item in (anchor.get("image_facts") or [])
+        if str(item).strip()
+    ]
+    # 第一人称画面事实筛分（与生产 `build_shot_requests` 同一个纯函数）：审阅稿此前
+    # 跳过这一步 ⇒ 生产已按取景上限剔掉的部位/衣物（如全身跟拍镜里的白丝袜）在审阅里
+    # 还留着，两边看起来不是同一条链（2026-11-13 用户实锤）。第三人称 ⇒ applied=False ⇒ 不动。
+    verdict = image_prompt_profiles.first_person_frame_filter(spec)
+    if verdict["applied"]:
+        spec["appearance"] = verdict["appearance"]
+        spec["wardrobe"] = verdict["wardrobe"]
     spec["wardrobe_anchor"] = shot_plan.wardrobe_anchor_for(
         [str(name) for name in (spec.get("actors") or []) if str(name).strip()],
         wardrobe_by_actor,
     )
+    # 第 111 刀（与生产 build_shot_requests 同一纯函数）：状态服装在场 ⇒ 卡服装分句
+    # 剔除，审阅稿与生产同口径，不再两套衣服融合。
+    if spec["wardrobe_anchor"]:
+        spec["appearance"] = character_state_card.strip_card_wardrobe_when_state_present(
+            str(spec.get("appearance") or ""), spec["wardrobe_anchor"],
+        )
     return spec
 
 
@@ -787,6 +928,14 @@ def _strip_prompt_scaffolding(text: str) -> str:
     return cleaned
 
 
+# 第 110 刀：管线机械保证 tag（65／108 刀冻结串）——不是模型句碎，格式归一不得吞。
+# 真跑实锤：起点 tag 6 词 ⇒ 旧 guard 判「首行混散文」重建首行 ⇒ 按词数过滤把它自己吃掉。
+_FP_MECHANICAL_TAGS = frozenset({
+    image_prompt_profiles._FP_LIMB_ENTRY_TAG.lower(),
+    image_prompt_profiles._FP_HAND_REACH_TAG.lower(),
+})
+
+
 def _anima_format_guard(prompt: str, rating: str = "sfw") -> tuple[str, bool]:
     """把模型稿强制回 anima 两行结构（只修格式，不改内容）。
 
@@ -802,7 +951,11 @@ def _anima_format_guard(prompt: str, rating: str = "sfw") -> tuple[str, bool]:
     has_artifact = bool(re.search(r"\*{2,}|\(\s*\)|^\s*(?:Prompt|###|Scene)\b", original, re.M))
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     first = lines[0] if lines else ""
-    mixed_first = any(len(segment.split()) > 5 for segment in first.split(","))
+    mixed_first = any(
+        len(segment.split()) > 5
+        and segment.strip().lower() not in _FP_MECHANICAL_TAGS
+        for segment in first.split(",")
+    )
     if not has_artifact and len(lines) >= 2 and not mixed_first:
         return text, text != original
     prose = max(
@@ -823,6 +976,9 @@ def _anima_format_guard(prompt: str, rating: str = "sfw") -> tuple[str, bool]:
         for segment in re.split(r",|\n", line):
             tag = segment.strip().strip("*_.`- ")
             tag = re.sub(r"\(\s*\)", "", tag).strip()
+            if tag.lower() in _FP_MECHANICAL_TAGS:
+                candidates.append(tag)
+                continue
             if not tag or not tag.isascii() or len(tag) > 48 or len(tag.split()) > 5:
                 continue
             low = tag.lower()
@@ -857,31 +1013,92 @@ def _anima_format_guard(prompt: str, rating: str = "sfw") -> tuple[str, bool]:
     return repaired, changed
 
 
+# 第 168 刀（P4 / 2026-11-24）：`_anima_format_guard` 是「tag 行 + 散文行」两行结构的守卫，
+# **不是**全 profile 的通用格式归一口。moss / niji / natural_language 交付的是布局 JSON 或
+# 分节散文，首行本来就不是 tag 行。
+_ANIMA_FORMAT_GUARD_PROFILES = frozenset({"anima_tags", "krea2"})
+
+
+def _format_guard_prompt(profile: str, prompt: str, rating: str = "sfw") -> tuple[str, bool]:
+    """按 profile 决定是否过 `_anima_format_guard`（第 168 刀 · P4）。
+
+    真机实锤（2026-11-24 链 1，`_tmp/wedding-chain1/plan.json`，13/13 镜）：`moss_caption` 的
+    布局 JSON 被当成「首行混散文」的两行稿处理 ⇒
+    ① 强行补一行 `masterpiece, best quality, score_7…`（生产 moss 没有这一行）；
+    ② JSON 里的 bbox 坐标被当短 tag 捞进 tag 行（`360, 384, 240, 160`）；
+    ③ `diagnostics.strategy`（moss 真实是 `direct` + `mode=layout_json`）被改写成
+       `format_repair` ⇒ 由此得出的「moss 格式系统性不稳」整条结论是假的。
+
+    ⚠ 跳过不是「放宽」：某 profile 真有格式问题，跳过只会把它**暴露**在审阅稿里——
+      那正是审阅链要看见的东西，不要为了让报告好看往本名单里回填。
+    """
+    if str(profile or "").strip() not in _ANIMA_FORMAT_GUARD_PROFILES:
+        return prompt, False
+    return _anima_format_guard(prompt, rating)
+
+
 def _resolve_generic_subjects(
     subjects: list[str] | tuple[str, ...] | None,
     text: str,
     configured: list[str],
     aliases: dict[str, list[str]] | None,
+    *,
+    story_text: str = "",
 ) -> list[str]:
     """把「她 / the primary adult character」这类泛称解析成配置角色。
 
     用户 2026-11-10：正文只写「她」时，仍应能按上下文认出示例角色甲并使用其角色条目外貌。
-    规则很保守：只有**当前主体全是泛称/为空**且上下文只命中**唯一**一个配置角色时才替换；
-    多角色命中或没有命中 ⇒ 原样返回，绝不猜。
+    规则很保守：只有**人物主体全是泛称**时才替换——上下文点名唯一配置角色 ⇒ 用它；
+    单角色配置且正文没点名（婚纱回后段通篇「她」）⇒ 也没有第二种可能，仍用它；
+    多角色命中/无命中、含描述式新人物（红发的女人）、纯非人物主体（蛮啾）⇒ 原样返回，绝不猜。
     """
     names = [str(name).strip() for name in (subjects or []) if str(name).strip()]
+    # 第 131 刀（2026-11-17 用户实锤「外貌又又又丢失了」）：判据把配置角色写成
+    # 身份词/称谓（新娘/角色/妈妈/叙事者…），旧表认不出 ⇒ 名字收窄成空 ⇒ 条目
+    # 外貌与服装锚点整段丢失（婚纱回 52 镜里 43 镜无外貌）。这里只负责**认出
+    # 这是指代**；能否替换还要看下文「单角色配置」这个无歧义前提。
     generic = {
-        "她", "他", "你", "我", "她们", "他们", "女人", "男人", "女孩", "男孩",
+        "她", "他", "你", "我", "您", "她们", "他们", "大家",
+        "女人", "男人", "女孩", "男孩", "女子", "男子", "女性", "男性", "少女",
+        "新娘", "新郎", "角色", "人物", "对方", "主人",
+        "妈妈", "母亲", "父亲", "爸爸", "妻子", "丈夫", "夫人", "母猪",
+        "叙事者", "镜头角色",
         "the primary adult character", "primary adult character", "主角", "主人公",
     }
-    if names and any(name not in generic for name in names):
+    # 非人物词（戒指/蛮啾）不参与「是否全是泛称」判定：它们既不是可解析的指代，
+    # 也不该挡住同帧里的「她」（婚纱回镜6「她＋戒指」曾被整条卡住 ⇒ 外貌丢失）。
+    person_names = [name for name in names if shot_plan.is_person_subject(name)]
+    if person_names and any(name not in generic for name in person_names):
         return names
     hits: list[str] = []
     for name in configured:
         candidates = [name, *(aliases or {}).get(name, [])]
         if any(candidate and candidate in (text or "") for candidate in candidates):
             hits.append(name)
-    return [hits[0]] if len(hits) == 1 else names
+    if len(hits) == 1 and (not names or person_names):
+        # 纯非人物主体（蛮啾/戒指）不吸附人物：HEAD 里它们本来就挡掉名字命中路径，
+        # 这里保持同口径——环境/群像镜不因为窗口里出现过名字就画进女主角。
+        return [hits[0]]
+    if not hits and person_names:
+        if len(configured) == 1:
+            # 单角色配置下泛称没有第二种可能：婚纱回后段通篇「她」，正文里一次名字
+            # 都没有 ⇒ 旧逻辑要求名字命中才替换，等于永远不替换（外貌全丢）。
+            # 多角色（有歧义）/描述式新人物（红发的女人，不在 generic 内）/
+            # 空主体或纯非人物主体（蛮啾）⇒ 仍原样返回，绝不猜。
+            return [configured[0]]
+        # 第 139 刀（2026-11-17 v4 外貌回归）：configured 是 preset 的 LoRA roster（婚纱回
+        # 21 人），不是本片出场 cast；len(configured)==1 前提永不成立 ⇒ 局部窗口通篇代词
+        # 不点名时（NSFW 后段）泛称解析空转、条目外貌整段丢失。改按**全文唯一命中**判：
+        # 整篇正文只点名唯一一个配置角色 ⇒ 故事唯一主角，「她」没有第二种可能，仍解析。
+        # 全文点名多人（真多角色片）/ 无人点名 ⇒ 不猜，原样返回。story_text 缺省空 ⇒ 零回归。
+        if story_text:
+            story_hits = [
+                name for name in configured
+                if any(c and c in story_text for c in [name, *(aliases or {}).get(name, [])])
+            ]
+            if len(story_hits) == 1:
+                return [story_hits[0]]
+    return names
 
 
 def simulate(
@@ -895,17 +1112,26 @@ def simulate(
     character_aliases: dict[str, list[str]] | None = None,
     video_subject_scenes: dict[int, str] | None = None,
     present: str = "",
+    status_wardrobe_by_actor: dict[str, str] | None = None,
+    preset_dir: str = "",
+    preset_name: str = "",
+    user_name: str = "",
 ) -> dict:
     main_actors = list(character_configured or base_spec.get("actors") or [])
     configured_actors = [str(name) for name in main_actors if str(name).strip()]
-    anchors = shot_plan.prepare_storyboard_anchors(anchors, text, main_actors)
+    anchors = shot_plan.prepare_storyboard_anchors(
+        anchors, text, main_actors, max_shot_seconds=shot_plan.MAIN_SHOT_MAX_SECONDS,
+    )
     plan = shot_plan.build_shot_plan(
         anchors, text, sequence_id="sim", total_s=total_s, caps_duration=caps_duration,
         main_actors=main_actors, present=present,
+        # 合并只在上面那次 `prepare_storyboard_anchors` 做**一次**；这里再传 15 会链式
+        # 二次合并（51 锚点 → 39 镜 → 36 镜，把已经独立的相邻镜又吞掉）。
+        max_shot_seconds=0,
     )
     caps = {"duration": caps_duration} if caps_duration > 0 else None
     video_config = {
-        "base_url": "http://127.0.0.1:8188", "model": "MiniMax H3", "size": "1280x720",
+        "base_url": "http://127.0.0.1:8188", "model": "MiniMax H3", "size": VIDEO_SIZE,
     }
     generate_text = _llm_generate_text(proxy_override) if profile_llm else None
     shots: list[dict] = []
@@ -927,17 +1153,44 @@ def simulate(
         image_narrative = shot_plan.with_frame_focus(
             image_narrative, item.start_anchor, item.image_time_s,
         )
+        # 该拍的景别同步进图片输入（生产同口径）：图片就在那一秒，构图与该拍一致。
+        beat_note = shot_plan.image_beat_note(
+            shot_plan.image_beat(item), item.image_time_s,
+            framing=shot_plan.image_beat_framing(item),
+        )
+        if beat_note:
+            image_narrative = f"{image_narrative}\n{beat_note}"
         # 正文只写「她 / the primary adult character」时，按上下文解析到唯一配置角色；
         # 解析结果同时用于图片 spec（角色条目外貌）与视频出场名单。
         cast_scan_text = "\n".join([video_narrative, image_narrative, item.start_anchor])
         resolved_subjects = _resolve_generic_subjects(
             anchor.get("subjects"), cast_scan_text, configured_actors, character_aliases,
+            story_text=text,
         )
+        spec_anchor = dict(anchor)
+        # 缺字段不是判据显式判空；只有原锚点有 subjects 或解析出角色时才覆盖。
+        if "subjects" in anchor or resolved_subjects:
+            spec_anchor["subjects"] = resolved_subjects
         spec = _spec_for(
-            item, {**anchor, "subjects": resolved_subjects}, image_narrative, base_spec,
-            plan.wardrobe_by_actor,
+            item, spec_anchor, image_narrative, base_spec,
+            # 服装状态优先级：本镜正文派生（剧情当前位置）> `<status>` 延续状态。
+            # 第 115 刀：status 侧由 `_collect_character_facts` 从 `[在场]` 服装分句归桶。
+            {
+                **(status_wardrobe_by_actor or {}),
+                **(plan.wardrobe_by_actor or {}),
+            },
         )
         prompt_warnings: list[str] = []
+        # T171：窗口自检——图片秒数必须落在自己那一拍内（与视频节拍同源同界）。
+        prompt_warnings.extend(
+            shot_plan.frame_scope_alignment_errors(item, spec.get("frame_scope") or {})
+        )
+        # T173：机位 ⊆ 视角（与生产 `build_shot_requests` 同一校验口）——矛盾值拒写。
+        camera_conflict = scene_illustration.first_person_camera_conflict(
+            str(spec.get("camera_position") or ""), str(spec.get("viewpoint") or ""))
+        if camera_conflict:
+            prompt_warnings.append(f"镜 {item.shot_index}：{camera_conflict}")
+            spec.pop("camera_position", None)
         prompt_spec = _image_prompt_spec(spec)
         # 出场角色 ↔ 视频角色参考图（图片2 起步）：只要角色在**视频画面里出场**
         # （提示词 actors / 锚点点名 / 帧主体 / 本镜正文点名）且配了底图，就按出场顺序
@@ -1015,6 +1268,9 @@ def simulate(
             ],
         }
         prompt_diag: dict = {}
+        # 第 169 刀：Profile LLM 的**原始稿**只在这里能捞到——`generate()` 只回 strategy，
+        # fallback 时"为什么"（解析失败/条目数不齐/跑偏）全在原文里。只留在 JSON 产出里。
+        raw_sink: list[str] = []
         reuse_prompt = (image_prompts or {}).get(item.shot_index)
         if reuse_prompt:
             # 位置/视频提示词重算时沿用上次图片成稿，不重复烧 LLM。
@@ -1028,19 +1284,37 @@ def simulate(
             image_strategy = "reuse"
         elif generate_text is not None:
             try:
+                def _recording(system: str, user: str) -> str:
+                    """同一调用路径上旁路记录原始回复（不改 system/user，不改返回值）。"""
+                    text = generate_text(system, user)
+                    raw_sink.append(text)
+                    return text
+
                 # 图片提示词一律走生产 Profile（用户模板/两行 schema/字段账本），
                 # 不另造旁路；本机模型没通过时由 Profile 自己降级并记录 strategy。
                 image_prompt = image_prompt_profiles.generate(
-                    profile, prompt_spec, generate_text,
+                    profile, prompt_spec, _recording,
                     diagnostics=prompt_diag, allow_repair=False,
+                    # 第 123 刀：逐镜编写按模型来源挂防拦截预设（云端必需——
+                    # 无预设 ⇒ DeepSeek 静默净化，121 刀消融实锤）；本机由调用方跳过。
+                    preset_dir=preset_dir, preset_name=preset_name,
+                    user_name=user_name,
                 )
                 image_source = f"LLM Profile（{profile}）"
                 image_strategy = str(prompt_diag.get("strategy") or "")
-                image_prompt, format_repaired = _anima_format_guard(
-                    image_prompt, str(prompt_spec.get("rating") or "sfw"),
+                # 第 168 刀（P4）：两行结构守卫只对 tag 行 profile 生效——否则 moss 的
+                # 布局 JSON 会被塞 tag 行/bbox 数字，并把真实 strategy 盖成 format_repair。
+                image_prompt, format_repaired = _format_guard_prompt(
+                    profile, image_prompt, str(prompt_spec.get("rating") or "sfw"),
                 )
                 if format_repaired:
                     image_strategy = "format_repair"
+                # 第 124 刀：LLM 编写后与 reuse/生产同口径过**字段账本补齐**——
+                # DeepSeek 偶发漏写固定外貌/服装事实（镜12 婚纱、镜18 发色实测）⇒
+                # 机械补齐，不再依赖模型自觉。
+                image_prompt, _cov = image_prompt_profiles.complete_field_coverage(
+                    profile, image_prompt, prompt_spec,
+                )
             except Exception as exc:  # noqa: BLE001 模拟可降级：失败退回确定性样本并明说
                 image_prompt = image_prompt_profiles.deterministic_fallback(profile, prompt_spec)
                 image_source = "deterministic_fallback（Profile LLM 失败）"
@@ -1048,10 +1322,15 @@ def simulate(
                 prompt_warnings.append(f"图片提示词 LLM 失败：{type(exc).__name__}: {exc}")
         else:
             image_prompt = image_prompt_profiles.deterministic_fallback(profile, prompt_spec)
-            image_source = "deterministic_fallback（结构样本，非生产成稿）"
+            image_source = "deterministic_fallback（确定性编译 · 判据事实直出，非 LLM 长文）"
             image_strategy = "deterministic"
 
         scene_override = str((video_subject_scenes or {}).get(item.shot_index) or "").strip()
+        # 叙事者肢体事实：与生产共用唯一计算口（`build_shot_requests` 同一函数）。
+        # 漏接 ⇒ 审阅稿的第一人称只剩一句抽象 POV 声明，看不出与第三人称的区别。
+        limbs = agency_scene_comfy._narrator_limbs_for_spec(spec, image_prompt)
+        if limbs:
+            spec["narrator_limbs"] = limbs
         if item.shot_type == "establish":
             spec["shot_camera"] = item.transition_desc
             if scene_override:
@@ -1077,8 +1356,6 @@ def simulate(
                 pending_frame=True, caps=caps,
             )
         else:
-            # move：视频挂在下一锚点；④ 演两锚点之间的正文，运镜路径只进 ①/camera
-            #（与生产 build_shot_requests 同口径；⛔ 不把路径当叙事逐拍重复）。
             move_spec = {
                 **spec,
                 "narrative": video_narrative,
@@ -1088,9 +1365,7 @@ def simulate(
             if scene_override:
                 move_spec["video_subject_scene"] = scene_override
             video = video_prompt.build_video_request(
-                mode="shot_move", spec=move_spec, video_config=video_config,
-                first_frame_desc=item.start_anchor,
-                last_frame_desc=item.end_anchor,
+                mode="shot_move_single", spec=move_spec, video_config=video_config,
                 pending_frame=True, caps=caps,
             )
 
@@ -1137,18 +1412,30 @@ def simulate(
             "ownership_errors": ownership_errors,
             "paragraphs": list(item.paragraphs),
             "video_beats": item.video_beats,
+            "beat_scope": shot_plan.beat_scope_report(text, item),
+            "beat_source": shot_plan.beat_source_report(text, item),
+            # T179（2026-11-28）：video_action 覆盖/回退/疑似原文搬运观测，与生产 trace 同口。
+            "video_action": video_prompt.video_action_beat_report(item.video_beats),
             "video_subject_scene": str(spec.get("video_subject_scene") or ""),
-            "video_slot": (
-                f"下一锚点 {item.shot_index + 1}:move" if item.shot_type == "move"
-                else f"{item.shot_index}:video"
-            ),
+            "video_slot": f"{item.shot_index}:video",
             "image_prompt": image_prompt,
             "image_source": image_source,
             "image_strategy": image_strategy,
+            # 第 169 刀：`prompt_diag` 此前用完即弃 ⇒ 审阅稿只看得到 `strategy=fallback`，
+            # 看不到**为什么**（first_errors / repair_attempted / appearance_missing / pov_found）。
+            # 报告字段不在产出里 = 不是观测。旁路：不改任何返回串。
+            "image_diagnostics": dict(prompt_diag),
+            "image_llm_raw_head": (raw_sink[-1][:400] if raw_sink else ""),
             "video_prompt": video["submit"]["prompt"],
             "video_seconds": video["submit"]["duration"],
             "video_images": video["submit"]["images"],
-            "warnings": [*plan.warnings, *prompt_warnings, *video["warnings"]],
+            # 只留**本镜**的序列级告警（「第 N 关键帧…」）；全序列级（「按段落合计出片」等）
+            # 留在 result["warnings"]。此前整份 plan.warnings 被逐镜复制 ⇒ 51 镜 × ~40 条
+            # ＝2023 条重复噪音，真正的问题被淹没（2026-11-20 堕落全文覆盖稿实测）。
+            "warnings": [
+                *[w for w in plan.warnings if f"第 {item.shot_index} 关键帧" in str(w)],
+                *prompt_warnings, *video["warnings"],
+            ],
         })
     return {
         "sequence_id": plan.sequence_id,
@@ -1185,7 +1472,7 @@ def render_markdown(result: dict, text: str, meta: dict) -> str:
         "",
         f"- 镜头数：**{result['total_shots']}**，总时长：**{result['total_duration_s']}s**",
         f"- 图片数：**{result['total_shots']}** 张（每锚点一张）",
-        f"- 视频数：**{result['total_shots']}** 支（每锚点出发一支；move 由下一锚点承载）",
+        f"- 视频数：**{result['total_shots']}** 支（每镜一支；图片1=本镜分镜图，图片2+=出场角色底图）",
         f"- 类型分布：move **{sum(1 for s in result['shots'] if s['shot_type'] == 'move')}** / "
         f"move_single **{sum(1 for s in result['shots'] if s['shot_type'] == 'move_single')}** / "
         f"cut **{sum(1 for s in result['shots'] if s['shot_type'] == 'cut')}**",
@@ -1259,9 +1546,21 @@ def render_markdown(result: dict, text: str, meta: dict) -> str:
                 if sound:
                     parts.append(f"声音：{sound}")
                 lines.append(f"- {start}–{end}s｜" + "；".join(parts))
+        diag = shot.get("image_diagnostics") or {}
+        diag_bits = [f"策略：**{shot['image_strategy'] or '—'}**"]
+        for key in ("first_errors", "appearance_missing", "pov_found"):
+            values = diag.get(key)
+            if values:
+                diag_bits.append(f"{key}={'; '.join(str(v) for v in values)[:160]}")
+        for key in ("repair_attempted", "appearance_repaired", "pov_repaired"):
+            if diag.get(key):
+                diag_bits.append(f"{key}=是")
+        raw_head = str(shot.get("image_llm_raw_head") or "").strip()
         lines += [
             "",
             f"**图片提示词（{shot['image_source']}）**",
+            "",
+            "- " + "；".join(diag_bits),
             "",
             "```text",
             shot["image_prompt"],
@@ -1274,11 +1573,219 @@ def render_markdown(result: dict, text: str, meta: dict) -> str:
             "```",
             "",
         ]
+        if raw_head:
+            lines += ["原始稿开头（诊断用，仅 fallback/异常时看）", "", "```text", raw_head, "```", ""]
     lines += ["## 剧情正文", "", "```text", text, "```", ""]
     return "\n".join(line for line in lines if line is not None)
 
 
+def render_html(result: dict, text: str, meta: dict) -> str:
+    def esc(value: object) -> str:
+        return html.escape(str(value), quote=True)
+
+    def pretty(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, indent=2)
+
+    shots = result["shots"]
+    source_entries = [
+        entry
+        for shot in shots
+        for entry in (shot.get("beat_source") or [])
+    ]
+    source_total = sum(int(entry.get("source_count") or 0) > 0 for entry in source_entries)
+    source_beats = len(source_entries)
+    source_out = sum(entry.get("verdict") == "out_of_scope" for entry in source_entries)
+    cjk_re = re.compile(r"[\u3400-\u9fff]")
+    cjk_total = sum(
+        len(cjk_re.findall(str(shot.get("image_prompt") or "")))
+        for shot in shots
+    )
+    establish_actors = sum(
+        len(shot.get("characters") or []) for shot in shots if shot["shot_type"] == "establish"
+    )
+    judge = meta.get("judge") or {}
+
+    lines = ["""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T175 · 离线提示词审阅</title>
+<style>
+:root{color-scheme:dark;--bg:#111318;--panel:#191d25;--panel2:#202630;--line:#303846;--text:#e7eaf0;--muted:#929daf;--accent:#86b7ff;--ok:#82d6a2;--warn:#f0c674;--bad:#f09494}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.65 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1320px;margin:0 auto;padding:28px 22px 70px}h1{font-size:26px;margin:0 0 8px}.sub{color:var(--muted);margin:0 0 20px}
+.notice{padding:12px 16px;border:1px solid #365675;border-radius:12px;background:#172436;margin:18px 0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}.stat b{display:block;font-size:21px}.stat span{color:var(--muted)}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}button{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 12px;cursor:pointer}
+.shot{background:var(--panel);border:1px solid var(--line);border-radius:14px;margin:12px 0;overflow:hidden}.shot>summary{padding:14px 16px;cursor:pointer;font-weight:650;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 9px;color:var(--muted);font-size:12px;font-weight:500}.badge.ok{color:var(--ok)}.badge.warn{color:var(--warn)}.badge.bad{color:var(--bad)}
+.body{padding:0 16px 18px;border-top:1px solid var(--line)}h2{font-size:18px;margin:18px 0 8px}h3{font-size:15px;margin:18px 0 8px}.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:6px 20px;margin:12px 0}.facts div{min-width:0}.facts dt{color:var(--muted);font-size:12px}.facts dd{margin:0;overflow-wrap:anywhere}
+.anchor,.narrative{border-left:3px solid var(--accent);padding:8px 12px;background:#141922;border-radius:0 8px 8px 0;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.prompt-head{display:flex;justify-content:space-between;gap:10px;align-items:center}.prompt-head span{color:var(--muted);font-size:12px}
+pre{margin:8px 0 14px;padding:14px;background:#0e1117;border:1px solid #2a323f;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 "Cascadia Code",Consolas,"Microsoft YaHei",monospace}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0 14px}th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}th{background:var(--panel2);color:var(--muted)}
+details.technical{margin:10px 0}details.technical>summary{cursor:pointer;color:var(--muted)}ul.warnings{margin:8px 0;padding-left:22px;color:var(--warn)}.empty{color:var(--muted)}
+@media(max-width:700px){main{padding:18px 12px 50px}.body{padding:0 12px 14px}table{display:block;overflow-x:auto}h1{font-size:22px}}
+</style>
+</head>
+<body><main>
+<h1>T175 · 全局分镜提示词审阅</h1>
+"""]
+    lines.append(
+        f'<p class="sub">{esc(meta.get("source_label") or "内置演示剧情")} · '
+        f'{esc(meta.get("chars"))} 字 · 锚点：{esc(meta.get("anchor_source") or "内置演示锚点")}</p>'
+    )
+    lines.append(
+        '<div class="notice">本页只做离线提示词编译：未提交任何 ComfyUI 生图或生视频任务，'
+        '页面不嵌入产物图片。视频参考合同为「图片1＝本镜分镜图，图片2＋＝出场角色底图」。</div>'
+    )
+    cards = [
+        ("镜数", result["total_shots"]),
+        ("逐镜图片", len(shots)),
+        ("逐镜视频", len(shots)),
+        ("总时长", f"{result['total_duration_s']}s"),
+        ("source 给出", f"{source_total}/{source_beats}"),
+        ("source 越界", source_out),
+        ("CJK 字", cjk_total),
+        ("establish 人物", establish_actors),
+    ]
+    lines.append('<div class="stats">')
+    lines.extend(f'<div class="stat"><b>{esc(value)}</b><span>{esc(label)}</span></div>' for label, value in cards)
+    lines.append("</div>")
+    if judge:
+        lines.append(
+            f'<p class="sub">判据模型：{esc(judge.get("model"))} · '
+            f'预设：{esc(judge.get("preset") or "无")} · '
+            f'送达：{esc(judge.get("preset_status"))} / {esc(bool(judge.get("preset_delivered")))} · '
+            f'原始输出：{esc(judge.get("raw_chars"))} 字 · 解析锚点：{esc(judge.get("anchor_count"))}</p>'
+        )
+    lines.append(
+        '<div class="toolbar"><button id="expand" type="button">展开全部镜头</button>'
+        '<button id="collapse" type="button">收起全部镜头</button></div>'
+    )
+    lines.append('<details class="technical"><summary>全局 warnings</summary>')
+    if result["warnings"]:
+        lines.append('<ul class="warnings">')
+        lines.extend(f"<li>{esc(warning)}</li>" for warning in result["warnings"])
+        lines.append("</ul>")
+    else:
+        lines.append('<p class="empty">无</p>')
+    lines.append("</details>")
+
+    timing_labels = {"start": "首帧", "mid": "中段", "end": "尾帧", "at": "该段起点"}
+    verdict_labels = {"inside": "窗口内", "out_of_scope": "窗口外", "unknown": "未提供/不可判"}
+    for shot in shots:
+        index = shot["shot_index"]
+        diag = shot.get("image_diagnostics") or {}
+        image_prompt = str(shot.get("image_prompt") or "")
+        json_state = "非 JSON"
+        if image_prompt.lstrip().startswith(("{", "[")):
+            try:
+                json.loads(image_prompt)
+                json_state = "JSON 合法"
+            except ValueError:
+                json_state = "JSON 非法"
+        open_attr = " open" if index <= 2 else ""
+        lines.append(f'<details class="shot" id="shot-{index}"{open_attr}>')
+        lines.append(
+            f'<summary>镜 {index:02d} · {esc(shot["shot_type"])} · {esc(shot["duration_s"])}s'
+            f'<span class="badge">{esc(shot.get("framing") or "未给景别")}</span>'
+            f'<span class="badge">{esc(shot.get("image_strategy") or "无策略")}</span>'
+            f'<span class="badge {"ok" if json_state == "JSON 合法" else "warn" if json_state == "非 JSON" else "bad"}">{esc(json_state)}</span>'
+            f'<span class="badge">CJK {esc(len(cjk_re.findall(image_prompt)))}</span></summary>'
+        )
+        lines.append('<div class="body">')
+        facts = [
+            ("视频槽", shot.get("video_slot")),
+            ("视频模式", shot.get("video_mode")),
+            ("地点 / 场景键", f"{shot.get('locale') or '—'} / {shot.get('scene_key') or '—'}"),
+            ("景别 / 机位", f"{shot.get('framing') or '—'} / {shot.get('camera_motion') or '—'}"),
+            ("主体运动", shot.get("subject_motion") or "—"),
+            ("出场角色", "、".join(shot.get("characters") or []) or "—"),
+            ("图片时刻", f"第 {shot.get('image_time_s') or 0}s（{timing_labels.get(shot.get('image_timing'), shot.get('image_timing') or 'start')}）"),
+            ("运镜", shot.get("transition_desc") or "—"),
+        ]
+        lines.append('<dl class="facts">')
+        lines.extend(f"<div><dt>{esc(label)}</dt><dd>{esc(value)}</dd></div>" for label, value in facts)
+        lines.append("</dl>")
+        lines.append(f'<h3>起始锚点</h3><div class="anchor">{esc(shot.get("start_anchor"))}</div>')
+        if shot.get("end_anchor"):
+            lines.append(f'<h3>正文窗口终点（不再作为视频尾帧）</h3><div class="anchor">{esc(shot["end_anchor"])}</div>')
+        if shot.get("image_narrative"):
+            lines.append(f'<h3>图片定格时刻</h3><div class="narrative">{esc(shot["image_narrative"])}</div>')
+        lines.append(
+            f'<div class="prompt-head"><h2>图片提示词</h2><span>{esc(shot.get("image_source"))}</span></div>'
+        )
+        lines.append(f"<pre>{esc(image_prompt)}</pre>")
+        lines.append(
+            f'<div class="prompt-head"><h2>视频提示词</h2><span>{esc(shot.get("video_mode"))} · {esc(shot.get("video_seconds"))}s</span></div>'
+        )
+        lines.append(f"<pre>{esc(shot.get('video_prompt'))}</pre>")
+
+        beats = shot.get("video_beats") or []
+        source_by_index = {entry["beat_index"]: entry for entry in (shot.get("beat_source") or [])}
+        lines.append("<h3>视频节拍与原文出处</h3>")
+        if beats:
+            lines.append("<table><thead><tr><th>时间</th><th>节拍</th><th>source / 校验</th></tr></thead><tbody>")
+            cursor = 0
+            for beat_index, beat in enumerate(beats):
+                duration = int(beat.get("duration_s") or 2)
+                description = "；".join(
+                    str(beat[key]).strip() for key in ("framing", "camera_motion", "subject_motion", "description")
+                    if str(beat.get(key) or "").strip()
+                )
+                if str(beat.get("sound_cue") or "").strip():
+                    description += f"；声音：{beat['sound_cue']}"
+                checks = (source_by_index.get(beat_index) or {}).get("sources") or []
+                source_text = "<br>".join(
+                    f'<span class="badge {"warn" if check.get("verdict") == "out_of_scope" else "ok" if check.get("verdict") == "inside" else ""}">'
+                    f'{esc(verdict_labels.get(check.get("verdict"), check.get("verdict")))}</span> '
+                    f'{esc(check.get("source"))}'
+                    + (f' · offset={esc(check.get("offset"))}' if check.get("offset") is not None and check.get("offset") >= 0 else "")
+                    + (f' · <span class="badge warn">超长（{esc(len(str(check.get("source") or "")))}字，未截断）</span>' if check.get("too_long") else "")
+                    for check in checks
+                ) or '<span class="empty">未提供 source（保持 unknown，不判死）</span>'
+                lines.append(
+                    f"<tr><td>{cursor}–{cursor + duration}s</td><td>{esc(description)}</td><td>{source_text}</td></tr>"
+                )
+                cursor += duration
+            lines.append("</tbody></table>")
+        else:
+            lines.append('<p class="empty">无 video_beats；本镜锚点进入视频时间分镜。</p>')
+        lines.append('<details class="technical"><summary>图片编译诊断</summary>')
+        lines.append(f"<pre>{esc(pretty(diag))}</pre></details>")
+        lines.append('<details class="technical"><summary>beat_scope 启发式观测</summary>')
+        lines.append(f"<pre>{esc(pretty(shot.get('beat_scope') or []))}</pre></details>")
+        # T179：video_action 覆盖/回退/疑似原文搬运观测（真机 A/B 的对比口径）。
+        lines.append('<details class="technical"><summary>video_action 观测</summary>')
+        lines.append(f"<pre>{esc(pretty(shot.get('video_action') or {}))}</pre></details>")
+        if shot.get("image_llm_raw_head"):
+            lines.append('<details class="technical"><summary>图片原始 LLM 输出（开头）</summary>')
+            lines.append(f"<pre>{esc(shot['image_llm_raw_head'])}</pre></details>")
+        if shot.get("warnings"):
+            lines.append('<h3>本镜 warnings</h3><ul class="warnings">')
+            lines.extend(f"<li>{esc(warning)}</li>" for warning in shot["warnings"])
+            lines.append("</ul>")
+        lines.append("</div></details>")
+
+    lines.append('<details class="technical"><summary>剧情正文</summary>')
+    lines.append(f"<pre>{esc(text)}</pre></details>")
+    if judge.get("raw_head"):
+        lines.append('<details class="technical"><summary>判据原始输出（开头）</summary>')
+        lines.append(f"<pre>{esc(judge['raw_head'])}</pre></details>")
+    lines.append("""</main>
+<script>
+document.querySelector('#expand').addEventListener('click',()=>document.querySelectorAll('details.shot').forEach(node=>node.open=true));
+document.querySelector('#collapse').addEventListener('click',()=>document.querySelectorAll('details.shot').forEach(node=>node.open=false));
+</script>
+</body></html>""")
+    return "\n".join(lines)
+
+
 def main() -> int:
+    global VIDEO_SIZE  # noqa: PLW0603 CLI 覆盖模块级画幅真源（simulate 直接调用方也吃得到）
     parser = argparse.ArgumentParser()
     parser.add_argument("--total", type=int, default=0,
                         help="整楼视频总时长预算（秒；0=按镜头数/正文自动估算，不设 30s 上限）")
@@ -1313,9 +1820,15 @@ def main() -> int:
     parser.add_argument("--profile", default="anima_tags", help="图片提示词 Profile")
     parser.add_argument("--profile-llm", action="store_true", help="图片提示词走生产 Profile LLM")
     parser.add_argument("--dump-raw", default="", help="把判据原始输出写到此文件")
+    parser.add_argument("--checkpoint", default="",
+                        help="断点文件（缺省＝<json-out>.checkpoint.json；存在且正文相符则自动续跑）")
+    parser.add_argument("--fresh", action="store_true",
+                        help="忽略已有断点，全新生成（默认自动续跑）")
     parser.add_argument("--proxy", default="", help="覆盖 LLM 代理（缺省按设置里的代理）")
     parser.add_argument("--out", default=str(BACKEND.parent / "_tmp" / "shot_plan_simulation.md"))
     parser.add_argument("--json-out", default=str(BACKEND.parent / "_tmp" / "shot_plan_simulation.json"))
+    parser.add_argument("--html-out", default=str(BACKEND.parent / "_tmp" / "shot_plan_review.html"),
+                        help="离线提示词审阅 HTML（不嵌入图片、不提交生图任务）")
     parser.add_argument("--scene-refs", action="store_true",
                         help="为每个场景提交 ComfyUI 文生图，产出「空场景环境图」")
     parser.add_argument("--scene-llm", action="store_true",
@@ -1335,19 +1848,31 @@ def main() -> int:
     parser.add_argument("--scene-style", default="",
                         help="追加到场景提示词的风格/质量串（可选）")
     parser.add_argument("--scene-force", action="store_true", help="已有场景图也重新生成")
+    parser.add_argument("--video-size", default=VIDEO_SIZE,
+                        help="视频画幅（默认 864x1536 / 9:16，H3 首帧模板）；宽屏对比传 1280x720")
     args = parser.parse_args()
+    VIDEO_SIZE = str(args.video_size).strip() or VIDEO_SIZE
 
     meta: dict = {"source_label": "", "chars": len(DEMO_TEXT), "anchor_source": "", "judge": None}
     present = ""
+    status_wardrobe_by_actor: dict[str, str] = {}
 
     if args.chat:
         text, chat_meta = load_chat_text(args.chat, args.message, args.chars)
         meta.update(chat_meta)
         meta["source_label"] = args.chat
+        status = chat_meta.get("status") or {}
         # `<status>` 是生产 sig 的同源快照：先落真实在场/地点/衣着，再允许 --spec 覆盖。
-        base_spec = spec_from_status(chat_meta.get("status") or {}, BASE_SPEC)
+        base_spec = spec_from_status(status, BASE_SPEC)
+        # 第 115 刀：叙事者真源取 `<status>` 玩家（手选 --protagonist 仍最高优先，
+        # 在后面覆盖）；外貌/服装多源采集（条目/表格/卡 + 在场服装分句）与生产同真源。
+        if str(status.get("玩家") or "").strip():
+            base_spec["narrator"] = str(status["玩家"]).strip()
+        status_wardrobe_by_actor = _collect_character_facts(
+            Path(args.chat).resolve().parent.parent, status, base_spec,
+        )
         # `[在场]` 原文交给 shot_plan 自动派生 wardrobe_by_actor（不手工写锚点）。
-        present = str((chat_meta.get("status") or {}).get("在场") or "")
+        present = str(status.get("在场") or "")
     else:
         text = DEMO_TEXT
         base_spec = dict(BASE_SPEC)
@@ -1385,15 +1910,21 @@ def main() -> int:
     elif args.llm == "live":
         print("⚠ live 模式会使用设置里的 key 计费；默认 mock/ollama 不发付费请求。", flush=True)
     if args.judge:
+        checkpoint_path = args.checkpoint
+        if not checkpoint_path:
+            checkpoint_path = str(Path(args.json_out).with_suffix(".checkpoint.json"))
         anchors, judge = judge_anchors(
             text, batch=args.batch, actors=list(base_spec["actors"]),
             proxy_override=args.proxy, viewpoint=viewpoint,
             preset_dir=preset_dir, preset_name=preset_name, mode=args.judge_mode,
             llm_mode=args.llm, mock_anchors_path=args.mock_anchors,
             ollama_model=args.ollama_model,
+            checkpoint_path=checkpoint_path, fresh=args.fresh,
         )
         meta["judge"] = judge
         meta["anchor_source"] = f"生产判据 LLM（batch={args.batch}）"
+        if judge.get("resumed"):
+            print(f"断点续跑：{judge.get('checkpoint')}（跳过首遍与已覆盖段）", flush=True)
         if args.dump_raw:
             Path(args.dump_raw).write_text(judge["raw_head"], encoding="utf-8")
         if not anchors:
@@ -1415,6 +1946,9 @@ def main() -> int:
         text, anchors, args.total, args.caps_duration,
         base_spec=base_spec, profile=args.profile, profile_llm=args.profile_llm,
         proxy_override=args.proxy, present=present,
+        status_wardrobe_by_actor=status_wardrobe_by_actor,
+        preset_dir=preset_dir, preset_name=preset_name,
+        user_name=str(base_spec.get("narrator") or ""),
     )
     if args.scene_llm:
         if args.llm == "mock":
@@ -1437,6 +1971,9 @@ def main() -> int:
     json_out = Path(args.json_out)
     json_out.write_text(json.dumps({**result, "meta": meta}, ensure_ascii=False, indent=2),
                         encoding="utf-8")
+    html_out = Path(args.html_out)
+    html_out.parent.mkdir(parents=True, exist_ok=True)
+    html_out.write_text(render_html(result, text, meta), encoding="utf-8")
 
     scene_manifest = None
     if args.scene_refs:
@@ -1480,6 +2017,7 @@ def main() -> int:
             print(f"  - {warning}")
     print(f"\n报告：{out}")
     print(f"JSON：{json_out}")
+    print(f"HTML：{html_out}")
     return 0
 
 

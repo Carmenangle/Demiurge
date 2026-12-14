@@ -15,6 +15,7 @@ type Call = { method: string; url: string; body?: string };
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
+let harnessSettings: Settings | null = null; // 语言保存测试读 harness 当前 settings
 
 function base(over: Record<string, unknown> = {}): Settings {
   return {
@@ -42,7 +43,7 @@ async function flush() {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
-async function mount(over: Record<string, unknown> = {}, opts: { hostFails?: boolean } = {}) {
+async function mount(over: Record<string, unknown> = {}, opts: { hostFails?: boolean; initialSection?: string } = {}) {
   vi.resetModules();
   vi.stubEnv("VITE_MOBILE_PROFILE", "0");
   vi.stubEnv("VITE_API_BASE", "/api");
@@ -79,11 +80,12 @@ async function mount(over: Record<string, unknown> = {}, opts: { hostFails?: boo
   const initial = base(over);
   function Harness() {
     const [s, setS] = useState<Settings>(initial);
+    harnessSettings = s;
     return (
       <SettingsView
         settings={s}
         update={(next) => setS((prev) => ({ ...prev, ...next }))}
-        initialSection="paths"
+        initialSection={opts.initialSection ?? "paths"}
       />
     );
   }
@@ -114,6 +116,14 @@ function setInput(el: HTMLInputElement, value: string) {
   act(() => {
     setter.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function setSelect(el: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+  act(() => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
 
@@ -168,5 +178,33 @@ describe("SettingsView · 保存时同步地址簿白名单（D 段）", () => {
     expect(text()).toContain("设置操作未完成");
     expect(text()).toContain("没能全部登记进白名单");
     expect(text()).toContain("白名单已达上限");
+  });
+});
+
+describe("SettingsView · 语言选择（2026-11-29）", () => {
+  it("通用面板选语言：草稿即时预览（界面切日语），保存后写回 settings.uiLang", async () => {
+    await mount({}, { initialSection: "misc" });
+    const langSelect = Array.from(container!.querySelectorAll("select"))[0] as HTMLSelectElement;
+    expect(langSelect.value).toBe("zh");
+    setSelect(langSelect, "ja");
+    // 未保存即生效（与主题预览同款体验）：MiscPanel 的静态文案切到日语
+    expect(container!.querySelector(".settings-section h4")?.textContent).toBe("言語");
+    act(() => { saveButton()!.click(); });
+    await flush();
+    expect(harnessSettings?.uiLang).toBe("ja");
+    expect(text()).toContain("保存しました");
+  });
+
+  it("未保存离开设置页：预览恢复到已保存语言（zh），草稿不落盘", async () => {
+    await mount({}, { initialSection: "misc" });
+    const langSelect = Array.from(container!.querySelectorAll("select"))[0] as HTMLSelectElement;
+    setSelect(langSelect, "ja");
+    expect(container!.querySelector(".settings-section h4")?.textContent).toBe("言語");
+    act(() => { root?.unmount(); });
+    root = null;
+    // SettingsView 卸载清理恢复 settings.uiLang（缺省 zh）⇒ 重挂后回到中文
+    await mount({}, { initialSection: "misc" });
+    expect(container!.querySelector(".settings-section h4")?.textContent).toBe("语言");
+    expect(harnessSettings?.uiLang ?? "zh").toBe("zh");
   });
 });

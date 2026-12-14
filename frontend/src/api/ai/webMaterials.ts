@@ -151,6 +151,15 @@ export function deleteWebMaterial(outputDir: string, filename: string) {
   });
 }
 
+/** 在系统资源管理器中定位上网素材文件（素材详情「打开文件夹地址」按钮）。
+ * 后端按 filename jail 到 _web_materials/，非 Windows / 文件已删返回 ok=false。 */
+export function openWebMaterialFolder(outputDir: string, filename: string) {
+  return apiPost<{ ok: boolean; path: string }>("/comfyui/web-materials/open-folder", {
+    output_dir: outputDir,
+    filename,
+  });
+}
+
 // ===== 灵感卡资产库（M1.4）：会话灵感卡升级为资产库可管理成员 =====
 
 export interface InspirationCardImage {

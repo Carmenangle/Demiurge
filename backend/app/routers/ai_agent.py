@@ -111,8 +111,15 @@ class MultiAgentRequest(ImageAgentRequest):
     video_template_id: str = ""
     # 全局模式分镜序列的总时长预算（秒，0=按模板/正文估算）
     video_duration_hint: int = Field(default=0, ge=0)
+    # 生成输出语言（2026-11-29，属主=services/output_lang.py）：前端发已解析 follow 的
+    # 具体值 zh/en/ja/ko；空/非法回退 user_state（genLang>uiLang>zh）。zh 恒等改前行为。
+    output_lang: str = ""
     appearance_source: Literal["worldbook", "character_card"] = "worldbook"
     illustration_viewpoint: Literal["", "first_person", "third_person"] = ""  # 画面人称手选（「多元数据插入」面板按钮组；空=按锚点段自动判定）
+    # 全局模式参考形态开关（2026-11-20）：「多元数据插入」面板按钮组；空/auto=按有没有云端 key 判
+    reference_form_override: Literal["", "auto", "local", "cloud"] = ""
+    # 槽级「关闭 ComfyUI 模板」列表（2026-11-20）：出现即该槽改走云端模型（分派待接）
+    template_disabled_slots: list[str] = []
     illustration_batch_count: int = Field(default=0, ge=0)  # 高潮点模式批量生图数目（0/缺省=1 张；面板最小 1、无上限）
     character_base_images: dict[str, str] = {}  # ⑥ 角色名→底图（gpt-image 系按在场角色取底图锁一致性）
     illustration_actor_names: list[str] = []  # 自动插画可从正文机械识别的已配置角色名
@@ -452,6 +459,24 @@ def replay_trace(req: TraceReplayRequest) -> dict[str, object]:
     )
 
 
+def _resolve_cloud_slot(thread_id: str, message_id: str, slot_id: str, url: str,
+                        media_type: str, regeneration: dict | None = None) -> dict[str, object]:
+    """云端产物回填已认领的媒体槽；无目标 ⇒ 返回空 dict（调用方逐字节零回归）。
+
+    🔴 自动插画链在提交前已 claim 服务端槽。只 append 新消息会让认领槽永远 pending，
+    刷新后楼层复活「插画生成中…」。回填失败必须回报 slot_resolved=False，不假装成功。
+    """
+    if not (message_id and slot_id):
+        return {}
+    from app.services import chat_snapshot
+
+    ok = chat_snapshot.resolve_media_slot(
+        thread_id, message_id, slot_id, url,
+        media_type=media_type, regeneration=regeneration,
+    )
+    return {"slot_resolved": bool(ok)}
+
+
 class RegenerateImageRequest(BaseModel):
     thread_id: str
     repo_id: str
@@ -469,6 +494,9 @@ class RegenerateImageRequest(BaseModel):
     embed_api_key: str = ""
     embed_model: str = "embedding-3"
     embed_proxy_url: str = ""
+    # 第 134 刀：带槽位目标 ⇒ 原位回填已认领的媒体槽（不追加新消息）。空＝历史重放行为。
+    target_message_id: str = ""
+    target_slot_id: str = ""
 
 
 @router.post("/regenerate-image")
@@ -507,6 +535,8 @@ def regenerate_image(req: RegenerateImageRequest) -> dict[str, object]:
             persist_kw["embed_proxy"] = req.embed_proxy_url
         if req.gen_proxy_url:
             persist_kw["gen_proxy"] = req.gen_proxy_url
+        if req.target_message_id and req.target_slot_id:
+            persist_kw["write_snapshot"] = False
         from app.services import repo_meta as _rm
         if (err := _rm.works_root_violation(req.output_dir)):
             raise HTTPException(status_code=400, detail=err)
@@ -515,9 +545,65 @@ def regenerate_image(req: RegenerateImageRequest) -> dict[str, object]:
             req.embed_base_url, req.embed_api_key, req.embed_model,
             regeneration, **persist_kw,
         )
-        return {"ok": True, **rec}
+        return {"ok": True, **rec, **_resolve_cloud_slot(
+            req.thread_id, req.target_message_id, req.target_slot_id,
+            str(rec["url"]), "image", regeneration,
+        )}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"重新生图失败：{exc}") from exc
+
+
+class GenerateVideoRequest(BaseModel):
+    thread_id: str
+    repo_id: str
+    prompt: str
+    images: list[str] = []
+    vid_base_url: str
+    vid_api_key: str
+    vid_model: str
+    vid_proxy_url: str = ""
+    size: str = "1024x1024"
+    output_dir: str = ""
+    target_message_id: str = ""
+    target_slot_id: str = ""
+
+
+@router.post("/generate-video")
+def generate_video(req: GenerateVideoRequest) -> dict[str, object]:
+    """云端视频生成（槽级开关把视频槽切到云端时，前端逐镜提交本端点）。
+
+    与 `/ai/regenerate-image` 同形：收裸 prompt + 参考图 + 模型配置，不要求既有生成记录。
+    有参考图 ⇒ 图生视频（首帧），无 ⇒ 文生视频。
+    """
+    from app.services import generation_store, repo_meta, video_gen
+
+    # 先校验作品根再花钱：写盘会被拒的请求不该先烧一次云端视频。
+    if (err := repo_meta.works_root_violation(req.output_dir)):
+        raise HTTPException(status_code=400, detail=err)
+    try:
+        if req.images:
+            url = video_gen.generate_with_images(
+                req.vid_base_url, req.vid_api_key, req.vid_model,
+                req.prompt, list(req.images), size=req.size, proxy=req.vid_proxy_url,
+            )
+        else:
+            url = video_gen.generate(
+                req.vid_base_url, req.vid_api_key, req.vid_model,
+                req.prompt, size=req.size, proxy=req.vid_proxy_url,
+            )
+        persist_kw: dict[str, Any] = {"vid_proxy": req.vid_proxy_url}
+        inline_target = bool(req.target_message_id and req.target_slot_id)
+        if inline_target:
+            persist_kw["write_snapshot"] = False
+        rec = generation_store.persist_video(
+            req.thread_id, req.repo_id, req.prompt, url, req.output_dir, **persist_kw,
+        )
+        return {"ok": True, **rec, **_resolve_cloud_slot(
+            req.thread_id, req.target_message_id, req.target_slot_id,
+            str(rec["url"]), "video",
+        )}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"云端视频生成失败：{exc}") from exc
 
 
 @router.get("/image-agent/running")
@@ -583,6 +669,9 @@ class IllustrationFailureRequest(BaseModel):
     error: str
     prompt_id: str = ""
     comfyui_url: str = ""
+    # 失败槽的重试快照（不透明；插画为 IllustrationSubmit）。前端快照是防抖落盘的，
+    # 可能晚于失败上报；随失败一并带给服务端，刷新后「编辑提示词/重新生成」仍有依据。
+    retry_args: Any | None = None
 
 
 class IllustrationSubmissionRequest(BaseModel):
@@ -766,13 +855,13 @@ def audio_submission(req: AudioSubmissionRequest) -> dict[str, bool]:
 
 @router.post("/image-agent/illustration-failure")
 def illustration_failure(req: IllustrationFailureRequest) -> dict[str, object]:
-    """记录自动插画失败并移除持久化槽，不向对话正文追加错误。
+    """记录自动插画失败并把持久化槽落定为 failed（释放认领），不向对话正文追加错误。
 
     有 prompt_id 时同时取消 ComfyUI 侧任务（/interrupt + /queue delete），
     防止僵尸/已停任务继续霸占队列导致后续任务排队死锁。
     """
     from app.services import generation_store
-    removed = generation_store.persist_illustration_failure(
+    marked = generation_store.persist_illustration_failure(
         thread_id=req.thread_id,
         repo_id=req.repo_id or req.thread_id,
         message_id=req.message_id,
@@ -780,6 +869,7 @@ def illustration_failure(req: IllustrationFailureRequest) -> dict[str, object]:
         stage=req.stage,
         error=req.error,
         prompt_id=req.prompt_id,
+        retry_args=req.retry_args,
     )
     cancelled: dict[str, bool] = {"deleted": False, "interrupted": False}
     if req.prompt_id:
@@ -788,9 +878,9 @@ def illustration_failure(req: IllustrationFailureRequest) -> dict[str, object]:
         comfy_url = req.comfyui_url or COMFYUI_BASE_URL
         try:
             cancelled = comfyui_client.interrupt(comfy_url, req.prompt_id)
-        except Exception:  # [EXC-保留] 取消清理 best-effort：interrupt 失败不改变「已移除」语义
+        except Exception:  # [EXC-保留] 取消清理 best-effort：interrupt 失败不改变「已落定」语义
             pass
-    return {"ok": True, "removed": removed, "cancelled": cancelled}
+    return {"ok": True, "marked": marked, "cancelled": cancelled}
 
 
 @router.post("/image-agent/cancel")

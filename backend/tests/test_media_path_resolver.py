@@ -45,26 +45,29 @@ def test_resolver_returns_none_for_missing_and_remote(tmp_path):
 
 
 def test_tag_generation_accepts_migrated_media_path(tmp_path, monkeypatch):
-    """打标端点：记录是老形态 URL、文件在 pictures/ ⇒ 正常打标（不再 400 假报远程图）。"""
+    """打标端点：记录是老形态 URL、文件在 pictures/ ⇒ 正常打标（不再 400 假报远程图）。
+
+    2026-11-17 真源下沉：条目放**主表**（打标链读主表，不再全量 dump 向量库），
+    快照也走真实现落 SQLite——本用例只锁「老形态路径解析」，不打向量库桩。
+    """
     from app.routers import rag as rag_router
-    from app.services import tagger_registry, wd14_tagger
+    from app.services import asset_store, tagger_registry, wd14_tagger
 
     repo = tmp_path / "repo"
     (repo / "pictures").mkdir(parents=True)
     actual = repo / "pictures" / "x.png"
     actual.write_bytes(b"png")
 
-    item = {"id": "gen-x", "repo_id": "r1", "image_url": _local_view_url(repo / "x.png"), "tags": ["old"]}
+    asset_store.upsert_asset({"id": "gen-x", "repo_id": "r1",
+                              "image_url": _local_view_url(repo / "x.png"),
+                              "tags": ["old"], "prompt": "p", "created_at": 1})
     seen: list = []
 
-    monkeypatch.setattr(rag_router.rag_store, "list_generations", lambda *a, **k: [item])
     monkeypatch.setattr(tagger_registry, "resolve",
                         lambda model: SimpleNamespace(id="wd14", name="WD14", dir=tmp_path))
     monkeypatch.setattr(wd14_tagger, "model_available", lambda *a, **k: True)
     monkeypatch.setattr(tagger_registry, "predict",
                         lambda model, path: seen.append(path) or [("1girl", 0.9)])
-    monkeypatch.setattr(rag_router.rag_store, "add_tag_snapshot",
-                        lambda *a, **k: {"id": "s1", "tags": ["1girl"]})
 
     out = rag_router.tag_generation(rag_router.TaggerTagRequest(id="gen-x", repo_id="r1", model=""))
     assert out["tags"] == ["1girl"]

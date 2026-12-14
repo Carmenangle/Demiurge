@@ -142,6 +142,48 @@ def _preserve_server_text(current: list, incoming: list) -> list:
     return merged
 
 
+def _is_ready_part(part: object) -> bool:
+    if not isinstance(part, dict):
+        return False
+    return part.get("status") == "ready" and part.get("type") in (
+        "image", "video", "audio", "media-slot",
+    )
+
+
+def _dedupe_slot_parts(parts: list) -> list:
+    """同一 slotId 只留一条（2026-11-23 用户实锤）。
+
+    真机：试跑失败的 media-slot 与上一轮 ready image 同 slotId 并存 ⇒ 楼层出现
+    「图片 + 同一锚点的试跑失败槽」两个连续槽，且失败槽没有 retryArgs，
+    「编辑提示词」消失、「重新生成」点了没反应。
+    合并方向：成品优先；两边都不是成品时，保留带 retryArgs/error 的那一份。
+    """
+    out: list = []
+    index_by_slot: dict[str, int] = {}
+    for part in parts:
+        slot_id = part.get("slotId") if isinstance(part, dict) else None
+        if not slot_id:
+            out.append(part)
+            continue
+        if slot_id not in index_by_slot:
+            index_by_slot[slot_id] = len(out)
+            out.append(part)
+            continue
+        previous = out[index_by_slot[slot_id]]
+        if _is_ready_part(part) and not _is_ready_part(previous):
+            out[index_by_slot[slot_id]] = part
+            continue
+        if _is_ready_part(previous) or _is_ready_part(part):
+            continue
+        merged = {**previous}
+        if part.get("retryArgs") and not previous.get("retryArgs"):
+            merged["retryArgs"] = part["retryArgs"]
+        if part.get("error") and not previous.get("error"):
+            merged["error"] = part["error"]
+        out[index_by_slot[slot_id]] = merged
+    return out
+
+
 def _merge_slot_state(client_parts: list, server_parts: list) -> tuple[list, bool]:
     """客户端仍提到的槽：以服务端已落定的状态为准，防旧快照把结果回滚成 pending。"""
     server_by_slot = {
@@ -171,7 +213,10 @@ def _merge_slot_state(client_parts: list, server_parts: list) -> tuple[list, boo
                 changed = True
                 continue
         next_parts.append(part)
-    return next_parts, changed
+    deduped = _dedupe_slot_parts(next_parts)
+    if len(deduped) != len(next_parts):
+        changed = True
+    return deduped, changed
 
 
 def _is_settled_server_media(part: dict) -> bool:
@@ -340,12 +385,38 @@ def _is_wholesale_replacement(previous: list, messages: list) -> bool:
     return bool(old_ids) and bool(new_ids) and not (old_ids & new_ids)
 
 
+def _slot_census(items: list) -> dict:
+    """槽位普查（纯观测）：按楼层列出 `slotId:status`，供对账「客户端交出了几条槽」。
+
+    第 137 刀加的观测缝：真机 15 槽只剩 13，而 `_merge_slot_state` 从不丢客户端 part
+    ⇒ 必须能分清「客户端本来就少交」与「服务端合并弄丢」。此前这一环完全无观测。
+    """
+    out: dict = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slots = [
+            f"{p.get('slotId')}:{p.get('status') or p.get('type')}"
+            for p in (item.get("parts") or [])
+            if isinstance(p, dict) and p.get("slotId")
+        ]
+        if slots:
+            out[str(item.get("id"))] = slots[:60]
+    return out
+
+
 def save_if_newer(thread_id: str, messages: list, revision: int) -> bool:
     """仅接受同一前端会话中更新的完整快照，阻止较早异步请求晚到后覆盖删除结果。"""
+    from app.services import run_trace
     key = _safe(thread_id)
     with _thread_lock(thread_id):
         previous = _REVISIONS.get(key)
         if previous is not None and revision <= previous:
+            run_trace.emit(
+                {"thread_id": thread_id}, "chat_snapshot.save",
+                outcome="stale_revision", revision=revision, previous=previous,
+                client_slots=_slot_census(messages),
+            )
             return False
         try:
             # 严格读：损坏/读失败不能当成「还没有历史」——否则这份空 current 参与合并后
@@ -361,17 +432,22 @@ def save_if_newer(thread_id: str, messages: list, revision: int) -> bool:
                 thread_id, len(current), len(messages),
             )
             return False
-        _save_unlocked(
-            thread_id,
-            _preserve_server_media_state(
-                current,
-                _preserve_server_media_request(
-                    current, _preserve_server_text(current, messages),
-                ),
+        merged = _preserve_server_media_state(
+            current,
+            _preserve_server_media_request(
+                current, _preserve_server_text(current, messages),
             ),
         )
+        _save_unlocked(thread_id, merged)
         _REVISIONS[key] = revision
         _persist_revisions(_REVISIONS)
+        run_trace.emit(
+            {"thread_id": thread_id}, "chat_snapshot.save",
+            outcome="accepted", revision=revision,
+            client_slots=_slot_census(messages),
+            server_slots=_slot_census(current),
+            merged_slots=_slot_census(merged),
+        )
         return True
 
 
@@ -774,8 +850,21 @@ def claim_media_slot_submission(thread_id: str, message_id: str, slot_id: str) -
     return False
 
 
-def remove_media_slot(thread_id: str, message_id: str, slot_id: str) -> bool:
-    """删除失败的异步媒体槽并合并相邻正文；目标不存在时不改快照。"""
+def mark_media_slot_failed(thread_id: str, message_id: str, slot_id: str,
+                           *, stage: str, error: str,
+                           retry_args: object | None = None) -> bool:
+    """把失败槽落定为 failed 并释放认领；**不删槽、不动正文布局**。
+
+    第 137 刀：此前走 remove_media_slot（删槽＋合并相邻正文），与前端「失败槽保留为
+    failed + 错误原因 + 重试参数快照」的口径相反——真机 15 槽只剩 13、文本切段被合并
+    回整段。布局属主是前端，服务端只落定状态。清认领仍必须发生：不清则服务端把认领槽
+    当「已提交在途」回位进会话，楼层永久画「插画生成中…」，且同槽无法被真提交重新认领。
+    目标不存在时不改快照（不尾插登记——那会把服务端变成第二个布局属主）。
+
+    retry_args（2026-11-23 用户实锤）：失败上报与前端防抖快照存在竞态，服务端先落
+    failed 时槽上可能还没有重试快照 ⇒ 刷新后「编辑提示词」消失、「重新生成」点了没反应。
+    失败请求里带上快照时一并写入，重试依据不再依赖防抖时序。
+    """
     if not message_id or not slot_id:
         return False
     with _thread_lock(thread_id):
@@ -783,35 +872,23 @@ def remove_media_slot(thread_id: str, message_id: str, slot_id: str) -> bool:
         for item_index, item in enumerate(items):
             if not isinstance(item, dict) or item.get("id") != message_id:
                 continue
-            found = False
-            next_parts: list[dict] = []
-            for part in item.get("parts") or []:
-                if (isinstance(part, dict) and part.get("type") == "media-slot"
+            parts = item.get("parts") or []
+            for part_index, part in enumerate(parts):
+                if not (isinstance(part, dict) and part.get("type") == "media-slot"
                         and part.get("slotId") == slot_id):
-                    found = True
                     continue
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") == "text":
-                    text = str(part.get("text") or "")
-                    if not text:
-                        continue
-                    if next_parts and next_parts[-1].get("type") == "text":
-                        next_parts[-1]["text"] = str(next_parts[-1].get("text") or "") + text
-                    else:
-                        next_parts.append({**part, "text": text})
-                else:
-                    next_parts.append(part)
-            if not found:
-                return False
-            updated = {**item}
-            if next_parts:
-                updated["parts"] = next_parts
-            else:
-                updated.pop("parts", None)
-            items[item_index] = updated
-            _save_unlocked(thread_id, items)
-            return True
+                failed = {**part, "status": "failed", "error": f"[{stage}] {error}"}
+                failed.setdefault("kind", "image")
+                if retry_args:
+                    failed["retryArgs"] = retry_args
+                failed.pop("submissionClaim", None)
+                failed.pop("promptId", None)
+                next_parts = list(parts)
+                next_parts[part_index] = failed
+                items[item_index] = {**item, "parts": next_parts}
+                _save_unlocked(thread_id, items)
+                return True
+            return False
     return False
 
 

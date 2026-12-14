@@ -10,6 +10,10 @@ from app.services.image_prompt_profiles._base import (
 )
 
 
+# T172（2026-11-24）：`_moss_scene_fallback_cn`（中文散文兜底）已删除——moss 交付语言
+# 切到 en 后，兜底必须是主路径的同构降级（布局 JSON 英文），见 `_render._moss_layout_fallback`。
+
+
 def _natural_scene_fallback(scene: Mapping[str, object]) -> str:
     multi_sentences = _fallback_multi_actor_sentences(scene)
     if multi_sentences:

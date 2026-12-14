@@ -105,6 +105,8 @@ export async function runMaterialTag(
             parts: layout.parts,
             model: layout.model,
             elapsed_s: layout.elapsed_s,
+            scene: layout.scene,
+            audit: layout.audit,
           },
         },
       };
@@ -180,9 +182,19 @@ export async function generateMaterialMossLayout(
         parts: layout.parts,
         model: layout.model,
         elapsed_s: layout.elapsed_s,
+        scene: layout.scene,
+        audit: layout.audit,
       },
     };
   } catch (e) {
+    // 超时/断流 ≠ 没写成：后端会继续跑完再回存 `asset_gbc`。再取一次存档，有布局就按成功算
+    //（与资产库详情同口径，2026-11-18 用户定案），别把「已写好」报成失败。
+    try {
+      const saved = await getGbcGraph(assetId);
+      if (saved.ok && saved.moss_layout?.layout) {
+        return { mossLayout: saved.moss_layout };
+      }
+    } catch { /* 取不到存档就按原错误报 */ }
     return { error: (e as Error).message };
   }
 }

@@ -51,6 +51,7 @@ def downscale_datauri(u: str, max_side: int = _MAX_SIDE) -> str:
     try:
         from PIL import Image
 
+        from app.services import image_guard  # noqa: F401 — 解码像素上限属主
         _header, b64 = u.split(",", 1)
         img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
         img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -141,6 +142,7 @@ def run_describe_missing(job_id: str, repo_ids: list[str], cfg, vlm: dict,
             return False
         return rag_store.set_generation_description(
             str(row.get("id")), str(row.get("repo_id")), cfg, text,
+            model=str(vlm.get("model") or ""),
         )
 
     def _finish(status: str, error: str = "") -> None:

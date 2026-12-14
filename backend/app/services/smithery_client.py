@@ -2,7 +2,9 @@
 
 Smithery 是最大的 MCP 服务器市场。用户在设置里浏览、一键添加服务器，无需手填命令/URL。
 - 搜索/详情：registry.smithery.ai（公开可读，带 api_key 可提高配额/访问私有）
-- 连接：远程服务器 URL = https://server.smithery.ai/{qualifiedName}/mcp?api_key=...（streamable http）
+- 连接：远程服务器 URL = https://server.smithery.ai/{qualifiedName}/mcp（streamable http）。
+  2026-11-18 起 key 不进 URL（异常文本会带整条 URL 进日志/前端）——鉴权由 mcp_client
+  对 source=smithery: 的服务器在连接期以 Authorization header 运行时注入。
 外网访问走用户配置的代理（与灵感搜索同路径）。
 """
 from __future__ import annotations
@@ -57,10 +59,13 @@ def get_server(qualified_name: str, api_key: str = "", proxy_url: str = "") -> d
         return {"ok": False, "server": None, "error": str(e)}
 
 
-def connection_url(qualified_name: str, api_key: str) -> str:
-    """构造 Smithery 托管的远程连接 URL（streamable http）。"""
-    base = f"{_SERVER_BASE}/{qualified_name}/mcp"
-    return f"{base}?api_key={api_key}" if api_key else base
+def connection_url(qualified_name: str) -> str:
+    """构造 Smithery 托管的远程连接 URL（streamable http，不含任何凭据）。
+
+    key 不拼进 URL：httpx/mcp 异常文本常携带完整 URL，会经日志与 bindErrors 泄漏；
+    鉴权由 mcp_client 连接期注入 Authorization header（见 _runtime_headers）。
+    """
+    return f"{_SERVER_BASE}/{qualified_name}/mcp"
 
 
 # ===== Skills（技能 = 提示词 + 可选依赖的 MCP 服务器）=====

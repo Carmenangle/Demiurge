@@ -172,6 +172,35 @@ describe("MediaInsertModal LoRA modes", () => {
   });
 });
 
+describe("MediaInsertModal 风格 LoRA 组", () => {
+  it("回填风格栈：启用行同步成标签串，停用行只留在列表", () => {
+    const html = renderToStaticMarkup(
+      <MediaInsertModal
+        templates={[]}
+        modelsDir=""
+        preset={{
+          templateId: "", loraMode: "multi",
+          styleLoras: [
+            { name: "Krea2/wlop_c1-st4000", weight: 0.4 },
+            { name: "Krea2/light_c1-st7000", weight: 0.4, enabled: false },
+          ],
+        }}
+        styleLoraGroups={[{ id: "g1", name: "手绘组", loras: [{ name: "a", weight: 1 }] }]}
+        onStyleLoraGroupsChange={() => {}}
+        onSave={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(html).toContain("1/2 启用");
+    expect(html).toContain("&lt;lora:Krea2/wlop_c1-st4000:0.40&gt;");
+    expect(html).not.toContain("light_c1-st7000:0.40");
+    expect(html).toContain("手绘组（1）");
+    expect(html).toContain("另存为组");
+    expect(html).toContain("复制标签");
+  });
+});
+
 describe("MediaInsertModal prompt settings entry", () => {
   it("offers a gear entry for the LLM-facing prompts, closed by default", () => {
     const html = renderToStaticMarkup(
@@ -392,5 +421,110 @@ describe("MediaInsertModal 生图时点标签（2026-11-08：首尾帧 → 全�
     expect(group).toContain("按剧情分镜拆成多支视频");
     expect(group).toContain("分镜序列");
     expect(group).not.toContain("首尾帧模式");
+  });
+});
+
+// 第 134 刀：槽级开关必须是**真开关**。后端唯一消费者在全局分镜编译出口
+// （`agency_scene_comfy.build_shot_requests` → `shot_channels`），音频另有整轮闸。
+// 没有消费者的档位一律禁用并写明原因——否则用户关了开关却仍走 ComfyUI，是被骗。
+describe("MediaInsertModal 槽级通道开关的可达性（第 134 刀）", () => {
+  const render = (preset: Record<string, unknown>) => renderToStaticMarkup(
+    <MediaInsertModal templates={[]} modelsDir=""
+      preset={{
+        templateId: "t-img", enableImage: true,
+        enableVideo: true, videoTemplateId: "t-vid",
+        enableAudio: true, audioTemplateId: "t-audio",
+        ...preset,
+      }}
+      onSave={() => {}} onClose={() => {}} />,
+  );
+  const slotInput = (html: string, slot: string) => {
+    const matched = html.match(new RegExp(`<input[^>]*data-slot="${slot}"[^>]*>`));
+    expect(matched, `缺少 data-slot="${slot}" 的开关`).not.toBeNull();
+    return matched![0];
+  };
+  const shots = { firstlast: true, shotSequence: true };
+
+  it("全局分镜：图片/视频开关可用（这两个槽后端真的会分流）", () => {
+    const html = render(shots);
+    expect(slotInput(html, "text2img")).not.toContain("disabled");
+    expect(slotInput(html, "video")).not.toContain("disabled");
+    expect(html).toContain("关闭＝用设置里的云端生图模型");
+    expect(html).toContain("关闭＝用设置里的云端视频模型");
+  });
+
+  it("云端分镜视频写明图片1=本镜分镜图、图片2+=角色身份底图", () => {
+    const html = render({ ...shots, slotTemplates: { video: false } });
+    expect(html).toContain("云端视频图片1=本镜分镜图，图片2+=出场角色身份底图");
+    expect(html).toContain("不生成独立尾帧");
+    expect(html).not.toContain("需要严格首尾帧请用 ComfyUI 本地工作流");
+  });
+
+  it("全局分镜：img2img/reference 槽可用，inpaint 仍禁用", () => {
+    const html = render(shots);
+    expect(slotInput(html, "img2img")).not.toContain("disabled");
+    expect(slotInput(html, "reference")).not.toContain("disabled");
+    expect(slotInput(html, "inpaint")).toContain("disabled");
+    expect(html).toContain("场景图进入 base_image");
+    expect(html).toContain("场景图在前、角色状态图在后");
+    expect(html).not.toContain("全局分镜恒文生图");
+  });
+
+  it("高潮点模式：图片/视频开关也禁用（后端那条出口不写通道标记）", () => {
+    const html = render({ firstlast: false });
+    expect(slotInput(html, "text2img")).toContain("disabled");
+    expect(slotInput(html, "video")).toContain("disabled");
+    expect(html).toContain("只在「全局模式 + 分镜序列」下生效");
+  });
+
+  it("整楼首尾帧长片（分镜序列关闭）：同样禁用，不能假装成分镜通道", () => {
+    const html = render({ firstlast: true, shotSequence: false });
+    expect(slotInput(html, "text2img")).toContain("disabled");
+    expect(slotInput(html, "video")).toContain("disabled");
+  });
+
+  it("音频开关任何模式都可用（整轮闸），且明说本轮不出音频", () => {
+    for (const preset of [shots, { firstlast: false }, { firstlast: true, shotSequence: false }]) {
+      const html = render(preset);
+      expect(slotInput(html, "audio")).not.toContain("disabled");
+      expect(html).toContain("关闭＝无云端音频通道，本轮不出音频");
+    }
+  });
+
+  // 第 135 刀：auto 的真源换成**槽级通道**（全开＝纯 ComfyUI）。旧文案「按对话模型有没有
+  // 云端 key 判」已废——用云端 LLM 写剧情是常态，按 key 判等于恒云端，用户照旧说明配置会得到相反结果。
+  it("参考形态自动档按槽级开关判，不再提「云端 key」", () => {
+    const html = render(shots);
+    const start = html.indexOf("参考形态");
+    const block = html.slice(start, html.indexOf("生图提示词模式", start));
+    expect(block).toContain("开关全开判为「纯 ComfyUI」");
+    expect(block).toContain("关了任一个（该槽改走云端模型）判为「云端」");
+    expect(block).not.toContain("配了云端 key");
+    expect(block).not.toContain("有没有云端 key");
+  });
+
+  it("分镜序列 + 云端档：图片阶段与视频阶段分别声明实际参考合同", () => {
+    const html = render({ ...shots, referenceForm: "cloud" });
+    const start = html.indexOf("参考形态");
+    const block = html.slice(start, html.indexOf("生图提示词模式", start));
+    expect(block).toContain("场景图+角色状态图进入 img2img/reference");
+    expect(block).toContain("图片1=本镜分镜图、图片2+=出场角色身份底图");
+    expect(block).toContain("物料失败时图片阶段如实回落文生图");
+    expect(block).not.toContain("尚未接线");
+    expect(block).not.toContain("图片2=场景");
+  });
+
+  it("分镜序列：写明首尾帧已搁置且旧实现只兼容老作品", () => {
+    const html = render(shots);
+    expect(html).toContain("首尾帧已搁置");
+    expect(html).toContain("旧实现仅用于兼容老作品");
+  });
+
+  it("整楼首尾帧长片：保留旧图片1/2与图片3+合同", () => {
+    const html = render({ firstlast: true, shotSequence: false, referenceForm: "cloud" });
+    const start = html.indexOf("参考形态");
+    const block = html.slice(start, html.indexOf("生图提示词模式", start));
+    expect(block).toContain("图片1/2=首尾帧、图片3+=出场角色对应状态底图");
+    expect(block).not.toContain("尚未接线");
   });
 });

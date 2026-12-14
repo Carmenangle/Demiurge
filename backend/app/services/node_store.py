@@ -1,8 +1,10 @@
 """节点索引存储：完整包管理、能力分块、Dense/BM25 单路 Hybrid 召回。"""
 from __future__ import annotations
 
+import copy
 import logging
 import re
+import time
 
 from langchain_core.documents import Document
 
@@ -18,15 +20,35 @@ NODE_CHUNK_COLLECTION = "node_index_chunks_v1"
 
 _BM25_CACHE: dict[tuple, dict] = {}
 _NODE_CHUNK_READY_CACHE: dict[rag_backend.EmbeddingKey, bool] = {}
+# 节点目录缓存（AI 搭工作流每次都要这份“本机有哪些节点名”）。
+# 用版本号而不是 TTL 做失效：任何写库（同步/手改用途正文）都会 bump ⇒ 下一次必刷新。
+_NODE_PACKS_CACHE: dict[rag_backend.EmbeddingKey, tuple[float, list[dict]]] = {}
+_CACHE_VERSION: dict[rag_backend.EmbeddingKey, int] = {}
+_NODE_PACKS_TTL = 300.0
 
 
 def _store(collection: str, cfg: EmbedConfig):
     return rag_backend.store(collection, cfg)
 
 
-def _invalidate(cfg: EmbedConfig) -> None:
+def cache_version(cfg: EmbedConfig) -> int:
+    """节点知识库写版本；缓存键带上它即可在同步/手改后自动失效。"""
+    return _CACHE_VERSION.get(rag_backend.embedding_key(cfg), 0)
+
+
+def clear_caches() -> None:
+    """测试与同步收尾用：清空节点目录/BM25/分块完整性缓存。"""
     _BM25_CACHE.clear()
-    _NODE_CHUNK_READY_CACHE.pop(rag_backend.embedding_key(cfg), None)
+    _NODE_CHUNK_READY_CACHE.clear()
+    _NODE_PACKS_CACHE.clear()
+
+
+def _invalidate(cfg: EmbedConfig) -> None:
+    key = rag_backend.embedding_key(cfg)
+    _BM25_CACHE.clear()
+    _NODE_CHUNK_READY_CACHE.pop(key, None)
+    _NODE_PACKS_CACHE.pop(key, None)
+    _CACHE_VERSION[key] = _CACHE_VERSION.get(key, 0) + 1
 
 
 def index_node_pack(cfg: EmbedConfig, pack_id: str, title: str, content: str,
@@ -138,6 +160,10 @@ def chunk_collection_ready(cfg: EmbedConfig) -> bool:
 
 
 def list_node_packs(cfg: EmbedConfig) -> list[dict]:
+    key = rag_backend.embedding_key(cfg)
+    cached = _NODE_PACKS_CACHE.get(key)
+    if cached and time.monotonic() - cached[0] < _NODE_PACKS_TTL:
+        return copy.deepcopy(cached[1])
     try:
         data = _store(NODE_INDEX_COLLECTION, cfg).get()
     except Exception as exc:
@@ -145,7 +171,7 @@ def list_node_packs(cfg: EmbedConfig) -> list[dict]:
         return []
     ids = data.get("ids", []) or []
     metadatas = data.get("metadatas", []) or []
-    return [
+    result = [
         {
             "id": document_id,
             "title": metadata.get("title", ""),
@@ -161,6 +187,8 @@ def list_node_packs(cfg: EmbedConfig) -> list[dict]:
         }
         for document_id, metadata in zip(ids, metadatas)
     ]
+    _NODE_PACKS_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+    return result
 
 
 def get_node_pack(cfg: EmbedConfig, pack_id: str) -> dict | None:

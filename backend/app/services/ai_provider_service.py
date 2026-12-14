@@ -12,7 +12,8 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def candidate_model_urls(base_url: str) -> list[str]:
+def _normalized_base(base_url: str) -> str:
+    """去掉调用后缀、补尾斜杠：模型列表与能力表共用同一套地址归一。"""
     normalized = base_url.rstrip("/")
     for suffix in (
         "/chat/completions", "/images/generations", "/images/edits",
@@ -21,13 +22,56 @@ def candidate_model_urls(base_url: str) -> list[str]:
         if normalized.lower().endswith(suffix):
             normalized = normalized[:-len(suffix)].rstrip("/")
             break
-    normalized += "/"
+    return normalized + "/"
+
+
+def candidate_model_urls(base_url: str) -> list[str]:
+    normalized = _normalized_base(base_url)
     if normalized.rstrip("/").endswith("/v1"):
         return [urljoin(normalized, "models")]
     return list(dict.fromkeys([
         urljoin(normalized, "v1/models"),
         urljoin(normalized, "models"),
     ]))
+
+
+def ollama_tags_url(base_url: str) -> str:
+    """Ollama 原生 `/api/tags` 地址：与 OpenAI 兼容层同源，剥掉末尾的 `v1`。
+
+    保留路径前缀（`https://host/ollama/v1` ⇒ `https://host/ollama/api/tags`），
+    反代下的 Ollama 才探得到。
+    """
+    base = _normalized_base(base_url)
+    if base.rstrip("/").endswith("/v1"):
+        base = base.rstrip("/")[:-len("v1")]
+    return urljoin(base, "api/tags")
+
+
+def ollama_capabilities(base_url: str, headers: dict[str, str]) -> dict[str, list[str]]:
+    """模型名 → 能力列表（`completion` / `vision` / `embedding` …）。
+
+    `/api/tags` 一次请求就带 `capabilities`，不必逐个 `/api/show`。非 Ollama 服务
+    探不到就返回空表——**能力未知一律按「不筛」处理**，云端 provider 的列表不受影响。
+    """
+    try:
+        response = requests.get(ollama_tags_url(base_url), headers=headers, timeout=5)
+        if not response.ok:
+            return {}
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        return {}
+    items = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return {}
+    capabilities: dict[str, list[str]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "")
+        raw = item.get("capabilities")
+        if name and isinstance(raw, list):
+            capabilities[name] = [str(cap) for cap in raw if isinstance(cap, str)]
+    return capabilities
 
 
 def discover_models(base_url: str, api_key: str = "") -> dict[str, object]:
@@ -45,18 +89,141 @@ def discover_models(base_url: str, api_key: str = "") -> dict[str, object]:
             payload = response.json()
             data = payload.get("data", payload if isinstance(payload, list) else [])
             models = []
+            #: 模型 id → 类别（2026-12-01）。上游常带类别元数据
+            #: （OpenRouter 的 `architecture.output_modalities` /
+            #: `type` / 中文描述里的「图像生成」），早先只取 id 全丢了，
+            #: 前端只能靠名字猜 —— 猜错就是用户报的
+            #: 「nano-banana-pro 明明是生图却标成对话」。
+            kinds: dict[str, str] = {}
+            #: 模型 id → 显示名（2026-12-03 用户报障）。
+            #:
+            #: 号池类网关的 `id` 是**内部代号**（`smodel` / `dfmodel` /
+            #: `qmodel_38max`），只有 `name`/`label` 才是厂家真名
+            #: （`Sonus` / `DeepSeek-Flash`）。早先这里只取 `id`，
+            #: 于是界面上全是代号（用户截图：一堆 `auto`/`ultimate`/`smodel`，
+            #: 他明明只勾了 DeepSeek-Flash）。
+            #:
+            #: 🔴 **`id` 永远不变**：那是发给上游的键，换成显示名会全部 404。
+            labels: dict[str, str] = {}
+            #: 模型 id → 渠道归属（号池网关才会给）。
+            channels: dict[str, str] = {}
             for item in data:
                 if isinstance(item, str):
                     models.append(item)
                 elif isinstance(item, dict) and item.get("id"):
-                    models.append(str(item["id"]))
-            return {"ok": True, "models": models, "source": url, "error": ""}
+                    model_id = str(item["id"])
+                    models.append(model_id)
+                    kind = kind_from_upstream(item)
+                    if kind:
+                        kinds[model_id] = kind
+                    # 显示名：`name`（OpenAI/Ollama 风格）→ `label`（自定义网关）。
+                    # 与 id 相同时不记，省得前端多一层判断。
+                    for key in ("name", "label", "display_name"):
+                        raw_label = item.get(key)
+                        if isinstance(raw_label, str) and raw_label.strip():
+                            label = raw_label.strip()
+                            if label != model_id:
+                                labels[model_id] = label
+                            break
+                    raw_channel = item.get("channel")
+                    if isinstance(raw_channel, str) and raw_channel.strip():
+                        channels[model_id] = raw_channel.strip()
+            return {
+                "ok": True, "models": models, "source": url, "error": "",
+                "capabilities": ollama_capabilities(base_url, headers),
+                "kinds": kinds,
+                # 这两个是**补充信息**：老前端不认识就忽略，不影响原有行为。
+                "labels": labels,
+                "channels": channels,
+            }
         except requests.RequestException as exc:
             last_error = str(exc)
         except ValueError as exc:
             last_error = f"invalid json: {exc}"
 
     return {"ok": False, "models": [], "source": "", "error": last_error or "model discovery failed"}
+
+
+def kind_from_upstream(item: dict[str, object]) -> str:
+    """从上游模型条目里读出类别（读不到返回空串，交给名字推断）。
+
+    只认**明确的**元数据，不猜。各家字段名不同，这里按"先具体后笼统"试：
+
+    1. `architecture.output_modalities`（OpenRouter）—— 出现在里面有
+       `image` / `video` / `audio` 就说明能产出那种媒体；
+    2. `type` / `model_type` / `category`（部分中转站直接给）；
+    3. `tags` / `categories` 数组里找 `Drawing` / `Image` 这类词。
+    """
+    if not isinstance(item, dict):
+        return ""
+
+    # 1) OpenRouter 风格的多模态输出
+    architecture = item.get("architecture")
+    if isinstance(architecture, dict):
+        outputs = architecture.get("output_modalities")
+        if isinstance(outputs, list):
+            lowered = {str(one).lower() for one in outputs}
+            if "video" in lowered:
+                return "video"
+            if "audio" in lowered:
+                return "audio"
+            if "image" in lowered:
+                return "image"
+
+    # 2) 直接给的类别字段
+    for key in ("type", "model_type", "category", "modality"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            mapped = _map_kind_word(value)
+            if mapped:
+                return mapped
+
+    # 3) 标签数组
+    #
+    # 🔴 不能"逐个标签先命中先返回"：`["image", "video"]` 会先命中 image，
+    # 但一个能出视频的模型显然该算视频。所以**先收集所有词，再统一按优先级判** ——
+    # 与 `_map_kind_word` 内部的顺序规则一致。
+    words: list[str] = []
+    for key in ("tags", "categories", "capabilities"):
+        values = item.get(key)
+        if isinstance(values, list):
+            words.extend(str(one) for one in values)
+    for word in words:
+        mapped = _map_kind_word(word)
+        if mapped == "video":
+            return "video"
+    for word in words:
+        mapped = _map_kind_word(word)
+        if mapped in ("audio", "embedding"):
+            return mapped
+    for word in words:
+        mapped = _map_kind_word(word)
+        if mapped:
+            return mapped
+    return ""
+
+
+def _map_kind_word(raw: str) -> str:
+    """把上游的类别词映射到我们的五类；认不出返回空串。"""
+    text = raw.strip().lower()
+    if not text:
+        return ""
+    # 🔴 顺序同前端：具体的先判（`image-to-video` 是视频不是生图）。
+    if any(word in text for word in ("video", "视频", "影片")):
+        return "video"
+    if any(word in text for word in ("audio", "music", "speech", "tts", "音频", "音乐", "语音")):
+        return "audio"
+    if any(word in text for word in ("embedding", "embed", "向量")):
+        return "embedding"
+    if any(word in text for word in ("drawing", "image", "生图", "图像", "绘画", "text-to-image")):
+        return "image"
+    if any(word in text for word in ("presentation", "slide", "ppt", "幻灯片")):
+        return "ppt"
+    if any(word in text for word in ("vision", "visual", "视觉")):
+        return "vision"
+    if any(word in text for word in ("chat", "conversation", "text", "对话", "文本")):
+        return "chat"
+    return ""
 
 
 def row_to_provider(row, models: list[str]) -> AIProviderPublic:

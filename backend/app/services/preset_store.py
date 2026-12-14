@@ -192,8 +192,10 @@ _CI_CACHE: dict[str, "re.Pattern[str]"] = {}
 CONTENT_MACRO_NAMES: frozenset[str] = frozenset(
     {"char", "user", "lastusermessage", "lastcharmessage"})
 
-# 形如 {{name}} / {{ name }} 的整token（token 只能是标识符，故 {{step1.output}} 不匹配）
-_CONTENT_MACRO_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+# 形如 {{name}} / {{ name }} 的整token（token 只能是标识符，故 {{step1.output}} 不匹配）。
+# **公开**（2026-11-18）：`prompt_clean.resolve_card_macros` 与图片侧花括号闸豁免同用这份
+# 语法——宏的 token 形态只有这一个属主，不许各写一份正则（{{char1}} 口径劈叉的教训）。
+CONTENT_MACRO_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
 
 def strip_content_macros(text: str) -> str:
@@ -205,7 +207,7 @@ def strip_content_macros(text: str) -> str:
     """
     if not text:
         return text
-    return _CONTENT_MACRO_RE.sub(
+    return CONTENT_MACRO_RE.sub(
         lambda m: "" if m.group(1).lower() in CONTENT_MACRO_NAMES else m.group(0), text)
 
 

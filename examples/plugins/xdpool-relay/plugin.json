@@ -1,0 +1,55 @@
+{
+  "id": "xdpool-relay",
+  "label": "XD Pool 网关接入",
+  "version": "0.1.0",
+  "api_version": 1,
+  "description": "把外部 XD Pool LAN relay（OpenAI 兼容网关）声明为本项目的外部 provider 落点。示例插件：只声明，不联网。",
+  "permissions": [
+    "needs_model:chat",
+    "provider:xdpool-relay",
+    "view:settings.plugins",
+    "view:xdpool.panel",
+    "media_renderer:image",
+    "turn_stage:maintenance"
+  ],
+  "contributions": [
+    {
+      "kind": "provider_endpoint",
+      "id": "xdpool-relay",
+      "base_url": "http://127.0.0.1:18326/v1",
+      "default_model": "buddy:deepseek-v4.1-flash",
+      "auth": "user_state",
+      "models_ref": "xdpool_relay:list_models",
+      "health_ref": "xdpool_relay:health",
+      "channels_url": "http://127.0.0.1:50364/plugins/dsh-xdpool",
+      "channels_format": "xdpool"
+    },
+    {
+      "kind": "ui_decl",
+      "surface": "settings.plugins"
+    },
+    {
+      "kind": "view",
+      "view_key": "xdpool.panel",
+      "entry": "xdpool.panel",
+      "nav": { "section": "xdpool", "label": "XD Pool", "order": 60 }
+    },
+    {
+      "kind": "media_renderer",
+      "media": "image",
+      "format": "xdpool-preview",
+      "factory_ref": "xdpool_relay:make_renderer"
+    },
+    {
+      "kind": "turn_stage",
+      "phase": "maintenance",
+      "stage_ref": "xdpool_relay:after_turn",
+      "order": 50
+    },
+    {
+      "kind": "agent_route",
+      "route": "xdpool",
+      "node_ref": "xdpool_relay:node"
+    }
+  ]
+}

@@ -169,20 +169,21 @@ def test_同一目录只加载一次模型(tmp_path, monkeypatch):
 
 # ───────────────────────── describe_from_tags：已有标签 → TIPO 描述（第 130 刀） ─────────────────────────
 
-def _patch_asset(monkeypatch, tags, description=""):
-    from app.services import asset_library
+def _asset_row(tags, description=""):
+    """目标条目写进**主表**（2026-11-17 真源下沉）：向量库空/不可用都不该影响这条链。"""
+    from app.services import asset_library, asset_store
 
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "repo_id": "home", "tags": tags,
-                                            "description": description}])
+    asset_store.upsert_asset({"id": "a1", "repo_id": "home", "image_url": "/pictures/a.png",
+                              "prompt": "p", "description": description, "tags": tags,
+                              "created_at": 1})
     return asset_library
 
 
-def test_describe_from_tags_无标签明确报错(monkeypatch):
+def test_describe_from_tags_无标签明确报错():
     """不偷偷先打标——用户选这个模式是要"用已有标签写描述"。"""
     from app.services.rag_backend import EmbedConfig
 
-    lib = _patch_asset(monkeypatch, [])
+    lib = _asset_row([])
     with pytest.raises(ValueError, match="还没有标签"):
         lib.describe_from_tags("a1", "home", EmbedConfig())
 
@@ -190,7 +191,7 @@ def test_describe_from_tags_无标签明确报错(monkeypatch):
 def test_describe_from_tags_TIPO未装回可用性错误(monkeypatch):
     from app.services.rag_backend import EmbedConfig
 
-    lib = _patch_asset(monkeypatch, ["1girl"])
+    lib = _asset_row(["1girl"])
     monkeypatch.setattr(tc, "tipo_model_available", lambda *_a, **_k: False)
     with pytest.raises(lib.TaggerUnavailable, match="TIPO 模型未安装"):
         lib.describe_from_tags("a1", "home", EmbedConfig())
@@ -199,13 +200,13 @@ def test_describe_from_tags_TIPO未装回可用性错误(monkeypatch):
 def test_describe_from_tags_成功写回描述(monkeypatch):
     from app.services.rag_backend import EmbedConfig
 
-    lib = _patch_asset(monkeypatch, ["1girl", "swimsuit"], description="旧描述")
+    lib = _asset_row(["1girl", "swimsuit"], description="旧描述")
     monkeypatch.setattr(tc, "tipo_model_available", lambda *_a, **_k: True)
     monkeypatch.setattr(tc, "generate_caption",
                         lambda *_a, **_k: "A girl in a swimsuit stands on the beach.")
     written: dict = {}
     monkeypatch.setattr(lib.rag_store, "set_generation_description",
-                        lambda aid, repo, cfg, text: written.update({"id": aid, "text": text}) or True)
+                        lambda aid, repo, cfg, text, **kw: written.update({"id": aid, "text": text}) or True)
 
     out = lib.describe_from_tags("a1", "home", EmbedConfig())
 
@@ -217,7 +218,7 @@ def test_describe_from_tags_没产出时报错且不写(monkeypatch):
     """TIPO 推理失败 / 判违规 ⇒ 明确报错，绝不拿机械清单冒充自然语。"""
     from app.services.rag_backend import EmbedConfig
 
-    lib = _patch_asset(monkeypatch, ["1girl"])
+    lib = _asset_row(["1girl"])
     monkeypatch.setattr(tc, "tipo_model_available", lambda *_a, **_k: True)
     monkeypatch.setattr(tc, "generate_caption", lambda *_a, **_k: "")
     monkeypatch.setattr(lib.rag_store, "set_generation_description",

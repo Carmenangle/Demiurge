@@ -35,6 +35,20 @@ def market(url: str = _URL) -> dict:
     return {"items": _guard(lambda: _mgr.list_market(url))}
 
 
+@router.get("/search-repos")
+def search_repos(node: str, proxy: str = "") -> dict:
+    """市场搜不到的节点包：联网搜 git 仓库候选（只推荐，不安装）。
+
+    安装仍走 /install-tracked（依赖预检 + 敏感依赖确认），候选地址已过主机白名单。
+    """
+    from app.services import node_repo_search
+
+    name = node.strip()
+    if not name or len(name) > 120:
+        raise HTTPException(status_code=400, detail="节点名不能为空且不超过 120 字符。")
+    return node_repo_search.search_repos(name, proxy=proxy)
+
+
 @router.get("/queue-status")
 def queue_status(url: str = _URL) -> dict:
     """装/更新队列进度，前端轮询。"""

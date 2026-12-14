@@ -217,3 +217,40 @@ def strip_meta_leak(body: str) -> tuple[str, list[str]]:
     if len(cleaned.strip()) < META_LEAK_KEEP_MIN:
         return body, []
     return cleaned, removed
+
+
+# ── 角色卡宏解析（第 120 刀 · 2026-11-15 用户定案）────────────────────────────
+# 条目/表格/角色卡文本里的 `{{user}}`/`{{char}}` 是**合法占位符宏**（SillyTavern
+# 卡片标准语义），不是 JSON 残片。它们原样进入图片提示词会触发第 67 刀的
+# `_json_residue_hits` 花括号闸 ⇒ 整稿判空（真机实锤：采集的条目外貌
+# 「比 {{user}} 高出一个头」让 18/19 镜 image_prompt 全空）。
+# ⇒ 进提示词前先解析：{{user}} → 叙事者/用户名；{{char}} → 对应角色名。
+# 2026-11-18：宏 token 语法收口单一属主——正则改读 `preset_store.CONTENT_MACRO_RE`
+# （token 允许数字），不再自持第二份 `[A-Za-z_]+` 口径（与内容宏登记表劈叉的教训）。
+
+
+def resolve_card_macros(
+    text: str, *, user_name: str = "", char_name: str = "",
+) -> str:
+    """把角色卡宏 `{{user}}`/`{{char}}` 解析成真实称呼；其余宏原样保留。
+
+    `user_name` 缺省 ⇒ `user`（英文安全，供图片提示词）；`char_name` 缺省 ⇒
+    `the character`。非字符串输入原样返回。
+    """
+    value = str(text or "")
+    if not value:
+        return value
+    user = str(user_name or "").strip() or "user"
+    char = str(char_name or "").strip() or "the character"
+
+    from app.services.preset_store import CONTENT_MACRO_RE
+
+    def _sub(match: re.Match[str]) -> str:
+        kind = match.group(1).strip().lower()
+        if kind == "user":
+            return user
+        if kind == "char":
+            return char
+        return match.group(0)
+
+    return CONTENT_MACRO_RE.sub(_sub, value)

@@ -21,6 +21,21 @@ export interface StreamInspirationCard {
   selected?: string[];
 }
 
+export interface IllustrationReferenceMaterial {
+  kind: "scene" | "character";
+  name: string;
+  status: "generated" | "skipped" | "failed";
+  image_path: string;
+}
+
+export interface ShotCharacterReference {
+  name: string;
+  image_index: number;
+  base_image: string;
+  has_base_image: boolean;
+  shared?: boolean;
+}
+
 export interface IllustrationSceneSpec {
   narrative: string;
   protected_narrative?: string;
@@ -41,6 +56,8 @@ export interface IllustrationSceneSpec {
   aspect_ratio?: "1:1" | "2:3" | "3:2" | "3:4" | "4:3" | "9:16" | "16:9";
   camera?: string;
   composition?: string;
+  /** 第 134 刀起后端逐镜下发的能力合同（text2img/img2img/inpaint/reference）；前端据此选模板 */
+  image_mode?: "text2img" | "img2img" | "inpaint" | "reference";
 }
 
 export interface AudioDialogueLine {
@@ -73,7 +90,7 @@ export interface VideoDialogue {
 
 /** V1.5 默认开放：结构化视频参数（后端 dry-run 组装结果，供测试核对参数是否上传） */
 export interface VideoParams {
-  mode: "climax" | "firstlast" | "transition" | "shot_cut" | "shot_move" | "shot_move_single";
+  mode: "climax" | "firstlast" | "transition" | "shot_cut" | "shot_move" | "shot_move_single" | "shot_establish" | "shot_establish_move";
   model: string;
   size: string;
   /** 剧情判定的秒数（0/缺省=未判定，工作流保留模板默认） */
@@ -114,7 +131,7 @@ export type ChatStreamEvent =
   | { type: "route"; route: MessageRoute }
   | { type: "image"; url: string; id?: string; regeneration?: RegenerationSnapshot }
   | { type: "video"; url: string; id?: string }
-  | { type: "illustrate_request"; prompt: string; motion: number; actors: string[]; sceneSpec?: IllustrationSceneSpec; id?: string; offset?: number; turnId?: string; videoMode?: "climax" | "firstlast" | "shots"; firstFrameDesc?: string; lastFrameDesc?: string; prevTailDesc?: string; lastFrameUrl?: string; transition?: "reuse" | "regenerate" | "ambiguous"; videoPrompt?: string; videoParams?: VideoParams; transitionVideoPrompt?: string; transitionVideoParams?: VideoParams; videoDialogue?: VideoDialogue; bridgePrevSlotId?: string; batchIndex?: number; shotSequenceId?: string; shotIndex?: number; shotTotal?: number; shotType?: "establish" | "cut" | "move" | "move_single"; shotDurationS?: number; imageKey?: string; incomingShotIndex?: number; incomingShotType?: "move" }
+  | { type: "illustrate_request"; prompt: string; motion: number; actors: string[]; sceneSpec?: IllustrationSceneSpec; id?: string; offset?: number; turnId?: string; videoMode?: "climax" | "firstlast" | "shots"; firstFrameDesc?: string; lastFrameDesc?: string; prevTailDesc?: string; lastFrameUrl?: string; transition?: "reuse" | "regenerate" | "ambiguous"; videoPrompt?: string; videoParams?: VideoParams; transitionVideoPrompt?: string; transitionVideoParams?: VideoParams; videoDialogue?: VideoDialogue; bridgePrevSlotId?: string; batchIndex?: number; shotSequenceId?: string; shotIndex?: number; shotTotal?: number; shotType?: "establish" | "cut" | "move" | "move_single"; shotDurationS?: number; imageKey?: string; incomingShotIndex?: number; incomingShotType?: "move"; imageChannel?: "cloud"; videoChannel?: "cloud"; shotReferenceForm?: "local" | "cloud"; shotReferenceFormSource?: "manual" | "auto"; shotSceneReference?: IllustrationReferenceMaterial; shotImageReferences?: IllustrationReferenceMaterial[]; shotCharacterReferences?: IllustrationReferenceMaterial[]; shotCharacterRefs?: ShotCharacterReference[]; shotMissingCharacterRefs?: string[] }
   | { type: "audio_request"; lines: AudioDialogueLine[]; id?: string }
   | { type: "chat_messages"; messages: ChatRoomMessage[] }
   | {
@@ -141,6 +158,40 @@ function requiredString(data: Record<string, unknown>, key: string): string {
     throw new Error(`对话流协议错误：缺少字符串字段 data.${key}`);
   }
   return data[key];
+}
+
+function referenceMaterial(value: unknown): IllustrationReferenceMaterial | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  const kind = item.kind === "scene" || item.kind === "character" ? item.kind : null;
+  const name = typeof item.name === "string" ? item.name : "";
+  const imagePath = typeof item.image_path === "string" ? item.image_path : "";
+  const status = item.status === "generated" || item.status === "skipped" || item.status === "failed"
+    ? item.status : "generated";
+  return kind && name && imagePath ? { kind, name, status, image_path: imagePath } : null;
+}
+
+function referenceMaterials(value: unknown): IllustrationReferenceMaterial[] {
+  return Array.isArray(value)
+    ? value.map(referenceMaterial).filter((item): item is IllustrationReferenceMaterial => item !== null)
+    : [];
+}
+
+function shotCharacterReferences(value: unknown): ShotCharacterReference[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const ref = item as Record<string, unknown>;
+    const name = typeof ref.name === "string" ? ref.name.trim() : "";
+    const baseImage = typeof ref.base_image === "string" ? ref.base_image : "";
+    const imageIndex = typeof ref.image_index === "number" ? ref.image_index : 0;
+    if (!name || !baseImage || imageIndex < 2) return [];
+    return [{
+      name, base_image: baseImage, image_index: imageIndex,
+      has_base_image: ref.has_base_image !== false,
+      ...(ref.shared === true ? { shared: true } : {}),
+    }];
+  });
 }
 
 // 灵感卡字段归一化：新结构 {title, content, sources, images?, selected?} 为准；兼容旧结构 {query, prompt, tags, sources}。
@@ -256,7 +307,8 @@ export function decodeChatStreamEvent(value: unknown): ChatStreamEvent {
           ? { shotSequenceId: data.shot_sequence_id } : {}),
         ...(typeof data.shot_index === "number" ? { shotIndex: data.shot_index } : {}),
         ...(typeof data.shot_total === "number" ? { shotTotal: data.shot_total } : {}),
-        ...(data.shot_type === "cut" || data.shot_type === "move" || data.shot_type === "move_single"
+        ...(data.shot_type === "establish" || data.shot_type === "cut"
+          || data.shot_type === "move" || data.shot_type === "move_single"
           ? { shotType: data.shot_type } : {}),
         ...(typeof data.shot_duration_s === "number" ? { shotDurationS: data.shot_duration_s } : {}),
         ...(typeof data.image_key === "string" && data.image_key
@@ -264,6 +316,24 @@ export function decodeChatStreamEvent(value: unknown): ChatStreamEvent {
         ...(typeof data.incoming_shot_index === "number"
           ? { incomingShotIndex: data.incoming_shot_index } : {}),
         ...(data.incoming_shot_type === "move" ? { incomingShotType: "move" as const } : {}),
+        // 第 134 刀：槽级模板开关 → 提交通道（缺省＝ComfyUI，旧后端不带 ⇒ 逐字节旧路径）
+        ...(data.image_channel === "cloud" ? { imageChannel: "cloud" as const } : {}),
+        ...(data.video_channel === "cloud" ? { videoChannel: "cloud" as const } : {}),
+        ...(data.shot_reference_form === "cloud" || data.shot_reference_form === "local"
+          ? { shotReferenceForm: data.shot_reference_form } : {}),
+        ...(data.shot_reference_form_source === "manual" || data.shot_reference_form_source === "auto"
+          ? { shotReferenceFormSource: data.shot_reference_form_source } : {}),
+        ...(referenceMaterial(data.shot_scene_reference)
+          ? { shotSceneReference: referenceMaterial(data.shot_scene_reference)! } : {}),
+        ...(referenceMaterials(data.shot_image_references).length
+          ? { shotImageReferences: referenceMaterials(data.shot_image_references) } : {}),
+        ...(referenceMaterials(data.shot_character_references).length
+          ? { shotCharacterReferences: referenceMaterials(data.shot_character_references) } : {}),
+        ...(shotCharacterReferences(data.shot_character_refs).length
+          ? { shotCharacterRefs: shotCharacterReferences(data.shot_character_refs) } : {}),
+        ...(Array.isArray(data.shot_missing_character_refs)
+          && data.shot_missing_character_refs.some((name) => typeof name === "string" && name)
+          ? { shotMissingCharacterRefs: data.shot_missing_character_refs.map(String) } : {}),
       };
     case "audio_request":
       return {

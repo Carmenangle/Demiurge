@@ -55,8 +55,34 @@ def test_delete_thread_removes_all_and_idempotent(monkeypatch, tmp_path):
 
     assert attachment_store.delete_thread("t1") == 2
     assert attachment_store.delete_thread("t1") == 0  # 幂等
-    assert (root / "t1").exists() is False
-    assert (root / "t2").is_dir()  # 其他会话不受影响
+    assert attachment_store._thread_dir("t1").exists() is False
+    assert attachment_store._thread_dir("t2").is_dir()  # 其他会话不受影响
+
+
+def test_不同raw_id折同段不再共享目录(monkeypatch, tmp_path):
+    """P3-4 回归：目录按 raw id 哈希定位——"a b" 与 "a/b" 都折成安全段 a_b，
+    但目录必须分开，delete_thread 互不误伤（旧布局一删就是跨会话连删）。"""
+    root = tmp_path / "attachments"
+    monkeypatch.setattr(attachment_store, "ATTACH_ROOT", root)
+    m1 = attachment_store.save_upload("a b", "x.md", "", b"1")
+    m2 = attachment_store.save_upload("a/b", "y.md", "", b"2")
+    assert attachment_store._thread_dir("a b") != attachment_store._thread_dir("a/b")
+    assert attachment_store.delete_thread("a b") == 1
+    assert attachment_store.resolve(m2["file_id"]) is not None   # 另一会话附件还在
+    assert attachment_store.resolve(m1["file_id"]) is None       # 本会话已删
+    assert attachment_store.delete_thread("a/b") == 1
+
+
+def test_delete_thread_兼容旧布局纯安全段目录(monkeypatch, tmp_path):
+    """哈希前落盘的旧布局目录仍能被 delete_thread 清到（resolve 天然跨布局，无需迁移）。"""
+    root = tmp_path / "attachments"
+    monkeypatch.setattr(attachment_store, "ATTACH_ROOT", root)
+    legacy = root / attachment_store._safe_segment("t9")
+    legacy.mkdir(parents=True)
+    (legacy / ("0123456789abcdef0123456789abcdef-old.md")).write_bytes(b"old")
+
+    assert attachment_store.delete_thread("t9") == 1
+    assert not legacy.exists()
 
 
 # ---------- 文本提取 ----------
@@ -310,11 +336,24 @@ def test_upload_rejects_empty_file(monkeypatch, tmp_path):
 
 
 def test_upload_rejects_oversize(monkeypatch, tmp_path):
-    client, _ = _client(monkeypatch, tmp_path)
+    """超限 413 且在读闸处短路：save_upload 不被调、盘上无落盘痕迹。
+
+    旧实现先整读进内存再由 save_upload 查上限（2026-11-29 审计 P2 修复）；
+    本例锁「路由流式闸先于落盘拒绝」——上限走 attachment_store 属主（monkeypatch 生效），
+    落盘层检查只作纵深。
+    """
+    client, root = _client(monkeypatch, tmp_path)
     monkeypatch.setattr(attachment_store, "MAX_UPLOAD_BYTES", 4)
+
+    def _must_not_save(*_args, **_kwargs):
+        raise AssertionError("超限请求应在流式读闸被拒，而不是走到落盘")
+
+    monkeypatch.setattr(attachment_store, "save_upload", _must_not_save)
     r = client.post("/upload", data={"thread_id": "t"},
                     files={"file": ("big.bin", b"x" * 10, "application/octet-stream")})
     assert r.status_code == 413
+    assert "上限" in r.json()["detail"]
+    assert not root.exists() or not any(root.iterdir())
 
 
 def test_download_unknown_file_id_404(monkeypatch, tmp_path):

@@ -723,3 +723,37 @@ def test_配方keep与delete路由端点(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         plans_router.delete_recipe(recipe["id"])
     assert ei.value.status_code == 404
+
+
+def test_配方列表带出重放分类(monkeypatch):
+    """展示层标注：hard=可整条重放 / skeleton=仅骨架复用。分类属主仍是 recipe_match，
+    路由只附加不写回存储（写回会让分类随旧存储漂移）。"""
+    from app.routers import plans as plans_router
+
+    progress: dict = {}
+
+    class _FakeProgress:
+        @staticmethod
+        def load(namespace):
+            return dict(progress)
+
+        @staticmethod
+        def save(namespace, tasks, limit=100):
+            progress.clear()
+            progress.update(tasks)
+
+    monkeypatch.setattr(plan_tasks, "task_progress_store", _FakeProgress)
+    root = "D:/tmp/固化分类"
+    hard = plan_tasks.solidify_steps(
+        intent="短参数流程", output_dir=root,
+        steps=[{"tool": "doc.create_repo",
+                "params": {"rel_path": "a.md", "content": "# 短内容"}, "ok": True}])
+    skeleton = plan_tasks.solidify_steps(
+        intent="长内容流程", output_dir=root,
+        steps=[{"tool": "doc.create_repo",
+                "params": {"rel_path": "b.md", "content": "x" * 300}, "ok": True}])
+    out = plans_router.list_recipes()
+    assert out[hard["id"]]["replay_safety"] == "hard"
+    assert out[skeleton["id"]]["replay_safety"] == "skeleton"
+    assert "replay_safety" not in progress[hard["id"]]
+    assert "replay_safety" not in progress[skeleton["id"]]

@@ -199,6 +199,23 @@ WORKS_ROOT_MSG = "output_dir 必须是当前配置的仓库文件夹根路径"
 WORKS_ROOT_NOT_CONFIGURED_MSG = "尚未配置「仓库文件夹」，请先在「设置 → 路径与代理」里填写后再试。"
 
 
+def within_works_root(path: str) -> bool:
+    """路径是否位于配置的「仓库文件夹」根之下（删文件类动作的归属校验，2026-11-18）。
+
+    与 works_root_violation（等值口径，管目录）互补：这条管**单文件**——resolve 后做
+    前缀包含（Windows 大小写不敏感、junction/symlink 归一）。未配置作品根 ⇒ 一律
+    False：宁可不删，也不对归属不明的本机文件动手。
+    """
+    truth = output_dir_from_state()
+    if not truth:
+        return False
+    try:
+        Path(path).resolve().relative_to(Path(truth).resolve())
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def worldbook_root_violation(base: str) -> str | None:
     """整本删除世界书的源根校验（防误删 ⑦，2026-11-05）：`base` 必须等于配置的「世界书文件夹」。
 

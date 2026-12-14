@@ -1,14 +1,20 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Wrench } from "lucide-react";
 import {
   announceFloatingPanel, subscribeFloatingPanels,
 } from "../lib/floatingPanels";
+import type { Settings } from "../stores/settings";
 
 const QuickToolsPanel = lazy(() => import("./QuickToolsPanel").then((m) => ({ default: m.QuickToolsPanel })));
 const FAB_TOP_KEY = "laf_quick_tools_fab_top";
 const FAB_HIDDEN_KEY = "laf_quick_tools_hidden";
 
-export function QuickToolsWidget({ onOpenFull }: { onOpenFull: () => void }) {
+export function QuickToolsWidget({ onOpenFull, settings, update }: {
+  onOpenFull: () => void;
+  settings?: Settings;
+  update?: (patch: Partial<Settings>) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [fabTop, setFabTop] = useState(() => {
     const value = Number(localStorage.getItem(FAB_TOP_KEY));
@@ -54,9 +60,17 @@ export function QuickToolsWidget({ onOpenFull }: { onOpenFull: () => void }) {
     return <button className="quick-tools-handle" title="显示快捷工具" onClick={() => setHidden(false)}>工具</button>;
   }
   if (open) {
-    return <Suspense fallback={<div className="quick-tools-panel quick-tools-loading" role="status">正在载入工具…</div>}>
-      <QuickToolsPanel onClose={() => setOpen(false)} onOpenFull={() => { setOpen(false); onOpenFull(); }} />
-    </Suspense>;
+    return createPortal(
+      <Suspense fallback={<div className="quick-tools-panel quick-tools-loading" role="status">正在载入工具…</div>}>
+        <QuickToolsPanel
+          onClose={() => setOpen(false)}
+          onOpenFull={() => { setOpen(false); onOpenFull(); }}
+          settings={settings}
+          update={update}
+        />
+      </Suspense>,
+      document.body,
+    );
   }
   return (
     <button className="quick-tools-fab" title="快捷工具（拖动可移动，长按隐藏）"

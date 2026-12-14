@@ -97,6 +97,7 @@ def ensure_thumb(image_path: Path) -> Path | None:
 def _write_thumb(source: Path, thumb: Path) -> bool:
     """把一帧静态图归一成缩略图（长边 512 / JPEG q82，原子替换）。"""
     from PIL import Image, ImageOps
+    from app.services import image_guard  # noqa: F401 — 解码像素上限属主
 
     with Image.open(source) as opened:
         img = ImageOps.exif_transpose(opened)  # 按 EXIF 转正，否则手机图躺平

@@ -11,6 +11,8 @@ import io
 
 from PIL import Image, ImageSequence
 
+from app.services import image_guard  # noqa: F401 — 解码像素上限属主，import 即生效
+
 # 透明索引固定占用 255，量化只用 0-254。GIF 每帧最多 256 色，
 # 留一格给透明是标准做法。
 _TRANSPARENT_INDEX = 255

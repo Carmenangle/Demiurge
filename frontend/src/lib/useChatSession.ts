@@ -6,9 +6,9 @@ import { type MutableRefObject, useEffect, useReducer, useRef, useState } from "
 import type { AgentRoute, ChatMessage, MsgPart, PromptApproval, RegenerationSnapshot, RouteChoice, WorkflowRegeneration } from "../types/chat";
 import type { Repo } from "../stores/repos";
 import type { useSettings } from "../stores/settings";
-import { activeUserPersona } from "../stores/settings";
+import { activeUserPersona, referenceFormOverrideOf, templateDisabledSlotsOf } from "../stores/settings";
 import type { RichContent } from "../components/RichInput";
-import { emitRagStatus } from "../components/RagToast";
+import { emitRagStatus, emitCloudVideoNotice } from "../components/RagToast";
 import type { Template } from "../api/workflows";
 import type { PromptTemplate } from "../api/ai/promptTemplates";
 import { promptTemplateInstructions } from "./promptTemplates";
@@ -31,13 +31,19 @@ import {
 import { runVisualCiDiagnostic } from "../api/visualCi";
 import { refreshChatBackgroundActivities } from "./chatBackgroundActivity";
 import type {
-  ChatStreamEvent, IllustrationSceneSpec, VideoDialogue, VideoParams,
+  ChatStreamEvent, IllustrationSceneSpec, IllustrationReferenceMaterial, ShotCharacterReference,
+  VideoDialogue, VideoParams,
 } from "../api/chatStreamProtocol";
 import {
   reduce as reduceGen, initialGenState,
   blocksDialogueSubmission, streamingBotId, needsConfirm, runningPromptId,
 } from "./generationLifecycle";
-import { useWorkflowOrchestration } from "./workflowOrchestration";
+import { useWorkflowOrchestration, WORKFLOW_PLANNING_PLACEHOLDER } from "./workflowOrchestration";
+import { markPlanDeleted } from "./workflowPlanTaskRegistry";
+import { isWorkflowRunRequest } from "./workflowCommand";
+import {
+  applyCompiledPromptToGraph, isWorkflowPromptRequest, resolveWorkflowRunContext,
+} from "./workflowRunContext";
 import { subscribeProgress } from "./comfyProgress";
 import { joinForeground, leaveForeground } from "./foregroundRunQueue";
 import {
@@ -48,6 +54,7 @@ import {
   resolveTransitionBaseImage,
 } from "./chatGeneration";
 import { waitForAgentRelease } from "./agentReleaseWait";
+import { noteCloudMoveShot, type CloudMoveRound } from "./cloudVideoNotice";
 import {
   durableFinalizeSucceeded, getRuntime, threadKey, pollWorkflowResult,
   type PendingGeneration, type WorkflowWatchObserver,
@@ -59,7 +66,7 @@ import {
 } from "./imagePromptProfiles";
 import {
   illustrationLoraConfigurationError, illustrationRequestMedia, illustrationWorkflowMedia,
-  resolveIllustrationActors, resolveVideoMode, resolveVideoTemplateChoice, resolveVideoTemplateId,
+  resolveIllustrationActors, resolveVideoMode, resolveVideoTemplateChoice, resolveComfyGates,
   planFirstlastFrameTasks, firstlastFrameValues, firstlastSlotLayout, transitionVideoValues,
 } from "./illustrationMedia";
 import {
@@ -86,6 +93,7 @@ import { useChatMaintenance } from "./useChatMaintenance";
 import { useSessionPersist } from "./useSessionPersist";
 import { useWfProgressShard } from "./useWfProgressShard";
 import { clearHomeDraft, writeHomeDraft } from "./homeDraft";
+import { useMessagesState } from "./messagesState";
 import {
   comfyRegenerationUrl, legacyGenerationPrompt, overrideRegenerationPrompt,
   resolveImageRegenerationModel, templateRegenerationSnapshot, workflowRegenerationSnapshot,
@@ -192,6 +200,16 @@ export interface IllustrationSubmit {
   imageKey?: string;
   incomingShotIndex?: number;
   incomingShotType?: "move";
+  // 第 134 刀：槽级开关 → 提交通道（真源＝后端 shot_channels）；缺省＝ComfyUI，旧路径逐字节不变。
+  imageChannel?: "cloud";
+  videoChannel?: "cloud";
+  shotReferenceForm?: "local" | "cloud";
+  shotReferenceFormSource?: "manual" | "auto";
+  shotSceneReference?: IllustrationReferenceMaterial;
+  shotImageReferences?: IllustrationReferenceMaterial[];
+  shotCharacterReferences?: IllustrationReferenceMaterial[];
+  shotCharacterRefs?: ShotCharacterReference[];
+  shotMissingCharacterRefs?: string[];
 }
 
 // PLACEHOLDER_BODY
@@ -203,10 +221,8 @@ export function useChatSession(deps: ChatSessionDeps) {
     promptTemplates = [],
   } = deps;
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const messagesRef = useRef<ChatMessage[]>(messages);
+  const { messages, messagesRef, setMessages } = useMessagesState();
   const scenarioSnapshotTurnRef = useRef(-1);
-  messagesRef.current = messages;
   // 破坏性操作确认弹窗：由 UI 渲染 ConfirmModal，用户选择后 resolve 这个 promise
   const [confirmReq, setConfirmReq] = useState<{ message: string; resolve: (ok: boolean) => void } | null>(null);
   const askConfirm = (message: string) =>
@@ -223,16 +239,9 @@ export function useChatSession(deps: ChatSessionDeps) {
   const wfRunning = runningPromptId(gen) !== null;      // /s 工作流进行中；与 Agent 通道正交
   // 多元数据插入：插画开 且 本作品已预设图片/视频 ComfyUI 模板 → 高潮点走异步 ComfyUI 闭环（后端发 illustrate_request）
   const mediaPreset = settings.mediaInsert?.[repo?.id || ""];
-  // 2026-11-12：图片模板按能力分槽；旧预设只有 templateId，仍视为已配文生图。
-  const hasImageTemplate = !!mediaPreset?.templateId
-    || Object.values(mediaPreset?.imageTemplates || {}).some(Boolean);
-  const resolvedVideoTemplateId = resolveVideoTemplateId(mediaPreset, undefined).id;
-  const comfyIllustrate = !!(settings.illustrate && (hasImageTemplate || resolvedVideoTemplateId));
-  // 音频对白配音：剧情自动生成开 且 预设了音频模板（IndexTTS）→ 后端发 audio_request，前端逐角色配音
-  const comfyAudio = !!(settings.illustrate && mediaPreset?.enableAudio && mediaPreset?.audioTemplateId);
-  // 视频链独立开关：预设了视频工作流模板 → 后端才编译 video_request（含动作提取 LLM 调用）；
-  // 未配模板 → 不发请求、不调 LLM，零 token（与图/音链同构）。
-  const comfyVideo = !!(settings.illustrate && resolvedVideoTemplateId);
+  // 三条异步媒体链的编译闸（含槽级 audio 闸）：纯逻辑属主在 lib/illustrationMedia。
+  const { comfyIllustrate, comfyAudio, comfyVideo, videoTemplateId: resolvedVideoTemplateId } =
+    resolveComfyGates(settings.illustrate, mediaPreset);
   const promptProfile = normalizePromptProfile(mediaPreset?.promptProfile);
   // 2026-10-25 提示词模版：custom 模版的内置协议族（模版被删时后端按它降级）。
   // 选择时随预设落盘（promptProfileKind）；已加载列表里能查到就以后者为准。
@@ -263,9 +272,11 @@ export function useChatSession(deps: ChatSessionDeps) {
     ),
   };
   const embedModel = { ...settings.embedModel, proxyUrl: modelProxies.embedProxyUrl };
-  // ⑥ 云端（gpt-image 系）出图无 ComfyUI 模板：把角色→底图映射传后端，按在场角色取底图锁一致性。
+  // cloud 分镜的视频图片2+ 需要角色身份底图；即使本镜图片阶段降级 text2img 也必须保留。
+  const includeCharacterIdentity = mediaPreset?.referenceForm === "cloud"
+    || (mediaPreset?.referenceForm !== "local" && templateDisabledSlotsOf(mediaPreset).length > 0);
   const { characterBaseImages, illustrationActorNames, styleBaseImage } =
-    illustrationRequestMedia(mediaPreset, cardNames);
+    illustrationRequestMedia(mediaPreset, cardNames, { includeCharacterIdentity });
   // 有效用户人设：仓库绑定了 personaId 则用该档（并标 personaBound，后端不被作品快照覆盖）；否则用全局选中档。
   const boundPersona = repo?.personaId
     ? (settings.userPersonas || []).find((p) => p.id === repo.personaId)
@@ -286,6 +297,9 @@ export function useChatSession(deps: ChatSessionDeps) {
   const wsUnsubRef = useRef<(() => void) | null>(null);  // 当前进度 WS 退订
   const activePromptQueue = useRef<string[]>([]);  // FIFO 队列：首个 = 当前显示进度条；多个 = 排队中
   const abortRef = useRef<ActiveAgentStream | null>(null);  // 仅显式停止才中断；导航离开保持后台运行
+  // T13-TEMP：云端视频单图能力边界的本轮累计（分镜序列 → 已见锚点 / 走云端的 move 镜数）。
+  // 云端通道支持双帧（provider role/type 参数落地）后，随 cloudVideoNotice.ts 一并删除。
+  const cloudMoveRounds = useRef(new Map<string, CloudMoveRound>());
   // React reducer 要到下一次渲染才可见；同步 ref 封住连续点击/回车的同一帧竞态。
   const agentBusyRef = useRef(false);
   const bgRunningRef = useRef(false);  // 后台任务进行中：此时后端拥有快照写权，前端不抢写以免覆盖
@@ -379,8 +393,13 @@ export function useChatSession(deps: ChatSessionDeps) {
     videoTemplateId: resolvedVideoTemplateId,
     // 全局模式分镜序列总时长预算（0=后端按模板/正文估算）
     videoDurationHint: mediaPreset?.videoDurationHint || 0,
+    // 生成输出语言（2026-11-29）：genLang 原值透传，follow 由编码层按 uiLang 解析
+    outputLang: settings.genLang ?? "follow",
+    uiLang: settings.uiLang,
     appearanceSource,
     illustrationViewpoint,
+    referenceFormOverride: referenceFormOverrideOf(mediaPreset),
+    templateDisabledSlots: templateDisabledSlotsOf(mediaPreset),
     illustrationBatchCount,
     characterBaseImages,
     illustrationActorNames,
@@ -411,10 +430,7 @@ export function useChatSession(deps: ChatSessionDeps) {
   const historyRuntime = historyRuntimeRef.current.runtime;
   historyRuntime.bind({
     current: () => messagesRef.current,
-    publish: (next) => {
-      messagesRef.current = next;
-      setMessages(next);
-    },
+    publish: (next) => { setMessages(next); },
     persist: (next) => {
       if (threadId === "home") {
         writeHomeDraft(next);
@@ -428,6 +444,24 @@ export function useChatSession(deps: ChatSessionDeps) {
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);  // 后端快照防抖
   const pushBot = (text: string) =>
     setMessages((m) => [...m, { id: crypto.randomUUID(), role: "assistant", text, system: true }]);
+  /**
+   * 临时提示（2026-11-30 用户拍板）：**进度/状态类反馈不占对话上下文**。
+   *
+   * 分界线是「用户以后还回不回来看」：
+   * - 进度通知（“仍在后台”、“已更新 N 项”、“已提交”）⇒ 说过就过期，走这里弹一下就消失；
+   * - 错误/需要用户行动（“没抓到画布”、“ComfyUI 未启动”、“启动失败”）⇒ 仍走 pushBot，
+   *   因为用户可能需要回头看清原因、按提示分步处理，闪一下就没反而误事。
+   *
+   * 没有 onNotify（独立调用 hook 的场景）时退回 pushBot：宁可占用上下文，
+   * 也不能让反馈静默消失。
+   */
+  const notify = (text: string, kind?: "info" | "error" | "success") => {
+    if (onNotify) {
+      onNotify(text, kind);
+      return;
+    }
+    pushBot(text);
+  };
   // 通用：追加一条任意消息（多 Agent 模式用，可带 user 角色 / 图片）
   const pushMsg = (msg: Partial<ChatMessage>) =>
     setMessages((m) => [...m, { id: crypto.randomUUID(), role: "assistant", text: "", ...msg } as ChatMessage]);
@@ -676,7 +710,7 @@ export function useChatSession(deps: ChatSessionDeps) {
             chat: vlmConfig || undefined,
           }).catch(() => undefined);
         }
-        if (result.durable && result.images.some((image) => image.indexed)) {
+        if (result.durable && result.images.some((image) => image.persisted || image.snapshotted)) {
           window.dispatchEvent(new CustomEvent("laf-generation-saved", { detail: owner.threadId }));
         }
         return true;
@@ -686,7 +720,7 @@ export function useChatSession(deps: ChatSessionDeps) {
       setMessages((current) => upsertMessages(current, deletedMessageTombstones.filterDeleted(threadId, blocks)));
       const firstMedia = blocks.find((message) => message.image || message.video);
       if (firstMedia && owner.repoId !== "home") setGeneratedCover(owner.repoId, firstMedia.image || firstMedia.video || "");
-      if (result.durable && result.images.some((image) => image.indexed)) {
+      if (result.durable && result.images.some((image) => image.persisted || image.snapshotted)) {
         window.dispatchEvent(new CustomEvent("laf-generation-saved", { detail: owner.threadId }));
       }
       return blocks.length > 0;
@@ -735,6 +769,9 @@ export function useChatSession(deps: ChatSessionDeps) {
       repoId: repo?.id || "home",
       messageId, slotId, stage, error, promptId,
       comfyuiUrl: settings.comfyuiUrl,
+      // 快照随失败一起落库：前端全量快照是防抖写入的，晚到/丢失时服务端仍保留重试依据
+      // （2026-11-23 用户实锤：失败槽没有「编辑提示词」、点「重新生成」没反应）。
+      retryArgs,
     }).catch((reportError) => {
       console.error("[auto-illustration] failure log upload failed", reportError);
     });
@@ -804,14 +841,28 @@ export function useChatSession(deps: ChatSessionDeps) {
     },
     released: (pending) => {
       if (pending.target?.background) return;
+      // 🔴 只释放「忙」语义，**不许停进度条/WS**（2026-11-30 用户实锤）。
+      //
+      // released 的本意：任务跑了 5 分钟还没完，先把「生成中，不能发消息」的忙碌状态
+      // 放掉，让用户能继续对话。这本身是对的。
+      // 但旧实现顺手把进度条一起关了 ⇒ 进度 WS 断开 ⇒ 之后**所有 progress/executing
+      // 事件都收不到**。用户的长任务（实测 595s / 882s）在第 5 分钟就彻底失去进度反馈，
+      // 二采及之后十几个节点全部"看不见"，看起来像被抛弃了。
+      //
+      // 「不再阻塞输入」和「不再显示进度」是两件事，必须拆开：
+      // 进度条与 WS 一直挂到真正的 completed / failed / timedOut 再收。
+      // 但 `workflowDone` 仍要派发：generationLifecycle 靠它把状态机从 running 收回 idle，
+      // 少了它，哪怕任务在后台正常跑，界面也会一直卡在「生成中」。
       const left = leaveForeground(activePromptQueue.current, pending.prompt_id);
       activePromptQueue.current = left.queue;
       if (left.idle) {
-        stopProgress();
+        // ⚠ 这里**不调 stopProgress**（理由见上），只把 lifecycle 收回 idle。
         dispatch({ t: "workflowDone", promptId: pending.prompt_id });
       }
       setSlowWatchPromptId(pending.prompt_id);
-      pushBot("生成较复杂、仍在后台进行，出图后会自动载入（也可在 ComfyUI 面板看进度）。");
+      // 纯进度通知：不占对话上下文（2026-11-30 用户拍板）。用临时提示即可——
+      // 这条说完就过期了，留在对话里只会挤占上下文。
+      notify("生成较复杂、仍在后台进行，出图后会自动载入（也可在 ComfyUI 面板看进度）。");
     },
     timedOut: (pending) => {
       if (pending.target) discardFailedIllustration(
@@ -896,7 +947,7 @@ export function useChatSession(deps: ChatSessionDeps) {
   // hook 闭包符号以同名 deps 注入；调用点（handleAgentStreamEvent / regenerateResult / retryIllustration）留在视图。
   const { submitIllustration } = useIllustrationChain({
     settings, templates, repo, threadId, cardNames, promptProfile, characterBaseImages,
-    chat, modelProxies, effectivePersona, messagesRef, setMessages,
+    chat, genModel, videoModel, embedModel, size, imageQuality, modelProxies, effectivePersona, messagesRef, setMessages,
     pollResult, discardFailedIllustration,
   });
   useMediaSlotReconcile({ messages, threadId, setMessages });
@@ -913,17 +964,75 @@ export function useChatSession(deps: ChatSessionDeps) {
     messages, threadId, repoId: repo?.id, outputDir: settings.outputDir, setMessages,
   });
 
-  // /s 启动：取最近一张已确认的工作流卡，用抓取到的画布工作流提交生成
-  // 支持队列：不锁运转按钮，多个任务依次提交到 ComfyUI 队列排队执行
-  const runWorkflow = async (cardId?: string) => {
-    const card = cardId
-      ? messages.find((m) => m.id === cardId && m.workflow?.done)
-      : [...messages].reverse().find((m) => m.workflow?.done);
-    if (!card || !card.workflow) {
+  // /s 与卡片按钮保持原行为；自然语言运行才消费前文编译/编排产物。
+  // AI 编排直接提交用的 latest-ref（编排 hook 声明在 runWorkflow 之前，不能直接闭包引用）。
+  const runWorkflowRef = useRef<(cardId?: string) => void>(() => {});
+  const runWorkflow = async (cardId?: string, useContext = false, commandId?: string) => {
+    const context = useContext
+      ? resolveWorkflowRunContext(messagesRef.current, templates, commandId)
+      : null;
+    const card = context?.card || (cardId
+      ? messagesRef.current.find((m) => m.id === cardId && m.workflow?.done)
+      : [...messagesRef.current].reverse().find((m) => m.workflow?.done));
+    if (!card || !card.workflow || !card.workflow.done) {
       pushBot("没有已确认的工作流。先用 /w 选模板，在画布里调好后点「选择完毕」，再 /s 启动。");
       return;
     }
-    const wf = card.workflow;
+    if (context?.pendingPlan) {
+      const applied = await applyWorkflowOps(context.pendingPlan.id);
+      if (!applied) {
+        pushBot("前文编排参数没有完整写入工作流，已停止提交；请检查计划中的应用结果后重试。");
+        return;
+      }
+      const updated = messagesRef.current.find((m) => m.id === card.id);
+      if (!updated?.workflow?.done) {
+        // 进度通知：正在自动抓取，说完即完成，不需要留在上下文里
+        notify("前文编排参数已写入画布，正在自动「选择完毕」；抓取完成后请再运行工作流。");
+        return;
+      }
+    }
+    if (context?.bindingError) {
+      pushBot(context.bindingError);
+      return;
+    }
+    let currentCard = messagesRef.current.find((m) => m.id === card.id);
+    if (context?.compiled && currentCard?.workflow) {
+      const targetCardId = currentCard.id;
+      const workflow = currentCard.workflow;
+      const template = templates.find((t) => t.id === workflow.templateId)!;
+      const sourceMessageId = context.compiled.messageId;
+      const bound = applyCompiledPromptToGraph(
+        workflow.capturedGraph,
+        template,
+        context.compiled.prompt,
+      );
+      if (!bound.ok) {
+        pushBot(bound.reason);
+        return;
+      }
+      setMessages((ms) => ms.map((m) => m.id === targetCardId && m.workflow
+        ? { ...m, workflow: { ...m.workflow, capturedGraph: bound.graph, promptSourceMessageId: sourceMessageId } }
+        : m));
+      // 🔴 本地也要拿到新图（2026-11-30 用户实锤：AI 编排写进的值没生效）。
+      //
+      // 旧代码在这里 `currentCard = messagesRef.current.find(...)` 重新读 ref —— 但
+      // setMessages 是**异步**的，此刻 messagesRef.current 仍是旧对象，读到的是
+      // 写入前的 capturedGraph。下面提交用的正是这份旧图 ⇒ AI 的计划写了却没用上，
+      // 出图还是原提示词。直接就地换成本地新对象，不依赖 state 何时落地。
+      currentCard = {
+        ...currentCard,
+        workflow: {
+          ...workflow,
+          capturedGraph: bound.graph,
+          promptSourceMessageId: sourceMessageId,
+        },
+      };
+    }
+    if (!currentCard?.workflow) {
+      pushBot("目标工作流卡已不存在，请重新选择。");
+      return;
+    }
+    const wf = currentCard.workflow;
     if (!wf.capturedGraph) {
       pushBot("没抓到画布内容，请重新点「选择完毕」。");
       return;
@@ -940,7 +1049,8 @@ export function useChatSession(deps: ChatSessionDeps) {
     } catch { comfyUp = false; }
     if (!comfyUp) {
       if (settings.comfyuiPath) {
-        pushBot("ComfyUI 未启动，正在尝试自动拉起，请稍候 20~40 秒后重试 /s …");
+        // 进度通知：正在自动拉起，几十秒后就有结果，不必占上下文
+        notify("ComfyUI 未启动，正在尝试自动拉起，请稍候 20~40 秒后重试 /s …");
         startComfy(
           settings.comfyuiPath, settings.comfyuiUrl, settings.comfyuiPython,
         ).catch(() => {});
@@ -952,9 +1062,23 @@ export function useChatSession(deps: ChatSessionDeps) {
     try {
       setUploadingWf(true);  // 点击后立即反馈：上传/提交阶段
       const r = await submitGraph(wf.capturedGraph, settings.comfyuiUrl);
+      // 🔴 没有 prompt_id 就等于没提交（2026-11-30 用户实锤）。
+      //
+      // 旧代码不看返回值直接推「已提交到 ComfyUI 生成（prompt_id: undefined）」，
+      // 用户去 ComfyUI 查队列却什么都没有 —— 任务压根没被接收。
+      // 后端现已对空 prompt_id 抛错；这里再兜一道，防止旧后端或异常路径漏过，
+      // 让"说成功其实没成功"这类最难排查的问题不可能再出现。
+      if (!r?.prompt_id) {
+        pushBot(
+          "提交没有成功：ComfyUI 没有返回任务号（prompt_id），任务未被真正接收。"
+          + "请确认 ComfyUI 正常运行后重新点「选择完毕」再输入 /s。",
+        );
+        return;
+      }
       // 用 Toast 提示，不阻塞对话
       const queueHint = wfRunning ? "（已加入 ComfyUI 队列，前序任务完成后自动执行）" : "";
-      pushBot(`已提交到 ComfyUI 生成（prompt_id: ${r.prompt_id}，${r.node_count} 个节点），正在运转工作流…${queueHint}`);
+      // 纯状态通知（提交成功/已入队）：不占对话上下文
+      notify(`已提交到 ComfyUI 生成（prompt_id: ${r.prompt_id}，${r.node_count} 个节点），正在运转工作流…${queueHint}`);
       const outputNodeIds = tpl?.primary_output_node_id ? [tpl.primary_output_node_id] : [];
       // 真实提示词从画布工作流图提取（采样器 positive 链上的 CLIPTextEncode 文本），
       // 不再用模板名当提示词——模板名/主模型/LoRA 是元数据，不塞进 prompt 字段。
@@ -977,6 +1101,8 @@ export function useChatSession(deps: ChatSessionDeps) {
       setUploadingWf(false);  // 上传/提交结束（无论成败）；pollResult 已置 wfRunning
     }
   };
+  // 绑定 latest-ref：编排 hook（声明在上方）通过它触发"写完即提交"。
+  runWorkflowRef.current = (cardId?: string) => { void runWorkflow(cardId); };
 
   // 进入仓库/切回时恢复「进行中的生图任务」（T2.2-B2 外移 → lib/useWorkflowResume.ts）：
   // resumedRef 与 effect 体逐字随体迁入，闭包符号以同名 deps 注入；依赖数组 `[threadId]` 不变（重订阅时机＝行为面）。
@@ -991,6 +1117,14 @@ export function useChatSession(deps: ChatSessionDeps) {
     const text = content.text.trim();
     if (!text && content.images.length === 0 && !content.maskedImage && !(content.attachments || []).length) return;
     atBottomRef.current = true;  // 用户主动发送时强制跟随到底
+    const command = normCmd(text);
+    const isWorkflowCommand = command === "/a" || command.startsWith("/a ")
+      || command === "/w" || command.startsWith("/w ") || command === "/s"
+      || isWorkflowRunRequest(text);
+    if (isWorkflowCommand) {
+      dispatchSend(content);
+      return;
+    }
     if (agentBusyRef.current || blocksDialogueSubmission(gen) || queued.length > 0) {
       enqueue(content);
       return;
@@ -1007,9 +1141,10 @@ export function useChatSession(deps: ChatSessionDeps) {
       pickByName(text.slice(3).trim());
       return true;
     }
-    if (text === "/s") {
-      setMessages((m) => [...m, { id: crypto.randomUUID(), role: "user", text: raw }]);
-      runWorkflow();
+    if (text === "/s" || isWorkflowRunRequest(raw)) {
+      const commandId = crypto.randomUUID();
+      setMessages((m) => [...m, { id: commandId, role: "user", text: raw }]);
+      void runWorkflow(undefined, text !== "/s", commandId);
       return true;
     }
     return false;
@@ -1049,10 +1184,15 @@ export function useChatSession(deps: ChatSessionDeps) {
       planWorkflowOps(card, scene, { ...content, text: scene }, true);  // force 编排
       return;
     }
-    // 智能路由：有可编排工作流卡时先让 AI 判断是否编排意图，否则转对话
+    // 已选工作流时，明确的提示词编写/编译必须进入节点编排，不能被意图判定退回聊天。
     const orchCard = findWorkflowCardByName("");
     if (orchCard && orchCard.card) {
-      planWorkflowOps(orchCard.card, raw, content, false);  // force=false：带意图判定
+      planWorkflowOps(orchCard.card, raw, content, isWorkflowPromptRequest(raw));
+      return;
+    }
+    if (orchCard?.matchedName === "__unconfigured__" && isWorkflowPromptRequest(raw)) {
+      setMessages((m) => [...m, { id: crypto.randomUUID(), role: "user", text: raw, parts: content.parts }]);
+      pushBot("最新选择的工作流还没配置可替换的输入节点，无法写入编译后的提示词。请先到工作流模板选择输入节点。");
       return;
     }
     // 其余一律交给多 Agent（Supervisor 编排，复用同一生命周期）
@@ -1087,16 +1227,14 @@ export function useChatSession(deps: ChatSessionDeps) {
   };
   // APPEND5_HERE
 
-  // 同步应用一个流事件到 ref + state：此前只用 setMessages 函数式更新，messagesRef 要等
-  // 下一次 render 才同步。illustrate_request 之后 submitIllustration 立即用 messagesRef
-  // 保存快照去认领，旧 ref 里没有刚插入的槽 → 覆盖服务端按 offset 建好的槽 → 兜底在
-  // 末尾重建（2026-09-01 用户实锤：图总在末尾）。这里强制同步，杜绝该竞态。
+  // 同步应用一个流事件：从 ref 算平值再交给属主（属主负责推进 ref）。ref 必须即时可见——
+  // illustrate_request 之后 submitIllustration 立刻用 messagesRef 保存快照去认领，旧 ref 里
+  // 没有刚插入的槽 → 覆盖服务端按 offset 建好的槽 → 兜底在末尾重建（2026-09-01 用户实锤：
+  // 图总在末尾）。第 137 刀：ref 同步收归 useMessagesState，平值与函数式更新不再互相抹掉。
   const applyStreamEvent = (
     botId: string, event: ChatStreamEvent, placement?: SlotPlacement,
   ) => {
-    const next = reduceChatStreamEvent(messagesRef.current, botId, event, placement);
-    messagesRef.current = next;
-    setMessages(next);
+    setMessages(reduceChatStreamEvent(messagesRef.current, botId, event, placement));
   };
 
   const handleAgentStreamEvent = (botId: string, event: ChatStreamEvent) => {
@@ -1115,6 +1253,24 @@ export function useChatSession(deps: ChatSessionDeps) {
       // 模式（选了首尾帧但没配视频模板）事件里不带 `video_mode`，reducer 自己猜不出来。
       const firstlast = resolveVideoMode(mediaPreset, event.videoMode) === "firstlast";
       applyStreamEvent(botId, { ...event, id: slotId }, firstlast ? { firstlast } : undefined);
+      // T13-TEMP（2026-11-24）：云端视频通道只提交单图 ⇒ move 镜的尾帧语义在云端退化。
+      // 同一分镜序列聚合为**一条**提示（一次 round 最多 emit 一次，绝不逐镜刷屏）。
+      // 云端通道支持双帧（provider role/type 结构化参数落地）后，删除本段与 cloudVideoNotice.ts。
+      const resolvedVideoMode = resolveVideoMode(mediaPreset, event.videoMode);
+      const cloudMoveNotice = noteCloudMoveShot(cloudMoveRounds.current, {
+        roundKey: event.shotSequenceId ? `${botId}:${event.shotSequenceId}` : "",
+        shotIndex: event.shotIndex,
+        shotTotal: event.shotTotal,
+        incomingShotType: event.incomingShotType,
+        hasTransitionPrompt: !!event.transitionVideoPrompt,
+        channel: event.videoChannel,
+        videoMode: resolvedVideoMode,
+        // 没配视频模板时视频根本不会提交（只会失败），提示「已按首帧提交」就是撒谎。
+        videoTemplateConfigured: resolveVideoTemplateChoice(
+          mediaPreset, resolvedVideoMode, event.videoPrompt || "",
+        ),
+      });
+      if (cloudMoveNotice) emitCloudVideoNotice(cloudMoveNotice);
       const illustrationSubmit: IllustrationSubmit = {
         prompt: event.prompt, motion: event.motion, actors: event.actors,
         messageId: botId, slotId, sceneSpec: event.sceneSpec, turnId: event.turnId,
@@ -1138,6 +1294,16 @@ export function useChatSession(deps: ChatSessionDeps) {
         imageKey: event.imageKey,
         incomingShotIndex: event.incomingShotIndex,
         incomingShotType: event.incomingShotType,
+        // 第 134 刀：通道随快照落盘 ⇒「重新生成」仍走用户选的那条通道
+        imageChannel: event.imageChannel,
+        videoChannel: event.videoChannel,
+        shotReferenceForm: event.shotReferenceForm,
+        shotReferenceFormSource: event.shotReferenceFormSource,
+        shotSceneReference: event.shotSceneReference,
+        shotImageReferences: event.shotImageReferences,
+        shotCharacterReferences: event.shotCharacterReferences,
+        shotCharacterRefs: event.shotCharacterRefs,
+        shotMissingCharacterRefs: event.shotMissingCharacterRefs,
       };
       void submitIllustration(illustrationSubmit).catch((error) => {
         // 提交链上任何未被 failSlot 覆盖的异常都落到失败槽（可重新生成），
@@ -1381,7 +1547,14 @@ export function useChatSession(deps: ChatSessionDeps) {
       messages, setMessages, templates, chat,
       comfyuiUrl: settings.comfyuiUrl, imageStyle: "",
       styleTemplate: promptTemplateInstructions(settings.promptTemplateId || "", promptTemplates),
-      repoId: threadId, pushBot, runFreeText,
+      repoId: threadId,
+      // 后台编排需要会话 id：结果写回快照后，切页面回来才能恢复计划卡。
+      // home 草稿区没有持久会话，留空让其走同步路径。
+      threadId: threadId === "home" ? "" : threadId,
+      pushBot, onNotify, runFreeText,
+      // AI 编排写完参数就直接提交出图（2026-11-30 用户拍板：默认不要求手动 /s）。
+      // 用 latest-ref 包一层：runWorkflow 是后声明的 const，直接传会在初始化时读到 TDZ。
+      runWorkflowNow: (cardId: string) => runWorkflowRef.current(cardId),
     });
 
   // /find：联网找灵感 → 灵感卡（显式指令路径，不走 agent）
@@ -1428,7 +1601,8 @@ export function useChatSession(deps: ChatSessionDeps) {
     // 409「该对话已有生成任务正在运行」。这里等准入真正释放再解禁发送键（A 方案）。
     const released = await waitForAgentRelease(threadId);
     if (!released) {
-      pushBot("后端仍在收尾生成任务，请稍等几秒再发消息");
+      // 瞬态提醒：说完几秒就过期，不该在对话里留一条
+      notify("后端仍在收尾生成任务，请稍等几秒再发消息");
     }
   };
 
@@ -1688,6 +1862,10 @@ export function useChatSession(deps: ChatSessionDeps) {
   const deleteMessage = (id: string) => {
     // M1 记忆封口：被删 AI 楼层的派生记忆按回合级联封口（等效记忆清除，失败不阻断删除）
     const removed = messagesRef.current.find((m) => m.id === id);
+    // 编排计划卡/占位：注销后台任务对照并立墓碑，否则任务跑完会把刚删的卡回填复活。
+    if (removed && (removed.portsPlan || removed.text === WORKFLOW_PLANNING_PLACEHOLDER)) {
+      markPlanDeleted(id);
+    }
     if (removed && agentBusyRef.current && sealTurnsOf([removed]).length > 0
         && !window.confirm("生成任务进行中：现在删除无法立即封口该楼层的记忆（后台任务收尾可能把旧结果写回）。确定继续？")) {
       return;
@@ -1716,7 +1894,13 @@ export function useChatSession(deps: ChatSessionDeps) {
     // 成片槽不是插画提交：只重跑拼接（分镜仍须全 ready，重拼前不清分镜）。
     if (found?.merged) return void retryShotMerge(messageId);
     const snapshot = found?.retryArgs as IllustrationSubmit | undefined;
-    if (!found || !snapshot) return;
+    if (!found) return;
+    if (!snapshot) {
+      // 存量旧快照可能只留下 failed 状态而没有重试参数（2026-11-23 用户实锤：
+      // 「编辑提示词」消失、点「重新生成」毫无反应）。不再静默吞掉，给出可执行提示。
+      window.alert("这条失败槽缺少重试参数（旧版本试跑留下的），无法原样重跑。请关闭试跑后重新生成整轮。");
+      return;
+    }
     // 重试即时反馈：槽位先回 pending（重试要走帧编译+提交，秒级无反馈会被当成「点了没反应」）；
     // 再次失败时 failSlot 会带新错误与原快照，重新变回 failed+按钮。
     setMessages((current) => resetMediaSlotForRetry(current, messageId, slotId));

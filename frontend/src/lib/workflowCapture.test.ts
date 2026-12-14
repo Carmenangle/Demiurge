@@ -62,6 +62,52 @@ describe("workflow capture transaction", () => {
     expect(browser.frame.remove).toHaveBeenCalledOnce();
   });
 
+  it("reuses a warmed frame without creating another ComfyUI page", async () => {
+    const browser = fakeBrowser();
+    const append = vi.spyOn(document.body, "appendChild");
+    const result = captureWorkflowApiPrompt({
+      workflow: { nodes: [{ id: 1 }] }, comfyUrl: ORIGIN, frameWindow: browser.frameWindow,
+    });
+    expect(append).not.toHaveBeenCalled();
+    expect(browser.posts[browser.posts.length - 1]?.message).toMatchObject({
+      type: "load", payload: { exposedIds: [] },
+    });
+    browser.dispatch("loaded");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(browser.posts[browser.posts.length - 1]?.message.type).toBe("request_api_prompt");
+    browser.dispatch("api_prompt", { ok: true, output: { "1": {} }, workflow: { nodes: [{ id: 1 }] } });
+    await expect(result).resolves.toMatchObject({ prompt: { "1": {} } });
+    expect(browser.frame.remove).not.toHaveBeenCalled();
+  });
+
+  it("reuses the live shared canvas without reloading or losing widget edits", async () => {
+    const browser = fakeBrowser();
+    const result = captureWorkflowApiPrompt({
+      workflow: { nodes: [{ id: 1 }] }, comfyUrl: ORIGIN,
+      frameWindow: browser.frameWindow, reuseFrame: true,
+    });
+    expect(browser.posts).toHaveLength(1);
+    expect(browser.posts[0]?.message.type).toBe("request_api_prompt");
+    expect(browser.posts.some(({ message }) => message.type === "load")).toBe(false);
+    browser.dispatch("api_prompt", { ok: true, output: { "1": {} }, workflow: { nodes: [{ id: 1 }] } });
+    await expect(result).resolves.toMatchObject({ prompt: { "1": {} } });
+  });
+
+  it("applies AI ops directly to the live shared canvas without reloading it", async () => {
+    const browser = fakeBrowser();
+    const result = captureWorkflowApiPrompt({
+      workflow: { nodes: [{ id: 1 }] }, comfyUrl: ORIGIN, ops: [{ node_id: "1" }],
+      frameWindow: browser.frameWindow, reuseFrame: true,
+    });
+    expect(browser.posts[0]?.message.type).toBe("apply_ops");
+    expect(browser.posts.some(({ message }) => message.type === "load")).toBe(false);
+    browser.dispatch("ops_applied", { results: [{ ok: true }] });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(browser.posts[browser.posts.length - 1]?.message.type).toBe("request_api_prompt");
+    browser.dispatch("api_prompt", { ok: true, output: { "1": {} }, workflow: { nodes: [{ id: 1 }] } });
+    await expect(result).resolves.toMatchObject({ prompt: { "1": {} } });
+  });
+
   it("retries native capture and finishes with a null prompt", async () => {
     const browser = fakeBrowser();
     const result = captureWorkflowApiPrompt({ workflow: { nodes: [] }, comfyUrl: ORIGIN });

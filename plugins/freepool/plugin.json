@@ -1,0 +1,489 @@
+{
+  "id": "freepool",
+  "label": "FreePool 账号池",
+  "version": "0.3.0",
+  "api_version": 1,
+  "description": "自带号池的独立进程网关：多渠道多账号轮换、失败自动降级，对外暴露 OpenAI 兼容接口。登录通道按适配器扩展（内置 CodeArts 浏览器登录）。",
+  "permissions": [
+    "needs_model:chat",
+    "provider:freepool",
+    "view:freepool.panel"
+  ],
+  "contributions": [
+    {
+      "kind": "provider_endpoint",
+      "id": "freepool",
+      "base_url": "http://127.0.0.1:18326/v1",
+      "auth": "user_state",
+      "models_ref": "freepool:list_models",
+      "health_ref": "freepool:health",
+      "command": "serve.py",
+      "args": [
+        "--port",
+        "18326"
+      ],
+      "ready_url": "http://127.0.0.1:18326/ready",
+      "channels_url": "http://127.0.0.1:18326",
+      "channels_format": "simple"
+    },
+    {
+      "kind": "view",
+      "view_key": "freepool.panel",
+      "entry": "freepool.panel",
+      "nav": {
+        "section": "freepool",
+        "label": "账号池",
+        "order": 55
+      },
+      "data_sources": {
+        "pool": {
+          "url": "http://127.0.0.1:18326/admin/panel-data"
+        }
+      },
+      "panels": [
+        {
+          "id": "pool",
+          "title": "账号池",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "账号总数",
+                  "value_from": "pool.summary.accounts",
+                  "hint": "全部已配置"
+                },
+                {
+                  "label": "可用",
+                  "value_from": "pool.summary.usable",
+                  "hint": "当前可接请求"
+                },
+                {
+                  "label": "渠道",
+                  "value_from": "pool.summary.channels",
+                  "hint": "已接入"
+                },
+                {
+                  "label": "模型",
+                  "value_from": "pool.summary.models",
+                  "hint": "上游提供",
+                  "tone": "ok"
+                }
+              ]
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "start",
+                  "action": "gateway.start"
+                },
+                {
+                  "id": "status",
+                  "action": "gateway.status"
+                },
+                {
+                  "id": "stop",
+                  "action": "gateway.stop",
+                  "tone": "muted"
+                }
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "list",
+              "from": "pool.channel_groups"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "hint",
+              "text": "各渠道的模型（点「模型」页可批量启用/停用）："
+            },
+            {
+              "type": "list",
+              "from": "pool.channel_model_groups"
+            },
+            {
+              "type": "hint",
+              "text": "账号在各渠道的登录页里建。没有账号时这里是空的——先去「登录通道」看哪些渠道能登。"
+            }
+          ]
+        },
+        {
+          "id": "channels",
+          "title": "登录通道",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "渠道总数",
+                  "value_from": "pool.summary.catalog_size",
+                  "hint": "内置清单"
+                },
+                {
+                  "label": "已登录",
+                  "value_from": "pool.summary.channels",
+                  "hint": "至少一个号"
+                },
+                {
+                  "label": "未登录",
+                  "value_from": "pool.summary.unlogged",
+                  "hint": "可去登录"
+                }
+              ]
+            },
+            {
+              "type": "hint",
+              "text": "按登录方式分组：浏览器扫码 / 粘贴凭据 / API Key / OAuth。国际版与国内版分开列。"
+            },
+            {
+              "type": "list",
+              "from": "pool.login_channels"
+            }
+          ]
+        },
+        {
+          "id": "aggregate",
+          "title": "聚合渠道",
+          "widgets": [
+            {
+              "type": "hint",
+              "text": "聚合 provider 指**第三方 API 直连**（Anthropic / 阿里云 / 百度 / 字节…），与账号池里的「登录得到的渠道」是两套体系。"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "本插件聚合数",
+                  "value": "0",
+                  "hint": "不做聚合"
+                },
+                {
+                  "label": "号池渠道",
+                  "value_from": "pool.summary.catalog_size",
+                  "hint": "走登录"
+                },
+                {
+                  "label": "已接入",
+                  "value_from": "pool.summary.channels",
+                  "hint": "有账号"
+                }
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "hint",
+              "text": "**为什么这里不做聚合**：聚合需要各家 API 的协议适配与密钥托管，属于 Demiurge 模型卡（设置 → 模型）的职责。本插件只做「登录 → 号池 → 网关」这一段。"
+            },
+            {
+              "type": "hint",
+              "text": "要接第三方 API：设置 → 模型 → 添加对话模型 → 填 base_url 与 key 即可，不必经过本插件。"
+            }
+          ]
+        },
+        {
+          "id": "dashboard",
+          "title": "数据看板",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "成功请求",
+                  "value_from": "pool.summary.requests_ok"
+                },
+                {
+                  "label": "失败请求",
+                  "value_from": "pool.summary.requests_failed"
+                },
+                {
+                  "label": "账号数",
+                  "value_from": "pool.summary.accounts"
+                },
+                {
+                  "label": "可用模型",
+                  "value_from": "pool.summary.ready_models"
+                }
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "cards",
+              "from": "pool.account_cards"
+            }
+          ]
+        },
+        {
+          "id": "routing",
+          "title": "路由",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "可路由模型",
+                  "value_from": "pool.summary.ready_models",
+                  "hint": "当前可调用"
+                },
+                {
+                  "label": "已声明",
+                  "value_from": "pool.summary.declared_models",
+                  "hint": "显式指定"
+                }
+              ]
+            },
+            {
+              "type": "hint",
+              "text": "路由规则：优先级 → 最久未用 → 失败按类型冷却（429 短、5xx 中、401 长）。没有可用账号时回 503 并说明原因。"
+            },
+            {
+              "type": "list",
+              "from": "pool.routing_groups"
+            }
+          ]
+        },
+        {
+          "id": "gateway",
+          "title": "网关",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "地址",
+                  "value": "127.0.0.1:18326",
+                  "hint": "仅本机"
+                },
+                {
+                  "label": "成功请求",
+                  "value_from": "pool.summary.requests_ok"
+                },
+                {
+                  "label": "失败请求",
+                  "value_from": "pool.summary.requests_failed"
+                }
+              ]
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "health",
+                  "action": "gateway.health"
+                },
+                {
+                  "id": "models",
+                  "action": "gateway.models"
+                }
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "code",
+              "text": "{\n  \"baseURL\": \"http://127.0.0.1:18326/v1\",\n  \"apiKey\": \"<在插件启动日志里找 网关 key>\",\n  \"model\": \"<探测到的模型 id>\"\n}"
+            }
+          ]
+        },
+        {
+          "id": "backup",
+          "title": "备份",
+          "widgets": [
+            {
+              "type": "hint",
+              "text": "号池数据存在插件自己的 data/state.json（含凭据，权限已收紧到当前用户）。备份 = 复制这个文件；恢复 = 停插件、替换文件、再启动。"
+            },
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "账号数",
+                  "value_from": "pool.summary.accounts"
+                },
+                {
+                  "label": "模型数",
+                  "value_from": "pool.summary.models"
+                }
+              ]
+            },
+            {
+              "type": "code",
+              "text": "插件数据目录：\n  <DATA_DIR>/plugins/freepool/data/state.json\n\n备份：\n  copy state.json state.backup.json\n\n恢复：\n  停插件 → copy state.backup.json state.json → 启插件"
+            },
+            {
+              "type": "hint",
+              "text": "**与 XD Pool 互通**：本号池与 DSH 的 `.xdpool` 是**两份独立数据**，点下面的按钮才同步。默认「双向」：把对端没见过的号导进来，也把本端改过的凭据写回去。"
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "xdpool.both",
+                  "action": "xdpool.sync",
+                  "label": "双向同步",
+                  "tone": "primary"
+                },
+                {
+                  "id": "xdpool.import",
+                  "action": "xdpool.import",
+                  "label": "只导入",
+                  "tone": "muted"
+                },
+                {
+                  "id": "xdpool.export",
+                  "action": "xdpool.export",
+                  "label": "只导出",
+                  "tone": "muted"
+                }
+              ]
+            },
+            {
+              "type": "hint",
+              "text": "⚠️ **同步不会删除账号**：合并是「按 id 取并集」。在任一端删掉的号，另一端仍会保留 —— 这是为了避免误删你在别处登录的账号。要清干净请两边各删一次。"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "hint",
+              "text": "**从 DSH 凭据库导入**：xdpool 的**完整**号池凭据在 `<DSH_HOME>/.credentials.yaml`，不在 `.xdpool/accounts.json`（那份只有 4 条，是旧产物）。**CodeArts 的号只存在于前者** —— 这就是之前看不到它的原因。"
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "cred.preview",
+                  "action": "credentials.preview",
+                  "label": "查看可导入",
+                  "tone": "muted"
+                },
+                {
+                  "id": "cred.import",
+                  "action": "credentials.import",
+                  "label": "导入凭据",
+                  "tone": "primary"
+                }
+              ]
+            },
+            {
+              "type": "hint",
+              "text": "先点「查看可导入」看有哪些号，再点「导入凭据」执行。已存在的账号会自动跳过，不会覆盖你手动配的号。对端文件**只读不写**，不会破坏 xdpool。"
+            }
+          ]
+        },
+        {
+          "id": "quota",
+          "title": "额度与凭据",
+          "widgets": [
+            {
+              "type": "hint",
+              "text": "三件事分开做，别混在一起：\n· **刷新额度**：向上游查每个号还剩多少（会消耗极少量额度；不改凭据）\n· **一键领取全部**：领每日/一次性额度（有的渠道今天已领会跳过，那是正常状态）\n· **刷新凭证**：用 `refresh_token` 换新凭据（**不需要重新登录**）"
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "quota.refresh",
+                  "action": "quota.refresh",
+                  "label": "刷新额度"
+                },
+                {
+                  "id": "quota.claim",
+                  "action": "quota.claim",
+                  "label": "一键领取全部"
+                },
+                {
+                  "id": "credentials.refresh",
+                  "action": "credentials.refresh",
+                  "label": "刷新凭证"
+                }
+              ]
+            },
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "账号数",
+                  "value_from": "pool.summary.accounts"
+                },
+                {
+                  "label": "已过期凭据",
+                  "value_from": "pool.summary.expired_credentials",
+                  "hint": "可续期的点「刷新凭证」"
+                }
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "hint",
+              "text": "⚠️ **续期 ≠ 重新登录**。只有 `refresh_token` 也失效时才需要重登，账号行会直接写明原因。\n⚠️ 额度数字是**查询时刻**的快照，不代表实时计费；不同模型的倍率消耗不会自动反映在余额里。"
+            }
+          ]
+        },
+        {
+          "id": "models",
+          "title": "模型",
+          "widgets": [
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "label": "模型总数",
+                  "value_from": "pool.summary.models",
+                  "hint": "上游提供"
+                },
+                {
+                  "label": "已声明",
+                  "value_from": "pool.summary.declared_models",
+                  "hint": "可路由"
+                },
+                {
+                  "label": "可调用",
+                  "value_from": "pool.summary.ready_models",
+                  "hint": "当前可用"
+                }
+              ]
+            },
+            {
+              "type": "actions",
+              "items": [
+                {
+                  "id": "refresh",
+                  "action": "gateway.refresh_models"
+                },
+                {
+                  "id": "models",
+                  "action": "gateway.models"
+                },
+                {
+                  "id": "probe",
+                  "label": "探测可用性",
+                  "action": "gateway.probe_models"
+                }
+              ]
+            },
+            {
+              "type": "cards",
+              "from": "pool.model_card_groups"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

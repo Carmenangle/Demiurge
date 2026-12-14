@@ -9,6 +9,9 @@ import {
 import { useSettings, activeChatModel, resolvedEmbedModel, activeLiquidGlassWallpaper } from "./stores/settings";
 import { overlayIdsOf, stripOverlaySegments, useOverlayRoute } from "./lib/overlayRoute";
 import { liquidGlassCssVars, nextLiquidGlassWallpaper } from "./lib/liquidGlass";
+import { usePluginEnabled } from "./lib/usePluginEnabled";
+import { usePluginGatewaySync } from "./lib/usePluginGatewaySync";
+import { LIQUID_GLASS_PLUGIN_ID } from "./lib/themePlugins";
 import { LiquidGlassBackdrop } from "./components/LiquidGlassBackdrop";
 import { watchMobileKeyboard } from "./lib/mobileViewport";
 import { useRepos, type Repo } from "./stores/repos";
@@ -19,7 +22,7 @@ import {
 import { getUserState } from "./api/userState";
 import { pushSelection } from "./lib/userStateSync";
 import { Lightbox } from "./components/Lightbox";
-import { RagToast } from "./components/RagToast";
+import { CloudVideoToast, RagToast } from "./components/RagToast";
 import { ComfyStatusMonitor } from "./components/ComfyStatusMonitor";
 import { MobileOnlineWatch } from "./components/MobileOnlineWatch";
 import { ConfirmModal, PromptModal, AlertModal } from "./components/Modal";
@@ -27,12 +30,15 @@ import { RegexModal } from "./components/RegexModal";
 import { PresetModal } from "./components/PresetModal";
 import { BindRepoModal } from "./components/BindRepoModal";
 import { fetchAgentRunning, listGenerations } from "./api/ai";
+import { type Generation } from "./api/ai/rag";
 import { deleteRepoFolder } from "./api/userState";
 import { AppBody } from "./AppBody";
 import { WORKS_ROOT_UNCONFIGURED_EVENT } from "./api/client";
 import { recentWorks as selectRecentWorks } from "./lib/repoPresentation";
 import { MOBILE_PROFILE } from "./lib/mobileProfile";
+import { setUiLang, useT } from "./lib/i18n";
 import { hasPendingComfyGeneration, hasServerPendingComfyGeneration } from "./lib/comfyBackgroundActivity";
+import { installInternalAssetDragStamp } from "./lib/internalAssetDrag";
 import {
   folderRemovalFailures, repoDeletionBlockReason, type FolderRemoval,
 } from "./lib/repoDeletionGuard";
@@ -48,7 +54,19 @@ const LiquidGlassDock = lazy(() => import("./components/LiquidGlassDock").then((
 export function App() {
   const settingsStore = useSettings();
   const { settings } = settingsStore;
+  const { t } = useT();
   const lg = settings.liquidGlass;
+  // 深空液态玻璃由插件提供（2026-12-01）：插件没启用时主题与挂件都不出现。
+  const liquidGlassPlugin = usePluginEnabled(LIQUID_GLASS_PLUGIN_ID);
+  const liquidGlassOn = settings.theme === 'liquid-glass' && liquidGlassPlugin;
+  // 号池等插件网关自动同步进对话模型（2026-12-01 用户要求「自动出现在对话模型里」）。
+  // 放应用级而不是设置页：用户不开设置页也要能在对话框直接选到号池模型。
+  usePluginGatewaySync(settings.chatModels, settingsStore.update);
+
+  // 界面语言：设置真源 → i18n 运行时镜像（useT 订阅的模块状态）。
+  useEffect(() => {
+    setUiLang(settings.uiLang ?? "zh");
+  }, [settings.uiLang]);
 
   // 液态玻璃的配色/透明度全部落到 CSS 变量；属性开关控制设置窗口与侧栏玻璃。
   useEffect(() => {
@@ -68,7 +86,7 @@ export function App() {
   const updateLgRef = useRef(settingsStore.updateLiquidGlass);
   updateLgRef.current = settingsStore.updateLiquidGlass;
   useEffect(() => {
-    if (settings.theme !== "liquid-glass" || !lg.rotationEnabled || lg.wallpapers.length < 2) return;
+    if (settings.theme !== "liquid-glass" || !liquidGlassPlugin || !lg.rotationEnabled || lg.wallpapers.length < 2) return;
     // 用户主动关闭壁纸（activeId 为空）时不轮换，避免「关了又自己回来」。
     if (!lg.activeWallpaperId) return;
     const timer = window.setInterval(() => {
@@ -156,6 +174,8 @@ export function App() {
 
   // 资产·作品 钻入时的浏览态（大仓库→小仓库两级），与顶部选择器解耦
   const [browseRepoId, setBrowseRepoId] = useState<string | null>(null);
+  // 首页资产卡深链焦点（2026-11-18）：一次性；AssetsView 消费（落组/作品 scope + 开详情弹窗）后清空
+  const [assetFocus, setAssetFocus] = useState<Generation | null>(null);
   // 仓库增删改弹窗
   const [creating, setCreating] = useState(false);
   const [creatingSubFor, setCreatingSubFor] = useState<string | null>(null);
@@ -185,7 +205,7 @@ export function App() {
   // 把有效绑定（自身缺则继承父仓库）合并进传给对话的 repo，下游读 repo.cardName 等即拿解析值；id 不变不影响 threadId。
   const activeWork = activeWorkRaw ? { ...activeWorkRaw, ...resolveBinding(activeWorkRaw) } : null;
   const selectedRepo = repoId ? topRepos.find((repo) => repo.id === repoId) ?? null : null;
-  const recentWorks = selectRecentWorks(repos, 5);
+  const recentWorks = selectRecentWorks(repos);   // 上限在 repoPresentation（10）
 
   const selectRepo = (id: string | null) => {
     setRepoId(id);
@@ -259,11 +279,16 @@ export function App() {
   useEffect(() => {
     const onUnconfigured = (e: Event) => {
       const message = (e as CustomEvent<{ message?: string }>).detail?.message || "";
-      setWorksRootAlert(message || "尚未配置「仓库文件夹」，请先在设置里填写后再试。");
+      setWorksRootAlert(message || t("尚未配置「仓库文件夹」，请先在设置里填写后再试。"));
     };
     window.addEventListener(WORKS_ROOT_UNCONFIGURED_EVENT, onUnconfigured);
     return () => window.removeEventListener(WORKS_ROOT_UNCONFIGURED_EVENT, onUnconfigured);
   }, []);
+
+  // 库内图片原生拖拽盖章(2026-11-18):dragstart 捕获阶段给 local-view 图加内部标记,
+  // 让资产库整页投放区能认出「自家图」拒收(否则 WebView2 为图片拖拽合成的 File 会被
+  // 当外部文件再导一遍 = 自己导入自己);拖到资源管理器照常复制。协议见 lib/internalAssetDrag.ts。
+  useEffect(() => installInternalAssetDragStamp(), []);
 
   const goMode = (m: WorkMode) => {
     setWorkMode(m);
@@ -360,17 +385,29 @@ export function App() {
     window.location.hash = `#/system/${subView}`;
   };
 
+  /** 资产详情深链（首页资产卡 / 后台活动反推 job 共用，2026-11-19）：先置一次性焦点再切区——
+   *  AssetsView 挂载即落组/作品 scope 并开详情弹窗；hash 与 onGoSection 同链路，返回键可退回。 */
+  const openAssetDetail = (gen: Generation) => {
+    setAssetFocus(gen);
+    setSection("assets");
+    setSettingsOpen(false);
+    setSubView("generations");
+    setBrowseRepoId(null);
+    window.location.hash = "#/assets/generations";
+  };
+
   const drilledIn = section !== "home" && !settingsOpen;
   const currentModeLabel = WORK_MODES.find((m) => m.id === workMode)?.label ?? "";
 
   return (
     <div className="app">
       {/* 液态玻璃的全应用壁纸层；只在主题启用或设置页预览时挂载，避免其他主题后台解码视频。 */}
-      {(settings.theme === "liquid-glass" || settingsOpen) && (
+      {(liquidGlassOn || (settingsOpen && liquidGlassPlugin)) && (
         <LiquidGlassBackdrop lg={lg} wallpaper={activeLiquidGlassWallpaper(settings)} />
       )}
       <Lightbox />
       <RagToast />
+      <CloudVideoToast />
       <aside className="app-nav sidebar">
         {/* 固定品牌（模式下拉已合并：顶栏功能栏即全部功能；#/generate、#/code 旧 hash 仍兼容解析） */}
         <div className="mode-dropdown brand-only">
@@ -399,7 +436,7 @@ export function App() {
           className={`nav-item nav-settings ${settingsOpen ? "active" : ""}`}
           onClick={() => openSettings("")}
         >
-          ⚙ 设置
+          ⚙ {t("设置")}
         </button>
       </aside>
 
@@ -426,7 +463,7 @@ export function App() {
         {/* 手机端的对应物：横幅在手机上被隐藏，改为「断了才弹」的联机检测弹窗（PC 构建内部空转）。 */}
         <MobileOnlineWatch />
         <main className="app-body main">
-          <Suspense fallback={<div className="page-loading" role="status">正在载入…</div>}>
+          <Suspense fallback={<div className="page-loading" role="status">{t("正在载入…")}</div>}>
             <AppBody
             settingsOpen={settingsOpen}
             settingsSection={settingsSection}
@@ -437,6 +474,8 @@ export function App() {
             selectedRepo={selectedRepo}
             recentWorks={recentWorks}
             topRepos={topRepos}
+            repos={repos}
+            reposHydrated={reposHydrated}
             settingsStore={settingsStore}
             settings={settings}
             relocateOutputPath={relocateOutputPath}
@@ -462,6 +501,9 @@ export function App() {
               setBrowseRepoId(null);
               window.location.hash = `#/${section}/${subView}`;
             }}
+            onOpenHomeAsset={openAssetDetail}
+            assetFocus={assetFocus}
+            onConsumeAssetFocus={() => setAssetFocus(null)}
             onOpenPreset={() => setPresetOpen(true)}
             addCardWork={addCardWork}
             addBranch={addBranch}
@@ -476,15 +518,16 @@ export function App() {
             2026-10-28 用户定案：抽屉没有额外作用，还难看。 */}
         <div className="app-dock">
           <Suspense fallback={null}>
-            {settings.theme === "liquid-glass" && !settingsOpen && (
+            {liquidGlassOn && !settingsOpen && (
               <LiquidGlassDock lg={lg} update={settingsStore.updateLiquidGlass} />
             )}
-            <QuickToolsWidget onOpenFull={() => {
-              setSection("system");
-              setSubView("tools");
+            <QuickToolsWidget settings={settings} update={settingsStore.update} onOpenFull={() => {
+              // 多功能工具是独立一级项（2026-11-24），不再从系统管理钻入
+              setSection("tools");
+              setSubView("all");
               setSettingsOpen(false);
               setBrowseRepoId(null);
-              window.location.hash = "#/system/tools";
+              window.location.hash = "#/tools/all";
             }} />
             <SupportWidget
               chat={activeChatModel(settings)}
@@ -492,6 +535,7 @@ export function App() {
               repoId={workId || repoId || "home"}
               onOpenChat={openBackgroundChat}
               onOpenSettings={openSettingsSubview}
+              onOpenAsset={openAssetDetail}
             />
           </Suspense>
         </div>
@@ -499,12 +543,12 @@ export function App() {
 
       {worksRootAlert && (
         <AlertModal
-          title="尚未配置「仓库文件夹」"
+          title={t("尚未配置「仓库文件夹」")}
           message={worksRootAlert}
           actions={[
-            { label: "稍后再说", onClick: () => setWorksRootAlert(null) },
+            { label: t("稍后再说"), onClick: () => setWorksRootAlert(null) },
             {
-              label: "去配置",
+              label: t("去配置"),
               primary: true,
               onClick: () => {
                 // 直达「设置 → 路径与代理」；仓库文件夹为空时 PathsPanel 会自动定位并高亮该输入框
@@ -518,10 +562,10 @@ export function App() {
       )}
       {creating && (
         <PromptModal
-          title="新建仓库"
-          confirmText="创建"
+          title={t("新建仓库")}
+          confirmText={t("创建")}
           onConfirm={(name) => {
-            if (!addRepo(name)) { setNameErr("已有同名仓库，请换一个名字。"); return; }
+            if (!addRepo(name)) { setNameErr(t("已有同名仓库，请换一个名字。")); return; }
             setCreating(false);
           }}
           onCancel={() => setCreating(false)}
@@ -529,10 +573,10 @@ export function App() {
       )}
       {creatingSubFor && (
         <PromptModal
-          title="新建作品（小仓库）"
-          confirmText="创建"
+          title={t("新建作品（小仓库）")}
+          confirmText={t("创建")}
           onConfirm={(name) => {
-            if (!addRepo(name, creatingSubFor)) { setNameErr("该仓库下已有同名作品，请换一个名字。"); return; }
+            if (!addRepo(name, creatingSubFor)) { setNameErr(t("该仓库下已有同名作品，请换一个名字。")); return; }
             setCreatingSubFor(null);
           }}
           onCancel={() => setCreatingSubFor(null)}
@@ -540,11 +584,11 @@ export function App() {
       )}
       {renaming && (
         <PromptModal
-          title="重命名"
+          title={t("重命名")}
           defaultValue={renaming.name}
-          confirmText="保存"
+          confirmText={t("保存")}
           onConfirm={(name) => {
-            if (!renameRepo(renaming.id, name, setRenameAlert)) { setNameErr("同层级已有同名，请换一个名字。"); return; }
+            if (!renameRepo(renaming.id, name, setRenameAlert)) { setNameErr(t("同层级已有同名，请换一个名字。")); return; }
             setRenaming(null);
           }}
           onCancel={() => setRenaming(null)}
@@ -552,7 +596,7 @@ export function App() {
       )}
       {renameAlert && (
         <AlertModal
-          title="改名未生效"
+          title={t("改名未生效")}
           message={renameAlert}
           onClose={() => setRenameAlert(null)}
         />
@@ -571,9 +615,9 @@ export function App() {
       )}
       {deleting && (
         <ConfirmModal
-          title="删除仓库"
-          message={`确认删除「${deleting.name}」？此操作不可恢复。`}
-          confirmText="删除"
+          title={t("删除仓库")}
+          message={t("确认删除「{name}」？此操作不可恢复。", { name: deleting.name })}
+          confirmText={t("删除")}
           danger
           onConfirm={async () => {
             const target = deleting;
@@ -602,7 +646,7 @@ export function App() {
               }
               const failed = folderRemovalFailures(removals);
               if (failed.length) {
-                setDelBlocked(`作品文件夹没能删干净，仓库条目已保留，可稍后重试：${failed.join("；")}`);
+                setDelBlocked(t("作品文件夹没能删干净，仓库条目已保留，可稍后重试：{failed}", { failed: failed.join(t("；")) }));
                 return;
               }
             }
@@ -615,11 +659,11 @@ export function App() {
         />
       )}
       {delBlocked && (
-        <ConfirmModal title="无法删除仓库" message={delBlocked} confirmText="知道了"
+        <ConfirmModal title={t("无法删除仓库")} message={delBlocked} confirmText={t("知道了")}
           onConfirm={() => setDelBlocked(null)} onCancel={() => setDelBlocked(null)} />
       )}
       {nameErr && (
-        <ConfirmModal title="名字不可用" message={nameErr} confirmText="知道了"
+        <ConfirmModal title={t("名字不可用")} message={nameErr} confirmText={t("知道了")}
           onConfirm={() => setNameErr(null)} onCancel={() => setNameErr(null)} />
       )}
       {regexOpen && (
@@ -649,6 +693,7 @@ function ModeDropdown(props: {
   setOpen: (v: boolean) => void;
   onMode: (m: WorkMode) => void;
 }) {
+  const { t } = useT();
   return (
     <div className="mode-dropdown">
       <button type="button" className="mode-trigger" onClick={() => props.setOpen(!props.open)}>
@@ -659,8 +704,8 @@ function ModeDropdown(props: {
           {WORK_MODES.map((m) => (
             <li key={m.id}>
               <button type="button" onClick={() => props.onMode(m.id)}>
-                <span className="mode-name">{m.label}</span>
-                <span className="mode-hint">{m.hint}</span>
+                <span className="mode-name">{t(m.label)}</span>
+                <span className="mode-hint">{t(m.hint)}</span>
                 {m.id === props.workMode && <span className="check">✓</span>}
               </button>
             </li>
@@ -676,6 +721,7 @@ function SectionNav(props: {
   section: NavSection | null;
   onSection: (s: NavSection) => void;
 }) {
+  const { t } = useT();
   return (
     <nav className="nav-sections">
       {NAV_SECTIONS.map((s) => (
@@ -685,7 +731,7 @@ function SectionNav(props: {
           className={`nav-item ${s.id === props.section ? "active" : ""}`}
           onClick={() => props.onSection(s.id)}
         >
-          {s.id === "home" ? "创作平台" : s.label}
+          {s.id === "home" ? t("创作平台") : t(s.label)}
         </button>
       ))}
     </nav>
@@ -698,17 +744,18 @@ function DrillNav(props: {
   onBack: () => void;
   onPick: (id: string) => void;
 }) {
+  const { t } = useT();
   return (
     <nav className="nav-sections drill">
-      <button type="button" className="nav-item nav-back" onClick={props.onBack}>‹ 返回</button>
-      {SECTION_SUBNAV[props.section].map((item) => (
+      <button type="button" className="nav-item nav-back" onClick={props.onBack}>‹ {t("返回")}</button>
+      {(SECTION_SUBNAV[props.section] ?? []).map((item) => (
         <button
           key={item.id}
           type="button"
           className={`nav-item ${item.id === props.subView ? "active" : ""}`}
           onClick={() => props.onPick(item.id)}
         >
-          {item.label}
+          {t(item.label)}
         </button>
       ))}
     </nav>
@@ -733,52 +780,53 @@ function Topbar(props: {
   activePersonaId: string;
   onPickPersona: (id: string) => void;
 }) {
+  const { t } = useT();
   // topbar-settings：手机端整条隐藏（底栏「设置」已表明位置，这条标题白占 ~52px）
-  if (props.settingsOpen) return <header className="app-topbar topbar-settings"><span className="topbar-title">设置</span></header>;
+  if (props.settingsOpen) return <header className="app-topbar topbar-settings"><span className="topbar-title">{t("设置")}</span></header>;
   if (props.section === "home") {
     return (
       <header className="app-topbar topbar-home">
-        <span className="topbar-title">创作</span>
+        <span className="topbar-title">{t("创作")}</span>
         <label className="repo-picker">
-          仓库
+          {t("仓库")}
           <select value={props.repoId ?? ""} onChange={(e) => props.onRepo(e.target.value || null)}>
-            <option value="">（选仓库）</option>
+            <option value="">{t("（选仓库）")}</option>
             {props.repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
         </label>
         <label className="repo-picker">
-          作品
+          {t("作品")}
           <select value={props.workId ?? ""} onChange={(e) => props.onWork(e.target.value || null)} disabled={!props.repoId}>
-            <option value="">（选作品）</option>
+            <option value="">{t("（选作品）")}</option>
             {props.works.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
           </select>
         </label>
         {/* 用户角色切换（作品选择器右侧，仅剧情模式）：切当前扮演的「我是谁」，空=不注入（{{user}} 回退「我」） */}
         {props.workMode === "story" && (
           <label className="repo-picker">
-            我
-            <select value={props.activePersonaId} onChange={(e) => props.onPickPersona(e.target.value)} title="切换用户角色（填 {{user}}）">
-              <option value="">（默认：我）</option>
-              {props.personas.map((p) => <option key={p.id} value={p.id}>{p.name || "（未命名）"}</option>)}
+            {t("我")}
+            <select value={props.activePersonaId} onChange={(e) => props.onPickPersona(e.target.value)} title={t("切换用户角色（填 {{user}}）")}>
+              <option value="">{t("（默认：我）")}</option>
+              {props.personas.map((p) => <option key={p.id} value={p.id}>{p.name || t("（未命名）")}</option>)}
             </select>
           </label>
         )}
         {/* 方法功能栏（仓库/作品右侧）：正则全局作用常驻；预设仅剧情模式显示 */}
         <div className="topbar-methods" style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
           {props.workMode === "story" && (
-            <button type="button" className="btn" onClick={props.onOpenPreset} title="偏置预设（导入/查看/编辑/激活，仅剧情模式）">预设</button>
+            <button type="button" className="btn" onClick={props.onOpenPreset} title={t("偏置预设（导入/查看/编辑/激活，仅剧情模式）")}>{t("预设")}</button>
           )}
-          <button type="button" className="btn" onClick={props.onOpenRegex} title="全局正则（隐藏/压缩输出、改写输入等）">正则</button>
+          <button type="button" className="btn" onClick={props.onOpenRegex} title={t("全局正则（隐藏/压缩输出、改写输入等）")}>{t("正则")}</button>
         </div>
       </header>
     );
   }
   const subLabel = props.subView
-    ? (SECTION_SUBNAV[props.section].find((s) => s.id === props.subView)?.label ?? "")
+    ? (SECTION_SUBNAV[props.section]?.find((s) => s.id === props.subView)?.label ?? "")
     : "";
   const secLabel = NAV_SECTIONS.find((s) => s.id === props.section)?.label ?? "";
   // P1-2（2026-10-28 真机审查）：手机端钻取页顶栏写「资产管理 · 角色卡」，正文紧跟同一个
   // H1「角色卡」⇒ 同屏两句重复标题，白占一行。手机端顶栏只留上级栏目名（面包屑），
   // 页面名由正文 H1 独占；桌面宽度够，维持「栏目 · 子页」原样。
-  return <header className="app-topbar"><span className="topbar-title">{secLabel}{subLabel && !MOBILE_PROFILE ? ` · ${subLabel}` : ""}</span></header>;
+  return <header className="app-topbar"><span className="topbar-title">{t(secLabel)}{subLabel && !MOBILE_PROFILE ? ` · ${t(subLabel)}` : ""}</span></header>;
 }

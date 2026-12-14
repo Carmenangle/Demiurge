@@ -369,6 +369,10 @@ def _wb_build_audio_request(ctx: CtxLike, audio_plan: dict, visible_story: str) 
             )
         else:
             run_trace.emit(ctx, "audio.request", status="skipped", reason="no_dialogue")
+    elif "audio" in {str(s).strip() for s in (ctx.get("template_disabled_slots") or [])}:
+        # 第 134 刀：用户显式关了音频槽（前端据此把 comfy_audio 置 false）⇒ 零 LLM 跳过，
+        # 但必须留痕回答「本轮为什么没有音频」。从未配音频模板的路径不进此支 ⇒ 逐字节零回归。
+        run_trace.emit(ctx, "audio.request", status="skipped", reason="slot_disabled")
     return audio_req
 
 def _wb_initial_illustration_prompt(ctx: CtxLike, deps, plan, sig: dict, *,

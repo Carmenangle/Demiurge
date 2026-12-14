@@ -3,32 +3,36 @@ import { Check, ChevronDown, ExternalLink, Eye, FileText, Folder, Images, Music,
 import { activeVlmChat, vlmGapMessage, useSettings } from "../stores/settings";
 import {
   listGenerations, deleteDoc, setTags, describeImage, tagStats, pruneGenerations, pruneOrphanRepos,
+  repairMediaPaths,
   searchGenerations, setGenerationDescription, type Generation,
   indexVisualGenerations, recordVisualPreference, type VisualPreferenceReason,
   generateThumbs, listTaggers, tagGeneration, describeFromTags, listTagSnapshots, activateTagSnapshot,
+  deleteTagSnapshot, tagPreflight,
   type TaggerInfo, type TagSnapshot,
-  gbcTagAsset, getGbcGraph, generateMossLayout, type SavedGbc,
+  gbcTagAsset, getGbcGraph, generateMossLayout, vlmCapacity, type SavedGbc,
+  listAssetSnapshots, activateFieldSnapshot, deleteFieldSnapshot,
+  type AssetSnapshots, type FieldVersionState, type FieldSnapshotFieldName,
   // P1-3 结构化搜索（FTS5）＋ P1-2 回收站（2026-10-18）
   searchAssets, listTrash, restoreAsset, purgeAsset, clearTrash, tagFromText,
-  describeMissingAssets, importAssets,
+  describeMissingAssets, importAssets, reindexAssets,
   // 资产库组（2026-11-16）：批量「转移到组」的组列表与新建入口由上层持有（唯一真源）
   type AssetGroupSummary,
 } from "../api/ai";
 import { parseAssetQuery, removeTagFromQuery } from "../lib/assetQuery";
-import { findSiblingGroup, groupAncestorPath } from "../lib/assetFolders";
+import { findSiblingGroup, groupDisplayPath } from "../lib/assetFolders";
 import {
-  defaultImportRepo, repoPickAncestors, repoPickPath, repoPickTree,
+  defaultImportRepo, groupChoicesFromGroups, repoPickAncestors, repoPickPath, repoPickTree,
   type RepoChoice, type RepoPickNode,
 } from "../lib/repoPickTree";
 import { useOverlayRoute } from "../lib/overlayRoute";
 import { distributeMasonry, masonryColumnCount } from "../lib/masonry";
 import { shouldLoadMore } from "../lib/infiniteScroll";
-import { subscribeJobActivities } from "../lib/jobActivity";
+import { subscribeJobActivities, registerJobTarget } from "../lib/jobActivity";
 import { createJob, tickJob, finishJob } from "../api/jobs";
 import { imageDataUri } from "../lib/imageData";
-import { AI_TAG_PROMPT, fmtCreatedAt, LOCAL_TAG_MODES, seqOf, TAG_MODE_HINT, TAG_MODES, VISION_DESC_PROMPT, VLM_TWO_PARA_PROMPT, type TagMode } from "../lib/repoGalleryShared";
+import { AI_TAG_PROMPT, fmtCreatedAt, LOCAL_TAG_MODES, seqOf, TAG_BUTTON_MODES, TAG_MODE_HINT, TAG_MODES, VISION_DESC_PROMPT, VLM_TWO_PARA_PROMPT, type TagMode } from "../lib/repoGalleryShared";
 
-import { ConfirmModal } from "./Modal";
+import { AlertModal, ConfirmModal } from "./Modal";
 import { CopyButton } from "./CopyButton";
 import { openLightbox } from "./Lightbox";
 import { RepoSyncModal } from "./RepoSyncModal";
@@ -36,7 +40,8 @@ import { Pager } from "./Pager";
 import { ToastLayer } from "./canvas/ToastLayer";
 import type { ToastItem } from "./canvas/CanvasTypes";
 import { DROP_MAX_FILES, expandDroppedEntries } from "../lib/dropExpand";
-import { importStemKey, planImportBatches } from "../lib/importBatches";
+import { importStemKey, planImportBatches, syncOpenDetailFromReceipt } from "../lib/importBatches";
+import { isInternalAssetDrag } from "../lib/internalAssetDrag";
 
 // 合并展示时给每张图附带来源仓库 id（资产库按仓库名搜索用）
 export type GenWithRepo = Generation & { repoId?: string };
@@ -164,10 +169,45 @@ function TagPillSelect({
   );
 }
 
+// 字段版本胶囊（2026-11-18）：提示词/视觉描述/GBC 场景图与标签快照同款交互——
+// 胶囊下拉选版 + 删除当前版。label 展示 model/label 与生成时间，选中项打勾。
+function FieldVersionPill({ state, title, onChange, onDelete }: {
+  state: FieldVersionState;
+  title: string;
+  onChange: (snapshotId: string) => void;
+  onDelete: (snapshotId: string) => void;
+}) {
+  const snaps = state.snapshots;
+  const activeId = state.active || snaps[snaps.length - 1]?.id || "";
+  const fmt = (at: number) => {
+    const d = new Date((at || 0) * 1000);
+    return Number.isNaN(d.getTime()) || !at ? ""
+      : `${d.getMonth() + 1}-${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  return (
+    <>
+      <TagPillSelect
+        label={`版本 v${snaps.length}`}
+        title={title}
+        value={activeId}
+        onChange={onChange}
+        options={snaps.map((s, i) => ({
+          value: s.id,
+          label: `v${i + 1} · ${s.model || s.label || "记录"} · ${fmt(s.at)}`,
+        }))}
+      />
+      <button className="tag-add" title="删除当前选中的版本（不可恢复；删当前版会回退到最后一版）"
+        onClick={() => onDelete(activeId)}>
+        <Trash2 size={11} />
+      </button>
+    </>
+  );
+}
+
 // 单张图的标签编辑条：加/删标签、AI 打标、WD14 反推、按标签搜索。
 function GalleryTags({
   g, tagging, onAdd, onRemove, onTag, mode, onMode, taggers, taggerModel, onTagger,
-  onActivateSnapshot, onSearch, onAppendSearch, onClear,
+  onActivateSnapshot, onSearch, onAppendSearch, onClear, onDeleteSnapshot,
 }: {
   g: Generation; tagging: boolean;
   onAdd: (t: string) => void; onRemove: (t: string) => void;
@@ -177,6 +217,8 @@ function GalleryTags({
   taggers: TaggerInfo[]; taggerModel: string; onTagger: (id: string) => void;
   onActivateSnapshot: (snapshotId: string) => void;
   onSearch: (t: string) => void; onAppendSearch: (t: string) => void; onClear: () => void;
+  /** 删除当前选中的标签版本（整版删除）；不传则不显示删除入口 */
+  onDeleteSnapshot?: (snapshotId: string) => void;
 }) {
   const snaps: TagSnapshot[] = (() => {
     try {
@@ -246,7 +288,7 @@ function GalleryTags({
         title={TAG_MODE_HINT[mode] ?? "反推模式"}
         value={mode}
         onChange={onMode}
-        options={TAG_MODES}
+        options={TAG_BUTTON_MODES}
       />
       {snaps.length > 0 && (
         <TagPillSelect
@@ -260,16 +302,27 @@ function GalleryTags({
           }))}
         />
       )}
-      {/* 打标模型选择：wd14/pixai 档只列本家族；gbc 档列全部（它的标签来源就在这里选） */}
+      {/* 版本垃圾桶（2026-11-18）：删除**当前选中的整版快照**（标签/模型/时间一并移除），
+          不是只删标签——先在版本下拉里选好要删的哪版再点。 */}
+      {snaps.length > 0 && onDeleteSnapshot && (
+        <button
+          className="tag-add"
+          title="删除当前选中的标签版本（整版删除，不可恢复）"
+          onClick={() => onDeleteSnapshot(g.active_tag_snapshot || snaps[snaps.length - 1].id)}
+        >
+          <Trash2 size={11} />
+        </button>
+      )}
+      {/* 打标模型选择：wd14/pixai 档只列本家族（GBC 已挪到面板按钮，复用上方标签快照） */}
       {(() => {
-        const family = mode === "wd14" ? "wd14" : mode === "pixai" ? "pixai" : mode === "gbc" ? "" : null;
+        const family = mode === "wd14" ? "wd14" : mode === "pixai" ? "pixai" : null;
         if (family === null) return null;
-        const opts = taggers.filter((t) => t.available && (!family || t.family === family));
+        const opts = taggers.filter((t) => t.available && t.family === family);
         if (opts.length < 2 || !taggerModel) return null;
         return (
           <TagPillSelect
             label="打标模型"
-            title={mode === "gbc" ? "GBC 出标签用的本地打标器" : "反推打标模型"}
+            title="反推打标模型"
             value={taggerModel}
             onChange={onTagger}
             options={opts.map((t) => ({ value: t.id, label: t.name }))}
@@ -296,8 +349,8 @@ const MEDIA_KIND_LABEL = { all: "全部", image: "图片", video: "视频", audi
 // - ungroupedOnly：仓库文件夹视图（只列未归组的图，与文件夹角标同口径）。
 export function RepoGallery({
   repoIds, embed, repoNames, hideTitle, enhanced, onSendToChat, onSendAsRecipe, onBatchSendToCanvas,
-  groupId = "", ungroupedOnly = false, assetGroups, onMoveToGroup, onCreateGroup,
-  repoChoices, groupName = "",
+  groupId = "", ungroupedOnly = false, includeGroupIds, assetGroups, onMoveToGroup, onCreateGroup,
+  newGroupRepoId = "", repoChoices, groupName = "", focusGen, onFocusOpened,
 }: {
   repoIds: string[];
   embed: ReturnType<typeof useSettings>["settings"]["embedModel"];
@@ -311,29 +364,61 @@ export function RepoGallery({
   groupId?: string;
   /** 仓库文件夹视图：只列未归组资产（与文件夹角标同口径） */
   ungroupedOnly?: boolean;
+  /** 同目录同名合并视图（2026-12-02）：与 ungroupedOnly 同时给 ⇒ 显示
+   *  「该仓库未归组图 + 这些组内的图」的并集（前端两批查询合并，后端 group 作用是互斥的）。 */
+  includeGroupIds?: string[];
   /** 可转移的目标组（上层统一拉取，避免两处各自缓存漂移） */
   assetGroups?: AssetGroupSummary[];
   /** 批量转移：返回实际移动张数（上层负责刷新文件夹摘要） */
   onMoveToGroup?: (ids: string[], groupId: string) => Promise<number>;
-  /** 新建组并返回（转移弹层里「新建组并转移」用；失败返回 null）。parentId 非空＝建在该组内 */
-  onCreateGroup?: (name: string, parentId?: string) => Promise<AssetGroupSummary | null>;
+  /** 新建组并返回（转移弹层里「新建组并转移」用；失败返回 null）。
+   *  parentId 非空＝建在该组内；repoId 非空＝挂在那个仓库视图下（仅顶层组生效） */
+  onCreateGroup?: (
+    name: string, parentId?: string, repoId?: string,
+  ) => Promise<AssetGroupSummary | null>;
+  /** 当前所在仓库（2026-11-25）：批量条「新建组并转移」把组挂到这个仓库下 */
+  newGroupRepoId?: string;
   /** 导入目标仓库的层级（含 parentId / 最近使用）：有值时导入弹层按文件夹树展示 */
   repoChoices?: RepoChoice[];
   /** 当前组名：导入弹层标题与「导入当前组」说明用 */
   groupName?: string;
+  /** 首页资产卡深链焦点（2026-11-18，一次性）：到达即打开该资产详情弹窗（不必等列表加载完） */
+  focusGen?: Generation | null;
+  /** 焦点已消费（弹窗已开）：上游清空一次性状态，避免后续 scope 切换重挂载时重复弹 */
+  onFocusOpened?: () => void;
 }) {
   const { settings } = useSettings();
   const [items, setItems] = useState<GenWithRepo[]>([]);
   const [loading, setLoading] = useState(true);
   const [active, setActive] = useState<GenWithRepo | null>(null);
+  // 异步导入收尾要读「此刻开着的详情」：runImportCore 的闭包 active 可能是投放那一帧的旧值，
+  // 用 ref 跟住最新，导入更新提示词后才能把新内容同步进正开着的弹窗（不必手动刷新）。
+  const activeRef = useRef<GenWithRepo | null>(null);
+  activeRef.current = active;
   // 素材详情开着就占一段历史：手机返回键先关详情，而不是退掉资产库（#95）。
   useOverlayRoute(active ? "asset-detail" : null, () => setActive(null));
+  // 首页资产卡深链（2026-11-18）：焦点到达即开详情弹窗——直接用首页带过来的完整生成记录，
+  // 不必等列表加载完（该资产可能是组里的旧图，不在第一页）；上游回调清空焦点，
+  // 之后 scope 切换重挂载本画廊时 focusGen 已为 null，不会重复弹。
+  useEffect(() => {
+    if (!focusGen) return;
+    setActive({ ...focusGen, repoId: focusGen.repo_id });
+    onFocusOpened?.();
+  }, [focusGen, onFocusOpened]);
   // 详情面板的图片实际像素尺寸（图片加载后读 naturalWidth/Height；与画布详情同款做法）
   const [detailImgSize, setDetailImgSize] = useState<{ w: number; h: number } | null>(null);
   const [page, setPage] = useState(1);
   const [deleting, setDeleting] = useState<Generation | null>(null);
   const [tagQuery, setTagQuery] = useState("");      // 标签/提示词搜索
-  const [tagging, setTagging] = useState<string | null>(null);  // 正在 AI 打标的图 id
+  // 正在反推/描述/场景图的图 id 集合（2026-11-19：原单 id 只能锁一张——并发批量时其余在跑的图
+  // 按钮仍可点、自动补 MOSS 布局只设 mossBusy 不设 tagging ⇒ 场景图按钮照样可点。改集合后逐张锁/逐张解，
+  // 不在集合里的别的图不受影响、仍可点；排队沿用后端 FifoGate + batchConcurrency，不另造调度器）。
+  const [taggingIds, setTaggingIds] = useState<Set<string>>(() => new Set());
+  const markTagging = (id: string, on: boolean) => setTaggingIds((prev) => {
+    const next = new Set(prev);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  });
   // 可插拔打标器：可用模型列表 + 当前选择（默认取后端 default 且已安装的）
   const [taggers, setTaggers] = useState<TaggerInfo[]>([]);
   const [taggerModel, setTaggerModel] = useState("");
@@ -341,7 +426,8 @@ export function RepoGallery({
   const [tagMode, setTagMode] = useState<string>(() => {
     try {
       const saved = localStorage.getItem("demiurge.tagMode");
-      return saved && TAG_MODES.some((m) => m.value === saved) ? saved : "vlm";
+      // 只对中央按钮可见档 sanitise：旧版持久化的 gbc/desc 已挪到面板按钮，回落 vlm
+      return saved && TAG_BUTTON_MODES.some((m) => m.value === saved) ? saved : "vlm";
     } catch { return "vlm"; }
   });
   useEffect(() => {
@@ -374,6 +460,8 @@ export function RepoGallery({
   const [moveOpen, setMoveOpen] = useState(false);
   const [moveBusy, setMoveBusy] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupRepo, setNewGroupRepo] = useState(newGroupRepoId);
+  useEffect(() => { setNewGroupRepo(newGroupRepoId); }, [newGroupRepoId]);
   const moveRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!moveOpen) return;
@@ -427,6 +515,7 @@ export function RepoGallery({
   // 原浏览器端循环跑有三个硬伤：只覆盖已加载条目、切页即断、没有持久化进度。
   const [describeJobId, setDescribeJobId] = useState("");
   const [visualIndexing, setVisualIndexing] = useState(false);
+  const [semanticReindexing, setSemanticReindexing] = useState(false);   // 补语义索引（按需唤醒）
   const [thumbnailing, setThumbnailing] = useState(false);   // P0-2：补生成缩略图中
   // 切换详情对象时重置图片尺寸（读新图的 naturalWidth/Height）
   useEffect(() => { setDetailImgSize(null); }, [active]);
@@ -472,10 +561,37 @@ export function RepoGallery({
   // 打开详情时按需取一次后端已存的那份；没跑过就是空。
   const [gbcGraphs, setGbcGraphs] = useState<Record<string, SavedGbc>>({});
   const activeGbc = active ? gbcGraphs[active.id] : undefined;
+  // GBC 场景图 / 纯视觉描述都只对本机图片成立（视频/音频没有可反推的画面）。
+  const activeIsImage = !!active && active.mediaType !== "video" && active.mediaType !== "audio";
   // 官方完整布局：GBC 打标成功后自动生成（用户定案只交付这份 JSON），
   // 生成一次要几十秒（视觉模型写五段文字），按资产记 busy/错误。
   const [mossBusy, setMossBusy] = useState<Record<string, boolean>>({});
   const [mossErrors, setMossErrors] = useState<Record<string, string>>({});
+  // 官方布局在途请求的取消句柄（2026-11-19 真机）：删掉/切回场景图、或重跑 GBC 时旧请求
+  // 已经注定写不进去（或会写到新图上），必须主动中断；否则 mossBusy 永远为真 ⇒
+  // 「生成中…」不消失、场景图按钮 disabled，用户被锁死。
+  const mossAbort = useRef<Record<string, AbortController>>({});
+  const cancelMoss = (id: string) => {
+    mossAbort.current[id]?.abort();
+    delete mossAbort.current[id];
+    setMossBusy((m) => (m[id] ? { ...m, [id]: false } : m));
+    setMossErrors((m) => (m[id] ? { ...m, [id]: "" } : m));
+  };
+  // 兜底（2026-11-19 真机）：场景图被删/切到空版本后，在途的布局已注定写不进去
+  // （后端 `save_layout` 是 `update … where asset_id`，行没了就是空操作），不能干等 300s 超时
+  // ——只要当前资产的场景图从缓存里消失，就立刻中断。不依赖「删除按钮自己记得调 cancelMoss」，
+  // 任何让 `gbcGraphs[id]` 变空的路径都会被这条接住。
+  useEffect(() => {
+    const id = active?.id;
+    if (!id || !mossBusy[id] || gbcGraphs[id]) return;
+    cancelMoss(id);
+    // cancelMoss 每次渲染都是新函数，故意不入依赖：只在「忙 && 图没了」这一刻触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id, gbcGraphs, mossBusy]);
+  // 场景图按钮的锁：反推在跑（taggingIds）或官方布局在补（mossBusy，含打开老资产自动补生成）
+  // 都算忙（2026-11-19 用户实锤的 bug，`taggingLock.test.tsx` 锁着）。布局卡死时靠
+  // `cancelMoss` 把它解开——删/切场景图、重跑 GBC 都会调它，不是靠放开这个按钮。
+  const gbcBusy = !!active && (taggingIds.has(active.id) || !!mossBusy[active.id]);
 
   // 自动生成官方布局：GBC 打标成功分支与「打开老资产」都走它。
   // 不弹 toast：批量打标逐张弹会刷屏，结果由调用方的汇总 / 面板错误区呈现。
@@ -488,21 +604,39 @@ export function RepoGallery({
     }
     setMossBusy((m) => ({ ...m, [id]: true }));
     setMossErrors((m) => ({ ...m, [id]: "" }));
+    const controller = new AbortController();
+    mossAbort.current[id] = controller;
     try {
-      const r = await generateMossLayout(id, vlmChat);
+      const r = await generateMossLayout(id, vlmChat, controller.signal);
       setGbcGraphs((m) => ({
         ...m,
         [id]: {
           ...(m[id] || { ok: true }),
-          moss_layout: { layout: r.layout, parts: r.parts, model: r.model, elapsed_s: r.elapsed_s },
+          moss_layout: { layout: r.layout, parts: r.parts, model: r.model, elapsed_s: r.elapsed_s,
+            scene: r.scene, audit: r.audit },
+          layout_gap: [],
         },
       }));
       return { ok: true, elapsed_s: r.elapsed_s || 0 };
     } catch (e) {
+      // 主动取消（删图/切版本/重跑 GBC）：不是失败，也不再回取存档——
+      // 场景图可能已经没了，回取只会把旧布局重新塞回面板。
+      if (controller.signal.aborted) return { ok: false, error: "已停止" };
+      // 超时/断流 ≠ 没写成：后端会继续跑完再回存 `asset_gbc`（整链常擦过 300s 上限）
+      // ⇒ 再取一次存档，有布局就按成功算，别把「已写好」报成「生成失败」。
+      try {
+        const saved = await getGbcGraph(id);
+        if (saved.ok && saved.moss_layout?.layout) {
+          setGbcGraphs((m) => ({ ...m, [id]: { ...(m[id] || { ok: true }), ...saved } }));
+          setMossErrors((m) => ({ ...m, [id]: "" }));
+          return { ok: true, elapsed_s: saved.moss_layout.elapsed_s || 0 };
+        }
+      } catch { /* 取不到存档就按原错误报 */ }
       const msg = e instanceof Error ? e.message : String(e);
       setMossErrors((m) => ({ ...m, [id]: msg }));
       return { ok: false, error: msg };
     } finally {
+      if (mossAbort.current[id] === controller) delete mossAbort.current[id];
       setMossBusy((m) => ({ ...m, [id]: false }));
     }
   };
@@ -519,7 +653,36 @@ export function RepoGallery({
     return () => { alive = false; };
   }, [active?.id, gbcGraphs]);
 
-  // 老资产 / 上次生成失败：打开详情时补生成一次（重开详情可再试）。
+  // 字段版本快照（2026-11-18）：打开详情时一次补拉标签 + 提示词/描述/GBC 场景图四个字段。
+  // 标签部分 patch 进条目——修复「标签版本下拉只在本次会话打过标后才显示」的隐性缺口
+  // （重开应用后老资产的 tag_snapshots 不在列表响应里，此前只有再打一次标才会出现）。
+  const [assetSnaps, setAssetSnaps] = useState<Record<string, AssetSnapshots>>({});
+  const activeSnaps = active ? assetSnaps[active.id] : undefined;
+  useEffect(() => {
+    const g = active;
+    if (!g) return;
+    const id = g.id;
+    const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
+    let alive = true;
+    void listAssetSnapshots(id, repoId, embed)
+      .then((bundle) => {
+        if (!alive) return;
+        setAssetSnaps((m) => ({ ...m, [id]: bundle }));
+        const tags = bundle.tags;
+        if (tags && tags.snapshots.length > 0) {
+          patchItem(id, {
+            tag_snapshots: JSON.stringify(tags.snapshots),
+            active_tag_snapshot: tags.active,
+          });
+        }
+      })
+      .catch(() => { /* 后端离线：版本下拉不显示，详情主体不受影响 */ });
+    return () => { alive = false; };
+  }, [active?.id]);
+
+  // 老资产 / 上次生成失败 / **布局残缺**：打开详情时补生成一次（重开详情可再试）。
+  // 残缺判据来自后端 `/gbc-graph` 的 `layout_gap`：compose 会给每个实体各补一条 item，
+  // 所以「有布局」不等于「写全了」——模型漏写的那些其实是 GBC 旧描述兜底（2026-11-18）。
   // ref 记住本次打开是否试过，避免批量打标更新其它资产时反复触发生成。
   const autoLayoutFor = useRef("");
   useEffect(() => {
@@ -527,7 +690,8 @@ export function RepoGallery({
     if (!id) { autoLayoutFor.current = ""; return; }
     const saved = gbcGraphs[id];
     if (!saved || autoLayoutFor.current === id) return;
-    if (!saved.ok || saved.moss_layout?.layout || (saved.outline?.entities.length ?? 0) === 0) {
+    const complete = !!saved.moss_layout?.layout && !(saved.layout_gap?.length);
+    if (!saved.ok || complete || (saved.outline?.entities.length ?? 0) === 0) {
       autoLayoutFor.current = id;
       return;
     }
@@ -537,7 +701,8 @@ export function RepoGallery({
 
   // 作用域签名：仓库集合 + 组/未归组过滤（2026-11-16）。切文件夹/切组必须重置分页态，
   // 否则会沿用上一个文件夹的 fullyLoaded 与页码，出现「新文件夹里只显示半页」。
-  const key = [repoIds.join(","), groupId || "", ungroupedOnly ? "ungrouped" : ""].join("|");
+  const key = [repoIds.join(","), groupId || "", ungroupedOnly ? "ungrouped" : "",
+    (includeGroupIds || []).join(",")].join("|");
   const reposSet = repoIds;
   // embed 是设置派生的对象，父级每次重渲染都可能给新引用（内联 resolvedEmbedModel）。
   // 直接进依赖 ⇒ 任何父级状态变化都重拉列表 + 骨架屏闪一下（2026-11-16 用户报障：
@@ -547,6 +712,12 @@ export function RepoGallery({
   // 否则空库每次刷新都会先闪一排空格子再回到空态。
   const viewSig = `${key}|${mediaFilter}`;
   const [loadedSig, setLoadedSig] = useState("");
+  // 作用域盖章（2026-11-19 用户实锤：进组/进文件夹偶发「共 0 条」+ 空组文案，刷新进入才好）。
+  // refresh 捕获调用时的 viewSig；请求在途、空重试（800ms）、saved 延迟刷新（700ms）落地时
+  // 若视图已切走，旧作用域的回执一律丢弃——否则旧文件夹（图全归了组 ⇒ ungrouped 视图为空）
+  // 的 0 条会盖掉新组的列表。这些延迟链不随导航 effect 重跑而取消，故在 refresh 落地边界统一验章。
+  const viewSigRef = useRef(viewSig);
+  viewSigRef.current = viewSig;
 
   // P0-1 分页浏览态：资产库页 + 未升级全量。needFull=false 时首屏只拉一页。
   // 多仓库由后端合并 keyset（同一游标各库取 limit+1 后归并）⇒ 也不再全量。
@@ -558,8 +729,11 @@ export function RepoGallery({
   const serverSearch = enhanced && !trashMode && structured.tags.length > 0;
 
   const refresh = (retryLeft = 1, full = needFull) => {
+    const stamp = viewSig;
     let alive = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    // 视图已切走 ⇒ 这次刷新属于旧作用域，连 loading/请求都不发，直接作废
+    if (stamp !== viewSigRef.current) return () => { alive = false; };
     setLoading(true);
     setBrokenIds(new Set());   // 2026-10-18：刷新/切仓库后旧裂图集合作废（防计数虚高）
     // 单仓库传字符串、多仓库传数组（后端走 list_generations_multi 合并分页）
@@ -568,15 +742,43 @@ export function RepoGallery({
     const media = mediaFilter === "all" ? "" : mediaFilter;
     // 组/文件夹作用域（2026-11-16）：组视图不叠仓库范围，文件夹视图只列未归组
     const groupOpts = { groupId: groupId || "", ungrouped: ungroupedOnly === true };
+    // 同目录同名合并视图（2026-12-02）：后端 group 作用域互斥（group_id 或 ungrouped），
+    // 故前端分两批取（未归组 + 各组内），再按 id 合并去重。
+    const unionGroups = (includeGroupIds || []).filter(Boolean);
+    const dedupe = (lists: GenWithRepo[][]): GenWithRepo[] => {
+      const seen = new Set<string>();
+      const merged: GenWithRepo[] = [];
+      for (const list of lists) for (const g of list) {
+        if (!seen.has(g.id)) { seen.add(g.id); merged.push(g); }
+      }
+      return merged;
+    };
     // ⚠ 分页元信息与 items 必须同批更新：hasMore 先翻转会让 effect 在「items 还是空」
     //   那一帧跑完一次然后早退（本轮「滚到底不加载」的真根因），故统一放到第二段 then。
     let pageMeta = { hasMore: false, total: 0 };
-    const firstPage = () => listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media, ...groupOpts })
-      .then((r) => {
-        pageMeta = { hasMore: r.has_more === true, total: r.total ?? 0 };
-        return (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo));
-      })
-      .catch(() => { pageMeta = { hasMore: false, total: 0 }; return [] as GenWithRepo[]; });
+    const firstPage = () => {
+      if (unionGroups.length > 0) {
+        // union 视图一次取全（组内图 + 未归组图都不大，分页交给前端合并后一次性渲染）
+        return Promise.all([
+          listGenerations(scope, embed, { mediaType: media, groupId: "", ungrouped: true })
+            .then((r) => (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo)))
+            .catch(() => [] as GenWithRepo[]),
+          ...unionGroups.map((gid) => listGenerations(scope, embed, { mediaType: media, groupId: gid })
+            .then((r) => (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo)))
+            .catch(() => [] as GenWithRepo[])),
+        ]).then((lists) => {
+          const merged = dedupe(lists);
+          pageMeta = { hasMore: false, total: merged.length };
+          return merged;
+        });
+      }
+      return listGenerations(scope, embed, { limit: PAGE_SIZE, mediaType: media, ...groupOpts })
+        .then((r) => {
+          pageMeta = { hasMore: r.has_more === true, total: r.total ?? 0 };
+          return (r.items || []).map((g) => ({ ...g, repoId: g.repo_id || repoIds[0] } as GenWithRepo));
+        })
+        .catch(() => { pageMeta = { hasMore: false, total: 0 }; return [] as GenWithRepo[]; });
+    };
     // 组视图：组可跨仓库 ⇒ 一次多仓库合并取全（逐仓库拉 N 次没必要）
     const allPages = () => (groupId
       ? listGenerations(repoIds, embed, { mediaType: media, ...groupOpts })
@@ -598,7 +800,7 @@ export function RepoGallery({
         }));
     (full ? allPages() : firstPage())
       .then((merged) => {
-        if (!alive) return;
+        if (!alive || stamp !== viewSigRef.current) return;   // 落地时再验章：请求在途时可能已导航
         setItems(merged);
         setLoadedSig(viewSig);   // 本作用域首屏已落地 ⇒ 后续刷新不再闪骨架格
         setHasMore(full ? false : pageMeta.hasMore);
@@ -612,7 +814,7 @@ export function RepoGallery({
           retryTimer = setTimeout(() => { if (alive) refresh(retryLeft - 1, full); }, 800);
         }
       })
-      .finally(() => { if (alive) setLoading(false); });
+      .finally(() => { if (alive && stamp === viewSigRef.current) setLoading(false); });
     return () => { alive = false; if (retryTimer) clearTimeout(retryTimer); };
   };
 
@@ -645,12 +847,22 @@ export function RepoGallery({
     pending?.resolve(choice);
   };
 
-  const importChoices = useMemo<RepoChoice[]>(() => (
-    repoChoices && repoChoices.length > 0
+  // 选择树＝仓库树＋自建组树混排（2026-11-18 用户报障：拖文件夹建的组不在导入选项里）。
+  // 组是虚拟文件夹：选中组时物理仓库按「最近使用」解析，导完归组（同拖拽进组口径）。
+  const importChoices = useMemo<RepoChoice[]>(() => {
+    const repos = repoChoices && repoChoices.length > 0
       ? repoChoices
-      : repoIds.map((id) => ({ id, name: repoNames?.[id] || id }))
-  ), [repoChoices, repoIds, repoNames]);
+      : repoIds.map((id) => ({ id, name: repoNames?.[id] || id }));
+    return assetGroups && assetGroups.length > 0
+      ? [...repos, ...groupChoicesFromGroups(assetGroups)]
+      : repos;
+  }, [repoChoices, repoIds, repoNames, assetGroups]);
   const importTree = useMemo(() => repoPickTree(importChoices), [importChoices]);
+  const newGroupRepoChoices = useMemo<RepoChoice[]>(() => (
+    repoChoices?.length ? repoChoices : repoIds.map((id) => ({
+      id, name: repoNames?.[id] || id, kind: "repo" as const,
+    }))
+  ), [repoChoices, repoIds, repoNames]);
   const importPickRows = useMemo(() => {
     const rows: RepoPickNode[] = [];
     const walk = (nodes: RepoPickNode[]) => {
@@ -665,6 +877,19 @@ export function RepoGallery({
   const pickTargetLabel = useMemo(
     () => repoPickPath(importChoices, pickTarget).join(" / "),
     [importChoices, pickTarget],
+  );
+  const pickGroup = useMemo(
+    () => importChoices.find((c) => c.id === pickTarget && c.kind === "group") || null,
+    [importChoices, pickTarget],
+  );
+  // 组的成员仓库（组摘要真源，父组视图/未加载成员时也拿得到）；只认前端注册表里仍存在的仓库。
+  const groupRepoIds = (gid: string): string[] =>
+    (assetGroups?.find((g) => g.id === gid)?.repo_ids ?? []).filter((id) => repoIds.includes(id));
+  // 选组导入的物理存放：优先组里已有图所在的仓库（最早成员优先），而不是最近使用仓库。
+  // 否则「组的图在 A 仓库、重拖却存进 B 仓库」会绕过按文件夹的去重、堆出跨仓库重复副本。
+  const pickGroupRepo = useMemo(
+    () => (pickGroup ? defaultImportRepo(importChoices, pickGroup.repoIds ?? []) : ""),
+    [importChoices, pickGroup],
   );
 
   // runImportCore 不切 importing：文件夹拖入要「整个投放期间保持 busy」（展开期间也不许再拖）。
@@ -691,9 +916,12 @@ export function RepoGallery({
     let firstError = "";
     let promptSidecars = 0;
     let sidecarMisses = 0;
+    let promptUpdated = 0;
     let aborted = "";
     let cancelled = false;
     const newIds: string[] = [];
+    // 回执里的最新行（按 id，后批覆盖前批）：收尾用来同步正开着的详情弹窗。
+    const receiptById = new Map<string, Generation>();
     const applyBatch = (r: Awaited<ReturnType<typeof importAssets>>) => {
       // 同字节已存在的文件不重复落盘：算「跳过」，不算这次导入了
       ok += r.items.filter((it) => !it.duplicate).length;
@@ -704,8 +932,13 @@ export function RepoGallery({
       if (!firstError && r.errors.length > 0) firstError = r.errors[0].error;
       promptSidecars += r.promptSidecars || 0;
       sidecarMisses += r.sidecarMisses || 0;
+      // 图同字节、txt 不同 ⇒ 仅更新提示词（图没动）：单独计数，提示里跟「已存在跳过」区分开
+      promptUpdated += r.promptUpdated ?? r.items.filter((it) => it.promptUpdated).length;
       // 重复项也要进组（它们可能是别的组/未归组里的老图）
-      for (const entry of r.items) newIds.push(entry.item.id);
+      for (const entry of r.items) {
+        newIds.push(entry.item.id);
+        receiptById.set(entry.item.id, entry.item);
+      }
     };
     try {
       for (let i = 0; i < plan.length; i += 1) {
@@ -741,6 +974,15 @@ export function RepoGallery({
       catch (e) { moveError = (e as Error).message; }
     }
     if (ok > 0 || duplicates > 0) refresh();
+    // 详情弹窗正开着这次导入动过的资产：refresh 只重拉列表 items，已打开的 active 是独立快照，
+    // 不在这里同步就会一直显示旧提示词（用户报障「没刷新前端就看不到更新」）。用回执里的新行
+    // 覆盖弹窗内容，并重拉它的版本 bundle，让新「重拖更新」版立刻出现在版本下拉里。
+    const open = activeRef.current;
+    const { next, refreshId } = syncOpenDetailFromReceipt(open, receiptById);
+    if (open && refreshId) {
+      setActive(next);
+      void refreshAssetSnaps(refreshId, open.repoId || open.repo_id || repoIds[0]);
+    }
     const groupLabel = destGroupName ? `「${destGroupName}」` : "当前组";
     const groupNote = grouped > 0 ? `并归入${groupLabel}` : "";
     const destLabel = repoPickPath(importChoices, targetRepo).join(" / ")
@@ -751,9 +993,10 @@ export function RepoGallery({
     const revivedNote = revived ? `，恢复 ${revived} 个原在回收站的文件` : "";
     const conflictNote = conflictsSkipped ? `，${conflictsSkipped} 个同名冲突已跳过` : "";
     const promptNote = promptSidecars ? `，${promptSidecars} 份同名提示词已写入` : "";
+    const promptUpdatedNote = promptUpdated ? `，更新 ${promptUpdated} 条提示词` : "";
     const missNote = sidecarMisses ? `；${sidecarMisses} 个 txt 没配到同名图，已忽略` : "";
     if (cancelled) showToast(
-      `已取消剩余导入：已导入 ${ok} 个${dupNote}${revivedNote}${conflictNote}${groupNote}${destNote}`, "info");
+      `已取消剩余导入：已导入 ${ok} 个${dupNote}${revivedNote}${promptUpdatedNote}${conflictNote}${groupNote}${destNote}`, "info");
     else if (aborted) showToast(ok > 0
       ? `已导入 ${ok} 个${revivedNote}后中断：${aborted}（后台可能仍在接收这一批，稍后刷新资产库核对）${destNote}`
       : `导入失败：${aborted}`, "error");
@@ -761,10 +1004,10 @@ export function RepoGallery({
     else if (ok === 0 && failed > 0) showToast(`导入失败：${firstError}`, "error");
     else if (ok === 0 && (duplicates > 0 || conflictsSkipped > 0)) showToast(
       skippedDup > 0
-        ? `没有新文件：${skippedDup} 个与库里已存在的内容相同，已跳过${revivedNote}${conflictNote}${groupNote}${destNote}`
-        : `已恢复 ${revived} 个原在回收站的文件${conflictNote}${groupNote}${destNote}`, "info");
-    else if (failed > 0) showToast(`已导入 ${ok} 个${dupNote}${revivedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}，${failed} 个失败：${firstError}`, "info");
-    else showToast(`已导入 ${ok} 个文件${dupNote}${revivedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}`, "success");
+        ? `没有新文件：${skippedDup} 个与库里已存在的内容相同，已跳过${revivedNote}${promptUpdatedNote}${conflictNote}${groupNote}${destNote}`
+        : `已恢复 ${revived} 个原在回收站的文件${promptUpdatedNote}${conflictNote}${groupNote}${destNote}`, "info");
+    else if (failed > 0) showToast(`已导入 ${ok} 个${dupNote}${revivedNote}${promptUpdatedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}，${failed} 个失败：${firstError}`, "info");
+    else showToast(`已导入 ${ok} 个文件${dupNote}${revivedNote}${promptUpdatedNote}${conflictNote}${groupNote}${promptNote}${missNote}${destNote}`, "success");
   };
 
   const runImport = async (targetRepo: string, files: File[], opts?: { groupId?: string; groupName?: string }) => {
@@ -775,9 +1018,10 @@ export function RepoGallery({
   // 拖拽投放的目标仓库：组视图＝组内成员仓库唯一则用它、否则最近使用的仓库；
   // 根目录＝唯一仓库直达、多仓库走最近使用（投放不弹选择器，成败在最终 toast 里写明「存入 …」）。
   const resolveDropRepo = (): string => {
-    const memberRepos = [...new Set(
-      items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
-    )];
+    const memberRepos = [...new Set([
+      ...groupRepoIds(groupId),
+      ...items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
+    ])];
     if (groupId) {
       const groupRepo = memberRepos.length === 1 ? memberRepos[0] : "";
       if (groupRepo) return groupRepo;
@@ -801,19 +1045,23 @@ export function RepoGallery({
       return;
     }
     if (capped) showToast(`文件夹「${name}」内容较多：本次先收前 ${files.length} 个文件（上限 ${DROP_MAX_FILES} 个）。`, "info");
-    const repo = resolveDropRepo();
-    if (!repo) { showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error"); return; }
+    const baseRepo = resolveDropRepo();
+    if (!baseRepo) { showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error"); return; }
     if (!onCreateGroup) {
       showToast(`当前页面不支持建组：文件夹「${name}」的内容直接导入，未建组。`, "info");
-      await runImportCore(repo, files);
+      await runImportCore(baseRepo, files);
       return;
     }
     const parentId = groupId || "";
     let target: AssetGroupSummary | null | undefined = assetGroups
-      ? findSiblingGroup(assetGroups, parentId, name)
+      ? findSiblingGroup(assetGroups, parentId, name, newGroupRepoId)
       : undefined;
-    if (!target) target = await onCreateGroup(name, parentId);
+    if (!target) target = await onCreateGroup(name, parentId, newGroupRepoId || undefined);
     if (!target) { showToast(`没能建立组「${name}」：这批文件未导入（组名可能重复）。`, "error"); return; }
+    // 复用已有组时存回该组已有图所在的仓库（父组视图下当前页加载不到成员，靠组摘要）；
+    // 新建组（无成员）才回退到当前页/最近使用仓库。
+    const targetRepos = (target.repo_ids ?? []).filter((id) => repoIds.includes(id));
+    const repo = targetRepos.length ? defaultImportRepo(importChoices, targetRepos) : baseRepo;
     await runImportCore(repo, files, { groupId: target.id, groupName: target.name });
   };
 
@@ -875,12 +1123,16 @@ export function RepoGallery({
       return;
     }
     const batch = [...media, ...sidecars];
-    if (repoIds.length === 1) { void runImport(repoIds[0], batch); return; }
+    // 单仓库且无组＝直达；有组时按钮路径弹选择器（组也要能选），拖拽直达仍按定案不弹。
+    if (repoIds.length === 1 && (viaDrop || !importChoices.some((c) => c.kind === "group"))) {
+      void runImport(repoIds[0], batch); return;
+    }
     // 组是虚拟文件夹：媒体仍落进真实仓库。优先级：
     // 组内已加载图所属仓库唯一 ⇒ 就是它；否则最近使用的仓库（拖拽直达也用它）。
-    const memberRepos = [...new Set(
-      items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
-    )];
+    const memberRepos = [...new Set([
+      ...groupRepoIds(groupId),
+      ...items.map((g) => g.repo_id).filter((id): id is string => !!id && repoIds.includes(id)),
+    ])];
     const fallback = defaultImportRepo(importChoices, memberRepos);
     if (groupId) {
       const groupRepo = memberRepos.length === 1 ? memberRepos[0] : "";
@@ -901,7 +1153,13 @@ export function RepoGallery({
   startImportRef.current = startImport;
   useEffect(() => {
     let depth = 0;
-    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    // ⚠ 库内图片的原生拖拽(详情大图长按拖动)也带 Files——WebView2 会为图片拖拽合成
+    //   File,落回自家投放区就「自己导入自己」(2026-11-18 用户截图报障)。dragstart
+    //   已给 local-view 图盖内部标记(lib/internalAssetDrag.ts),这里据此拒收:不亮
+    //   遮罩、不 preventDefault → 浏览器默认「不可投放」,松手回弹零导入;拖到资源
+    //   管理器照常复制,外部文件拖入照常导入。
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types || []).includes("Files") && !isInternalAssetDrag(e);
     const onDragEnter = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
@@ -1181,14 +1439,21 @@ export function RepoGallery({
     }
     // 出图后（finalize 入库落定后派发）若属于本组仓库则刷新。
     // 延迟一拍 + 二次刷新兜底：Chroma 写入到可检索有轻微延迟，避免刷太早读不到新图。
+    // 延迟定时器进 cleanup：导航后清掉，不让旧作用域的延迟刷新落地（落地边界另有 viewSig 验章）。
+    let savedTimer: ReturnType<typeof setTimeout> | null = null;
     const onSaved = (e: Event) => {
       const rid = (e as CustomEvent).detail as string;
       if (!reposSet.includes(rid)) return;
       refresh();
-      setTimeout(() => refresh(), 700);
+      if (savedTimer) clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => refresh(), 700);
     };
     window.addEventListener("laf-generation-saved", onSaved);
-    return () => { cancel?.(); window.removeEventListener("laf-generation-saved", onSaved); };
+    return () => {
+      cancel?.();
+      if (savedTimer) clearTimeout(savedTimer);
+      window.removeEventListener("laf-generation-saved", onSaved);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, embedKey, fullyLoaded]);
 
@@ -1333,6 +1598,37 @@ export function RepoGallery({
     } finally { setPruning(false); }
   };
 
+  // 校正路径（2026-11-29）：早期错误导入留下「少一层 pictures」的记录 ⇒ 清理裂图判「文件还在」
+  // 一条不删，local-view 却按原路径 404（用户看到「点清理没反应 + 满屏裂图」）。先 dry-run 报数，
+  // 用户确认后再真改；不删文件、不动提示词/标签。
+  const [repairing, setRepairing] = useState(false);
+  const doRepairPaths = async () => {
+    setRepairing(true);
+    try {
+      const preview = await repairMediaPaths(repoIds, embed, true);
+      if (!preview.repaired) {
+        showToast("没有发现路径需要校正的记录。", "info");
+        return;
+      }
+      const ok = window.confirm(
+        `发现 ${preview.repaired} 条记录的文件实际在 pictures/ 子目录里、记录却指向了上一级\n`
+        + `（错误导入留下的路径），这正是「清理裂图没反应 + 列表满屏裂图」的原因。\n\n`
+        + `现在把它们校正到真实路径？只改记录，不删文件、不动提示词与标签。`,
+      );
+      if (!ok) return;
+      const r = await repairMediaPaths(repoIds, embed, false);
+      showToast(
+        r.skipped > 0
+          ? `已校正 ${r.repaired} 条路径；${r.skipped} 条因新路径已有记录而跳过。`
+          : `已校正 ${r.repaired} 条路径，裂图应已恢复。`,
+        r.repaired > 0 ? "success" : "info",
+      );
+      refresh();
+    } catch (e) {
+      showToast(`路径校正失败：${(e as Error).message}`, "error");
+    } finally { setRepairing(false); }
+  };
+
   // 孤儿仓库清理（2026-10-18）：把「有记录但不在注册表、也非合成 repo」的仓库也纳入 prune
   // （此前 doPrune 只扫注册仓库 ⇒ 删了文件夹/丢了注册的仓库，其裂图记录永远清不掉、搜索里冒幽灵）。
   const [orphanPruning, setOrphanPruning] = useState(false);
@@ -1437,6 +1733,23 @@ export function RepoGallery({
   };
   const removeTag = (g: Generation, t: string) => saveTags(g, g.tags.filter((x) => x !== t));
 
+  // 删除当前选中的标签版本（整版删除：该版的标签/模型/时间一并移除）。
+  // 删的是当前版时后端自动回退到最后一版（全删则清空标签）；展示取**回退后的当前版**。
+  const removeSnapshot = async (g: Generation, snapshotId: string) => {
+    const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
+    try {
+      await deleteTagSnapshot(g.id, repoId, snapshotId, embed);
+      const snaps = await refreshSnapshots(g.id, repoId);
+      patchItem(g.id, {
+        tags: snaps?.snapshots.find((s) => s.id === snaps.active)?.tags ?? [],
+        ...(snaps ? { tag_snapshots: JSON.stringify(snaps.snapshots), active_tag_snapshot: snaps.active } : {}),
+      });
+      showToast("已删除该标签版本（整版）。", "success");
+    } catch (e) {
+      showToast(`删除标签版本失败：${(e as Error).message}`, "error");
+    }
+  };
+
   // AI 打标：分析图片本身提取标签（始终反推图片），结果追加到现有标签。人工点才触发。
   // 注意：g.image_url 是后端本地代理地址(127.0.0.1)，外部视觉模型访问不到，必须先取回转 dataURI 再喂模型。
   // 旧的「AI 打标」独立入口已并入统一反推（runTag 的 ai 分支）——2026-10-18 用户定案
@@ -1448,6 +1761,15 @@ export function RepoGallery({
   const patchItem = (id: string, patch: Partial<Generation>) => {
     setItems((arr) => arr.map((x) => (x.id === id ? { ...x, ...patch } : x)));
     setActive((a) => (a && a.id === id ? { ...a, ...patch } : a));
+  };
+
+  // 字段版本 bundle 重拉（打标/描述/GBC 跑完后调，让版本下拉立刻出现新的一版）
+  const refreshAssetSnaps = async (id: string, repoId: string) => {
+    try {
+      const bundle = await listAssetSnapshots(id, repoId, embed);
+      setAssetSnaps((m) => ({ ...m, [id]: bundle }));
+      return bundle;
+    } catch { return null; }
   };
 
   // 反推模式 → 面板用的短标签（单图 job 的 label 用它）
@@ -1465,7 +1787,9 @@ export function RepoGallery({
 
   // 单张反推核心（不碰 UI 态）：返回 {ok, summary}。批量/单图都走它。
   // 2026-10-19：拆出来是为了让「单图」和「批量所选」共用同一份逻辑 + 都能登记 job。
-  const reverseOne = async (g: Generation, mode: string) => {
+  // keepActive（批量「新建快照并存」）：新快照只入库、已有当前版保持生效 ⇒ 列表展示
+  // 一律取**当前生效版**的标签（并存时＝旧版，普通时＝刚生成的新版）。
+  const reverseOne = async (g: Generation, mode: string, keepActive = false) => {
     const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
     if (mode === "tipo") {
       // 第 130 刀：已有标签 → TIPO → 自然语文段（不重新打标、不碰场景图、不花钱）
@@ -1478,10 +1802,10 @@ export function RepoGallery({
     }
     if (mode === "wd14" || mode === "pixai") {
       // 打标器按模式家族解析成具体 spec id（后端同样认家族名 `wd14`/`pixai`，双保险）
-      const result = await tagGeneration(taggerForMode(mode), g.id, repoId, embed);
+      const result = await tagGeneration(taggerForMode(mode), g.id, repoId, embed, keepActive);
       const snaps = await refreshSnapshots(g.id, repoId);
       patchItem(g.id, {
-        tags: result.tags,
+        tags: snaps?.snapshots.find((s) => s.id === snaps.active)?.tags ?? result.tags,
         ...(snaps ? { tag_snapshots: JSON.stringify(snaps.snapshots), active_tag_snapshot: snaps.active } : {}),
       });
       return { ok: true, summary: `${result.total} 个标签（第 ${snaps?.snapshots.length ?? 1} 版）` };
@@ -1493,21 +1817,18 @@ export function RepoGallery({
         return { ok: false, summary: "GBC 引擎未配置" };
       }
       if (!vlmChat) { showToast(vlmGapMessage(settings), "error"); return { ok: false, summary: "未配置视觉模型" }; }
-      // GBC 的种子描述由后端用**本地打标器**标签生成（物体/服装/配饰只认标签；打标器
-      // 在模式条里选 WD14 或 PixAI）；前端不再花一次视觉模型调用写整图描述，也不再缓存
-      const result = await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode));
-      const snaps = await refreshSnapshots(g.id, repoId);
-      patchItem(g.id, {
-        tags: result.tags,
-        ...(snaps ? { tag_snapshots: JSON.stringify(snaps.snapshots), active_tag_snapshot: snaps.active } : {}),
-      });
+      // 重跑场景图前先停掉在途的官方布局：旧请求读的是旧图，跑完还会把旧布局写回面板
+      cancelMoss(g.id);
+      // 复用上方已有标签快照（2026-11-18 用户定案「GBC 复用现有标签」）：后端拿当前标签
+      // 当物体真源只跑 GBC 构图，不重新打标、不新建标签快照 ⇒ 这里不动 tags/版本，只更新场景图。
+      const result = await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode), keepActive, true);
       setGbcGraphs((m) => ({
         ...m,
         [g.id]: { ok: true, outline: result.outline, engine: { vlm_model: vlmChat.modelName } },
       }));
       // 用户定案：GBC 打标完直接出官方布局 JSON（唯一交付物），不再给按钮。
       const layout = await genMossLayout(g.id);
-      const base = `${result.total} 个标签 · ${result.outline.entities.length} 物体 / `
+      const base = `复用现有标签 · ${result.outline.entities.length} 物体 / `
         + `${result.outline.relations.length} 条关系（${Math.round(result.elapsed_s)}s）`
         + (result.warning ? `；${result.warning}` : "");
       if (!layout.ok) {
@@ -1525,7 +1846,7 @@ export function RepoGallery({
       const r = await describeImage([imgForModel], vlmChat!, VISION_DESC_PROMPT);
       const desc = (r.prompt || "").trim();
       if (!desc) return { ok: false, summary: "模型未返回描述（可能不支持视觉）" };
-      await setGenerationDescription(g.id, repoId, desc, embed);
+      await setGenerationDescription(g.id, repoId, desc, embed, { model: vlmChat?.modelName || "" });
       patchItem(g.id, { description: desc });
       return { ok: true, summary: "已写回视觉描述" };
     }
@@ -1537,10 +1858,11 @@ export function RepoGallery({
       model: mode,
       label: mode === "vlm" ? "两段式" : "视觉打标",
       saveDescription: mode === "vlm",
+      keepActive,
     });
     const snaps = await refreshSnapshots(g.id, repoId);
     patchItem(g.id, {
-      tags: saved.tags,
+      tags: snaps?.snapshots.find((s) => s.id === snaps.active)?.tags ?? saved.tags,
       ...(saved.description ? { description: saved.description } : {}),
       ...(snaps ? { tag_snapshots: JSON.stringify(snaps.snapshots), active_tag_snapshot: snaps.active } : {}),
     });
@@ -1552,11 +1874,31 @@ export function RepoGallery({
     };
   };
 
-  // 反推一批（并发 3）：登记 job ⇒ 面板显示 X/N；逐张失败不中断其余。
+  // 反推一批（并发按机器能力，见 batchConcurrency）：登记 job ⇒ 面板显示 X/N；逐张失败不中断其余。
   // 单图也走这条（total=1），保证「后台活动」对反推不再瞎眼（2026-10-19 用户实锤）。
-  const runReverseBatch = async (targets: Generation[], mode: string) => {
+  // keepActive（批量「新建快照并存」）：透传到各打标端点——已有当前版时新快照只入库。
+  //: 吃视觉大模型的模式：并发要按「这台机器装得下几份模型」算；本地打标器（wd14/pixai/tipo）
+  //: 不进 VLM，维持 3 并发不受影响（2026-11-18 用户定案「智能判断，别互相挤」）。
+  const VLM_BATCH_MODES = new Set(["gbc", "vlm", "ai", "desc"]);
+  const batchConcurrency = async (mode: string): Promise<number> => {
+    if (!VLM_BATCH_MODES.has(mode) || !vlmChat) return 3;
+    try {
+      const cap = await vlmCapacity(vlmChat);
+      return Math.max(1, Math.min(3, cap.concurrency || 1));
+    } catch {
+      // 探测失败按单并发：宁可慢一轮，不许几个请求挤同一张卡把它拖死
+      return 1;
+    }
+  };
+
+  const runReverseBatch = async (
+    targets: Generation[], mode: string, opts: { keepActive?: boolean } = {},
+  ) => {
     if (targets.length === 0) return;
     if (!vlmChat && !LOCAL_TAG_MODES.includes(mode)) { showToast(vlmGapMessage(settings), "error"); return; }
+    // 启动即标记全部目标为忙：堵住 createJob/容量探测两段 await 窗口（否则这期间按钮仍可点、可重复提交）。
+    // 不在本批里的别的图不受影响、仍可点；逐张完成后在 worker finally 里各自解锁。
+    targets.forEach((g) => markTagging(g.id, true));
     const labelOf = (g: Generation) => g.prompt?.slice(0, 12) || g.id.slice(0, 8);
     let jobId = "";
     try {
@@ -1564,6 +1906,10 @@ export function RepoGallery({
         targets.length > 1 ? `反推标签（${targets.length} 张）` : `反推标签 · ${tagModeLabel(mode)}`,
         targets.length);
       jobId = created.job_id;
+      // 登记目标资产：「后台活动」点这条 job 即深链回该图详情（单图＝那张；批量＝首张）。
+      registerJobTarget(jobId, targets[0]);
+      // 并发按机器能力定：本机 8 GB 卡 + 4.6 GB 模型 ⇒ 后端会回 1（逐张跑，不互相挤）
+      const conc = await batchConcurrency(mode);
       const queue = [...targets];
       let ok = 0; let failed = 0;
       const errs: string[] = [];   // 汇总失败原因，收尾一次性提示（逐张弹会刷屏）
@@ -1571,22 +1917,27 @@ export function RepoGallery({
         while (queue.length > 0) {
           const g = queue.shift();
           if (!g) return;
-          setTagging(g.id);
-          try {
-            const r = await reverseOne(g, mode);
-            if (r.ok) ok += 1;
-            else { failed += 1; errs.push(`「${labelOf(g)}」：${r.summary}`); }
+    try {
+      const r = await reverseOne(g, mode, opts.keepActive === true);
+      if (r.ok) {
+        ok += 1;
+        // 版本 bundle 重拉：新的一版快照（标签/描述/GBC 场景图）立刻进版本下拉
+        const rid = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
+        void refreshAssetSnaps(g.id, rid);
+      }
+      else { failed += 1; errs.push(`「${labelOf(g)}」：${r.summary}`); }
           } catch (e) {
             failed += 1;
             errs.push(`「${labelOf(g)}」：${(e as Error).message}`);
           } finally {
+            markTagging(g.id, false);   // 逐张解锁：集合按 id 删，不会擦掉并发里别人那张的转圈
             await tickJob(jobId);
-            // 不在这里清 tagging：并发 3 时先完成的 worker 会把别人的转圈也擦掉
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(3, targets.length) }, () => worker()));
-      const detail = `成功 ${ok} / 失败 ${failed}`;
+      await Promise.all(Array.from({ length: Math.min(conc, targets.length) }, () => worker()));
+      const detail = `成功 ${ok} / 失败 ${failed}`
+        + (targets.length > 1 ? `（并发 ${conc}）` : "");
       await finishJob(jobId, "done", { detail });
       const head = errs.length > 0 ? `${detail}；首条失败：${errs[0]}` : detail;
       const copyHint = mode === "gbc" ? "复制官方布局 JSON" : "复制标签 / 复制提示词";
@@ -1598,25 +1949,63 @@ export function RepoGallery({
       if (jobId) { await finishJob(jobId, "failed", { error: (e as Error).message }); }
       showToast(`反推失败：${(e as Error).message}`, "error");
     } finally {
-      setTagging(null);
+      targets.forEach((g) => markTagging(g.id, false));   // 兜底：早退/异常路径也解锁（逐张已解过，幂等）
     }
   };
 
   const runTag = (g: Generation) => void runReverseBatch([g], tagMode);
+
+  // 当前模式的快照 model 值（与后端 add_tag_snapshot 的 model 同源）：wd14/pixai＝打标器
+  // spec id、gbc＝"gbc"、vlm/ai＝模式名；desc/tipo 不产快照 ⇒ 空串（无预检、无弹窗）。
+  const tagMethodModel = (mode: string) =>
+    mode === "gbc" ? "gbc"
+      : mode === "vlm" || mode === "ai" ? mode
+        : mode === "wd14" || mode === "pixai" ? taggerForMode(mode)
+          : "";
+
+  // 批量打标冲突弹窗（2026-11-18 用户定案）：所选里已有「同方式」快照 ⇒ 问跳过还是覆盖；
+  // 不同方式的旧快照不在预检结果里 ⇒ 重打就是再存一版新快照，不打扰。
+  const [tagDupAsk, setTagDupAsk] = useState<
+    { targets: GenWithRepo[]; already: string[]; mode: string } | null>(null);
+
+  const runTagDupResolution = (resolution: "skip" | "overwrite" | "coexist") => {
+    const ask = tagDupAsk;
+    setTagDupAsk(null);
+    if (!ask) return;
+    const skip = new Set(ask.already);
+    const targets = resolution === "skip"
+      ? ask.targets.filter((g) => !skip.has(g.id))
+      : ask.targets;
+    if (targets.length === 0) { showToast("所选全部已用此方式打过标，没有要打的图。", "error"); return; }
+    // 并存：重打全部，但已打过标的新快照只入库、旧版保持生效（首次打标照常激活）
+    void runReverseBatch(targets, ask.mode, { keepActive: resolution === "coexist" });
+  };
 
   // 批量反推所选（按当前模式；wd14/ai/vlm/desc 四种都支持）
   const runTagBatch = () => {
     const ids = new Set(selected);
     const targets = items.filter((g) => ids.has(g.id));
     if (targets.length === 0) { showToast("请先选择要反推的图片。", "error"); return; }
-    void runReverseBatch(targets, tagMode);
+    const method = tagMethodModel(tagMode);
+    if (!method) { void runReverseBatch(targets, tagMode); return; }
+    void (async () => {
+      let already: string[] = [];
+      try {
+        already = (await tagPreflight(targets.map((g) => g.id), method)).tagged || [];
+      } catch { /* 预检失败不拦批量：按覆盖走 */ }
+      if (already.length > 0) setTagDupAsk({ targets, already, mode: tagMode });
+      else void runReverseBatch(targets, tagMode);
+    })();
   };
 
   // ── 批量转移到组（2026-11-16）────────────────────────────────────────
   // 组是虚拟文件夹：移动而非复制（一张图只在一个组里）。目标组为空＝移出组，
   // 图回到所属仓库文件夹。移动成功要刷新两处：本视图列表 + 上层文件夹摘要。
   const groupNameOf = (id: string) => assetGroups?.find((g) => g.id === id)?.name || "组";
-  const runMove = async (targetGroupId: string) => {
+  const groupPathOf = (id: string) => (
+    groupDisplayPath(assetGroups || [], newGroupRepoChoices, id).join(" / ") || groupNameOf(id)
+  );
+  const runMove = async (targetGroupId: string, targetPath?: string) => {
     if (!onMoveToGroup || selected.size === 0) return;
     const ids = [...selected];
     setMoveBusy(true);
@@ -1627,7 +2016,7 @@ export function RepoGallery({
       setMoveOpen(false);
       refresh();
       showToast(targetGroupId
-        ? `已把 ${moved} 张转移到组「${groupNameOf(targetGroupId)}」`
+        ? `已把 ${moved} 张转移到组「${targetPath || groupPathOf(targetGroupId)}」`
         : `已把 ${moved} 张移出组（回到所属仓库文件夹）`, "success");
     } catch (e) {
       showToast(`转移失败：${(e as Error).message}`, "error");
@@ -1644,13 +2033,19 @@ export function RepoGallery({
     if (!name || !onCreateGroup || moveBusy) return;
     let created: AssetGroupSummary | null = null;
     try {
-      created = await onCreateGroup(name);
+      // 组视图里新建 ⇒ 子组（父组＝当前组）；仓库视图里新建 ⇒ 顶层组（归属＝所选仓库）
+      created = await onCreateGroup(name, groupId || undefined, groupId ? undefined : newGroupRepo || undefined);
     } catch {
       created = null;
     }
     if (!created) { showToast("新建组失败：组名可能重复或为空。", "error"); return; }
     setNewGroupName("");
-    await runMove(created.id);
+    const createdPath = groupDisplayPath(
+      [...(assetGroups || []).filter((group) => group.id !== created.id), created],
+      newGroupRepoChoices,
+      created.id,
+    ).join(" / ") || created.name;
+    await runMove(created.id, createdPath);
   };
 
   // 切换标签版本快照：**乐观更新**——后端要重嵌入整条文档（实测 ≈1.6s），
@@ -1675,6 +2070,87 @@ export function RepoGallery({
     } catch (e) {
       patchItem(g.id, { tags: prev.tags, active_tag_snapshot: prev.active });
       showToast(`切换版本失败：${(e as Error).message}`, "error");
+    }
+  };
+
+  // 字段版本切换（2026-11-18）：乐观更新 + 失败回滚，语义同 activateSnapshot——
+  // 描述/提示词切版后端要重嵌/重索引，不能挡 UI。gbc_scene 的 value 是详情面板
+  // 同构的视图（outline/布局已由后端按该版算好）⇒ 直接替换 GBC 缓存。
+  const activateField = async (g: Generation, field: FieldSnapshotFieldName, snapshotId: string) => {
+    const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
+    const state = assetSnaps[g.id]?.[field];
+    if (!state) return;
+    const target = state.snapshots.find((s) => s.id === snapshotId);
+    const prev = {
+      state,
+      gbc: field === "gbc_scene" ? gbcGraphs[g.id] : undefined,
+      fieldValue: field === "prompt" ? g.prompt : g.description,
+    };
+    const asText = (v: unknown) => (typeof v === "string" ? v : "");
+    const asView = (v: unknown) => (v && typeof v === "object" ? (v as SavedGbc) : undefined);
+    setAssetSnaps((m) => ({
+      ...m,
+      [g.id]: { ...m[g.id], [field]: { snapshots: state.snapshots, active: snapshotId } },
+    }));
+    if (field === "gbc_scene" && target && asView(target.value)) {
+      // 切到另一版场景图：在途布局要么写到旧图、要么和新图对不上 ⇒ 先中断
+      cancelMoss(g.id);
+      setGbcGraphs((mm) => ({ ...mm, [g.id]: asView(target.value)! }));
+    } else if (field === "prompt") {
+      patchItem(g.id, { prompt: asText(target?.value) });
+    } else if (field === "description") {
+      patchItem(g.id, { description: asText(target?.value) });
+    }
+    try {
+      const r = await activateFieldSnapshot(g.id, repoId, field, snapshotId, embed);
+      setAssetSnaps((m) => ({
+        ...m,
+        [g.id]: { ...m[g.id], [field]: { snapshots: r.snapshots, active: r.active } },
+      }));
+      if (field === "gbc_scene" && asView(r.value)) {
+        setGbcGraphs((mm) => ({ ...mm, [g.id]: asView(r.value)! }));
+        autoLayoutFor.current = "";   // 切到的版本没存布局 ⇒ 允许自动补一次
+      } else if (field === "prompt") {
+        patchItem(g.id, { prompt: asText(r.value) });
+      } else if (field === "description") {
+        patchItem(g.id, { description: asText(r.value) });
+      }
+      showToast("已切换到该版本。", "success");
+    } catch (e) {
+      setAssetSnaps((m) => ({ ...m, [g.id]: { ...m[g.id], [field]: prev.state } }));
+      if (field === "gbc_scene" && prev.gbc) setGbcGraphs((mm) => ({ ...mm, [g.id]: prev.gbc! }));
+      else if (field === "prompt") patchItem(g.id, { prompt: prev.fieldValue ?? "" });
+      else if (field === "description") patchItem(g.id, { description: prev.fieldValue ?? "" });
+      showToast(`切换版本失败：${(e as Error).message}`, "error");
+    }
+  };
+
+  // 删字段版本：以后端返回为准（删当前版回退最后一版且值跟着走；全删则 GBC 段消失）
+  const removeFieldSnapshot = async (g: Generation, field: FieldSnapshotFieldName, snapshotId: string) => {
+    const repoId = (g as GenWithRepo).repoId || g.repo_id || repoIds[0];
+    try {
+      const r = await deleteFieldSnapshot(g.id, repoId, field, snapshotId, embed);
+      setAssetSnaps((m) => ({
+        ...m,
+        [g.id]: { ...m[g.id], [field]: { snapshots: r.snapshots, active: r.active } },
+      }));
+      const asView = (v: unknown) => (v && typeof v === "object" ? (v as SavedGbc) : undefined);
+      if (field === "gbc_scene") {
+        // 删版本 / 删空场景图：在途布局已经注定写不进去（行没了）或会写回刚删的图
+        // ⇒ 必须中断并把「生成中」清掉，否则按钮永久 disabled（2026-11-19 真机）。
+        cancelMoss(g.id);
+        const view = asView(r.value);
+        if (view) setGbcGraphs((mm) => ({ ...mm, [g.id]: view }));
+        else setGbcGraphs((mm) => { const { [g.id]: _gone, ...rest } = mm; return rest; });
+        autoLayoutFor.current = "";   // 回退后的版本没存布局 ⇒ 允许自动补一次
+      } else if (field === "prompt") {
+        patchItem(g.id, { prompt: typeof r.value === "string" ? r.value : "" });
+      } else if (field === "description") {
+        patchItem(g.id, { description: typeof r.value === "string" ? r.value : "" });
+      }
+      showToast("已删除该版本。", "success");
+    } catch (e) {
+      showToast(`删除版本失败：${(e as Error).message}`, "error");
     }
   };
 
@@ -1736,6 +2212,22 @@ export function RepoGallery({
       showToast(`视觉索引失败：${(error as Error).message}`, "error");
     } finally {
       setVisualIndexing(false);
+    }
+  };
+
+  // 补语义索引：只唤醒后台补齐线程，不在请求里嵌入。嵌入配置填错整批失败后，
+  // worker 会指数退避（封顶 10 分钟）——改好配置点这里立刻开跑，不必再导入一个文件。
+  const reindexSemantic = async () => {
+    setSemanticReindexing(true);
+    try {
+      const result = await reindexAssets();
+      showToast(result.pending > 0
+        ? `已唤醒语义索引补齐：${result.pending} 条待补，进度看「后台活动」。`
+        : "语义索引已是最新：没有待补的资产。", "success");
+    } catch (error) {
+      showToast(`补语义索引失败：${(error as Error).message}`, "error");
+    } finally {
+      setSemanticReindexing(false);
     }
   };
 
@@ -1916,7 +2408,7 @@ export function RepoGallery({
     setPage(1);
   };
 
-  const maintBusy = !!describeJobId || visualIndexing || thumbnailing || pruning || orphanPruning;
+  const maintBusy = !!describeJobId || visualIndexing || semanticReindexing || thumbnailing || pruning || orphanPruning;
   // 结果计数：服务端给了 total 且没有客户端筛选时用 total（无限滚动下已加载 < 总数）；
   // 搜索/回收站/客户端筛选的结果集在内存里，直接数 sorted。
   const matchTotal = trashMode ? trashItems.length
@@ -2060,9 +2552,9 @@ export function RepoGallery({
                             <button key={g.id} role="menuitem" disabled={moveBusy}
                               onClick={() => void doMoveToGroup(g.id)}>
                               <Folder size={13} />
-                              {/* 组中组：菜单显示祖先路径（A / B / C），重名子组不会认错 */}
-                              <span className="asset-move-name">
-                                {groupAncestorPath(assetGroups || [], g.id).map((n) => n.name).join(" / ") || g.name}
+                              {/* 组中组：菜单显示完整仓库/组路径，重名子组不会认错 */}
+                              <span className="asset-move-name" title={groupPathOf(g.id)}>
+                                {groupPathOf(g.id)}
                               </span>
                               <span className="asset-move-count">{g.count}</span>
                             </button>
@@ -2072,9 +2564,25 @@ export function RepoGallery({
                           )}
                           {onCreateGroup && (
                             <div className="asset-move-new">
+                              {!groupId && (
+                                <select
+                                  aria-label="新组归属仓库"
+                                  value={newGroupRepo}
+                                  disabled={moveBusy}
+                                  title="选择组卡显示在哪个仓库下；组内图片仍可来自任意仓库"
+                                  onChange={(e) => setNewGroupRepo(e.target.value)}
+                                >
+                                  <option value="">资产库根目录</option>
+                                  {(newGroupRepoChoices).map((repo) => (
+                                    <option key={repo.id} value={repo.id}>
+                                      {repoPickPath(newGroupRepoChoices, repo.id).join(" / ") || repo.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                               <input
                                 value={newGroupName}
-                                placeholder="新建组并转移…"
+                                placeholder={groupId ? "新建子组并转移…" : "新建组并转移…"}
                                 onChange={(e) => setNewGroupName(e.target.value)}
                                 onKeyDown={(e) => { if (e.key === "Enter") void createGroupAndMove(); }}
                               />
@@ -2118,7 +2626,7 @@ export function RepoGallery({
               <div className="asset-maint" ref={maintRef}>
                 <button className="btn" aria-haspopup="menu" aria-expanded={maintOpen}
                   onClick={() => setMaintOpen((v) => !v)}
-                  title="维护：同步体检 / 自动描述 / 视觉索引 / 补缩略图 / 清理裂图 / 清理孤儿仓库">
+                  title="维护：同步体检 / 自动描述 / 视觉索引 / 补语义索引 / 补缩略图 / 清理裂图 / 清理孤儿仓库">
                   维护{maintBusy ? "（进行中）" : ""}
                   <ChevronDown size={14} style={{ verticalAlign: "-2px", marginLeft: 4 }} />
                 </button>
@@ -2138,6 +2646,11 @@ export function RepoGallery({
                       title="把图片画面编码成向量，供「语义搜索按图匹配」用——不生成描述文字。组视图只索引当前组（含子组）的图。要生成描述请点「自动描述缺失资产」">
                       {visualIndexing ? "构建视觉索引（进行中）" : "构建视觉索引"}
                     </button>
+                    <button role="menuitem" disabled={semanticReindexing}
+                      onClick={() => { setMaintOpen(false); void reindexSemantic(); }}
+                      title="把提示词/标签/描述编码成文本向量（走设置里的嵌入模型），供语义搜索用。平时后台自动补；嵌入配置改好后点这里立刻开跑，不用等退避。全库范围，与「构建视觉索引」是两条链">
+                      {semanticReindexing ? "补语义索引（进行中）" : "补语义索引"}
+                    </button>
                     <button role="menuitem" disabled={thumbnailing}
                       onClick={() => { setMaintOpen(false); buildThumbs(); }}
                       title="为本仓库历史图片补生成缩略图（长边 512，网格加载更快；新图入库时已自动生成）">
@@ -2147,6 +2660,11 @@ export function RepoGallery({
                       onClick={() => { setMaintOpen(false); doPrune(); }}
                       title="删除指向本机图但磁盘文件已不存在的裂图记录（多因手动删文件留下）">
                       {pruning ? "清理裂图（进行中）" : "清理裂图"}
+                    </button>
+                    <button role="menuitem" disabled={repairing}
+                      onClick={() => { setMaintOpen(false); doRepairPaths(); }}
+                      title="校正「文件在 pictures/ 子目录、记录却指向上一级」的错误导入记录——这类记录清理裂图清不掉、列表却一直裂图">
+                      {repairing ? "校正路径（进行中）" : "校正图片路径"}
                     </button>
                     <button role="menuitem" disabled={orphanPruning}
                       onClick={() => { setMaintOpen(false); doOrphanPrune(); }}
@@ -2246,6 +2764,9 @@ export function RepoGallery({
                     onLoad={(e) => {
                       // 量到真实宽高比 ⇒ 回填供均列重排（60ms 批量合并，避免每张都重渲）
                       noteRatio(g.id, e.currentTarget.naturalWidth / e.currentTarget.naturalHeight);
+                      // 2026-11-29：撤掉未加载态的兜底高度（见 styles.css .gallery-cell img），
+                      // 否则超宽图会被 120px 垫高、留一条空档。
+                      e.currentTarget.classList.add("is-loaded");
                     }}
                     onError={(e) => {
                       // 2026-10-18 裂图修复：缩略图坏 ⇒ 回退原图；原图也坏 ⇒ 记为裂图
@@ -2360,6 +2881,31 @@ export function RepoGallery({
           onCancel={() => setBatchDel(false)}
         />
       )}
+      {/* 批量打标冲突（2026-11-18）：所选里有同方式快照 ⇒ 问跳过还是覆盖；不同方式直接新快照不拦 */}
+      {tagDupAsk && (
+        <AlertModal
+          title="批量打标"
+          message={`已选 ${tagDupAsk.targets.length} 张，其中 ${tagDupAsk.already.length} 张`
+            + `已用「${tagModeLabel(tagDupAsk.mode)}」打过标（同一方式重打会新增一版快照）。`}
+          actions={[
+            {
+              label: `跳过已打标（打 ${tagDupAsk.targets.length - tagDupAsk.already.length} 张）`,
+              onClick: () => runTagDupResolution("skip"),
+            },
+            {
+              label: "新建快照并存（旧版保持生效）",
+              onClick: () => runTagDupResolution("coexist"),
+            },
+            {
+              label: `全部覆盖（重打 ${tagDupAsk.targets.length} 张）`,
+              onClick: () => runTagDupResolution("overwrite"),
+              primary: true,
+            },
+            { label: "取消", onClick: () => setTagDupAsk(null) },
+          ]}
+          onClose={() => setTagDupAsk(null)}
+        />
+      )}
       {/* P1-2 回收站：彻底删除 / 清空都要二次确认（不可恢复） */}
       {purgeTarget && (
         <ConfirmModal
@@ -2437,7 +2983,12 @@ export function RepoGallery({
                           el.src = fallback;
                         }
                       }}
-                      style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: "zoom-in" }} />
+                      style={{
+                        maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: "zoom-in",
+                        // 2026-11-29：加载完成前没有内在尺寸会塌成 0（同网格那条的孪生病），
+                        // 给个最小占位，量到真实尺寸后由 maxWidth/maxHeight 接管。
+                        minWidth: 160, minHeight: 120,
+                      }} />
                   )}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0, fontSize: 12, color: "var(--text-muted)" }}>
@@ -2583,7 +3134,19 @@ export function RepoGallery({
               ) : null}
               <DetailSection
                 title="提示词"
-                extra={active.prompt ? <CopyButton text={active.prompt} className="img-tool" /> : null}
+                extra={(
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {activeSnaps?.prompt && activeSnaps.prompt.snapshots.length > 0 && (
+                      <FieldVersionPill
+                        state={activeSnaps.prompt}
+                        title={`提示词版本（共 ${activeSnaps.prompt.snapshots.length} 版；切换只换当前生效版，旧版随时可切回）`}
+                        onChange={(sid) => void activateField(active, "prompt", sid)}
+                        onDelete={(sid) => void removeFieldSnapshot(active, "prompt", sid)}
+                      />
+                    )}
+                    {active.prompt ? <CopyButton text={active.prompt} className="img-tool" /> : null}
+                  </span>
+                )}
               >
                 <div style={{ fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
                   {active.prompt || "（无提示词记录）"}
@@ -2600,7 +3163,31 @@ export function RepoGallery({
                   </div>
                 )}
               </DetailSection>
-              <DetailSection title="视觉描述">
+              <DetailSection
+                title="视觉描述"
+                extra={(
+                  <>
+                    {activeSnaps?.description && activeSnaps.description.snapshots.length > 0 && (
+                      <FieldVersionPill
+                        state={activeSnaps.description}
+                        title={`描述版本（共 ${activeSnaps.description.snapshots.length} 版；每次反推存一版，切换只换当前生效版）`}
+                        onChange={(sid) => void activateField(active, "description", sid)}
+                        onDelete={(sid) => void removeFieldSnapshot(active, "description", sid)}
+                      />
+                    )}
+                    {activeIsImage && (
+                      <button className="tag-pill" style={{ marginLeft: 6 }}
+                        disabled={taggingIds.has(active.id)}
+                        title={TAG_MODE_HINT.desc}
+                        onClick={() => void runReverseBatch([active], "desc")}>
+                        <span className="tag-pill-label">
+                          {taggingIds.has(active.id) ? "生成中…" : active.description ? "重写描述" : "写描述"}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+              >
                 {active.description
                   ? (
                     <>
@@ -2613,14 +3200,16 @@ export function RepoGallery({
                   )
                   : (
                     <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      还没有视觉描述——把反推模式切到「视觉描述（只写描述）」后点反推即可生成。
+                      {activeIsImage
+                        ? "还没有视觉描述——点右上角「写描述」即可生成（只写描述，不碰标签）。"
+                        : "还没有视觉描述。"}
                     </div>
                   )}
               </DetailSection>
               <DetailSection title="标签">
                 <GalleryTags
                   g={active}
-                  tagging={tagging === active.id}
+                  tagging={taggingIds.has(active.id)}
                   onAdd={(t) => addTag(active, t)}
                   onRemove={(t) => removeTag(active, t)}
                   onTag={() => runTag(active)}
@@ -2630,6 +3219,7 @@ export function RepoGallery({
                   taggerModel={taggerForMode(tagMode)}
                   onTagger={setTaggerModel}
                   onActivateSnapshot={(sid) => activateSnapshot(active, sid)}
+                  onDeleteSnapshot={(sid) => void removeSnapshot(active, sid)}
                   onSearch={(t) => { setTagQuery(`${t}，`); setPage(1); setActive(null); }}
                   onAppendSearch={(t) => {
                     // 追加到已有搜索词，末尾自带「，」方便继续加下一个标签
@@ -2652,70 +3242,112 @@ export function RepoGallery({
                   )}
                 </div>
               </DetailSection>
-              {activeGbc?.ok && activeGbc.outline && (
-                <DetailSection title="GBC 场景图">
-                  <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                    {activeGbc.outline.entities.map((e) => (
-                      <div key={e.name}>
-                        <strong>{e.name}</strong>{e.caption ? `：${e.caption}` : ""}
-                      </div>
-                    ))}
-                    {activeGbc.outline.relations.map((r, i) => (
-                      <div key={`rel-${i}`} style={{ color: "var(--text-muted)", marginTop: 2 }}>{r}</div>
-                    ))}
-                    {activeGbc.outline.entities.length === 0 && (
-                      <div style={{ color: "var(--text-muted)" }}>
-                        这张图没有解析出物体（可换一段场景描述重跑）。
-                      </div>
-                    )}
-                  </div>
-                  <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                    {activeGbc.moss_layout?.layout && (
-                      <CopyButton
-                        text={JSON.stringify(activeGbc.moss_layout.layout, null, 2)}
-                        label="复制官方布局 JSON"
-                        className="btn"
-                      />
-                    )}
-                    {!activeGbc.moss_layout?.layout && mossBusy[active.id] && (
-                      <span className="field-hint">官方布局生成中…</span>
-                    )}
-                  </div>
-                  {activeGbc.moss_layout?.layout && (
-                    <p className="field-hint" style={{ marginTop: 4 }}>
-                      官方布局 bbox 以原图中心为原点（y 在前）；MOSS 出图尺寸必须等于原图，否则框会整体偏移。
-                    </p>
+              {activeIsImage && ((activeGbc?.ok && activeGbc.outline) || active.tags.length > 0) && (
+                <DetailSection
+                  title="GBC 场景图"
+                  extra={(
+                    <>
+                      {activeSnaps?.gbc_scene && activeSnaps.gbc_scene.snapshots.length > 0 && (
+                        <FieldVersionPill
+                          state={activeSnaps.gbc_scene}
+                          title={`场景图版本（共 ${activeSnaps.gbc_scene.snapshots.length} 版；每次重跑存一版，切换连官方布局一起回到该版）`}
+                          onChange={(sid) => void activateField(active, "gbc_scene", sid)}
+                          onDelete={(sid) => void removeFieldSnapshot(active, "gbc_scene", sid)}
+                        />
+                      )}
+                      {/* 生成按钮挪到面板标题旁（2026-11-18 拆按钮）：复用上方已有标签快照，
+                          不重新打标、不新建标签版本；无标签时后端会提示先打标。 */}
+                      <button className="tag-pill" style={{ marginLeft: 6 }}
+                        disabled={gbcBusy}
+                        title={TAG_MODE_HINT.gbc}
+                        onClick={() => void runReverseBatch([active], "gbc")}>
+                        <span className="tag-pill-label">
+                          {gbcBusy ? "生成中…"
+                            : activeGbc?.ok && activeGbc.outline ? "重跑场景图" : "生成场景图"}
+                        </span>
+                      </button>
+                    </>
                   )}
-                  {mossErrors[active.id] && (
-                    <p className="field-hint" style={{ marginTop: 4, color: "var(--danger, #d33)" }}>
-                      {mossErrors[active.id]}（重新打开详情会自动重试）
-                    </p>
-                  )}
-                  {activeGbc.moss_layout?.layout && activeGbc.moss_layout.parts && (
-                    <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.7 }}>
-                      <div><strong>Style</strong>：{activeGbc.moss_layout.parts.style}</div>
-                      {activeGbc.moss_layout.parts.cast.length > 0 && (
-                        <div style={{ marginTop: 2 }}>
-                          <strong>角色卡</strong>
-                          {activeGbc.moss_layout.parts.cast.map((c) => (
-                            <div key={c.name} style={{ color: "var(--text-muted)" }}>{c.name}：{c.card}</div>
+                >
+                  {activeGbc?.ok && activeGbc.outline ? (
+                    <>
+                      <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+                        {activeGbc.outline.entities.map((e) => (
+                          <div key={e.name}>
+                            <strong>{e.name}</strong>{e.caption ? `：${e.caption}` : ""}
+                          </div>
+                        ))}
+                        {activeGbc.outline.relations.map((r, i) => (
+                          <div key={`rel-${i}`} style={{ color: "var(--text-muted)", marginTop: 2 }}>{r}</div>
+                        ))}
+                        {activeGbc.outline.entities.length === 0 && (
+                          <div style={{ color: "var(--text-muted)" }}>
+                            这张图没有解析出物体（可换一段场景描述重跑）。
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        {activeGbc.moss_layout?.layout && (
+                          <CopyButton
+                            text={JSON.stringify(activeGbc.moss_layout.layout, null, 2)}
+                            label="复制官方布局 JSON"
+                            className="btn"
+                          />
+                        )}
+                        {!activeGbc.moss_layout?.layout && mossBusy[active.id] && (
+                          <span className="field-hint">官方布局生成中…</span>
+                        )}
+                      </div>
+                      {activeGbc.moss_layout?.layout && (
+                        <p className="field-hint" style={{ marginTop: 4 }}>
+                          官方布局 bbox 以原图中心为原点（y 在前）；MOSS 出图尺寸必须等于原图，否则框会整体偏移。
+                        </p>
+                      )}
+                      {mossErrors[active.id] && (
+                        <p className="field-hint" style={{ marginTop: 4, color: "var(--danger, #d33)" }}>
+                          {mossErrors[active.id]}（重新打开详情会自动重试）
+                        </p>
+                      )}
+                      {activeGbc.moss_layout?.layout && activeGbc.moss_layout.parts && (
+                        <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.7 }}>
+                          <div><strong>Style</strong>：{activeGbc.moss_layout.parts.style}</div>
+                          {activeGbc.moss_layout.parts.cast.length > 0 && (
+                            <div style={{ marginTop: 2 }}>
+                              <strong>角色卡</strong>
+                              {activeGbc.moss_layout.parts.cast.map((c) => (
+                                <div key={c.name} style={{ color: "var(--text-muted)" }}>{c.name}：{c.card}</div>
+                              ))}
+                            </div>
+                          )}
+                          <div style={{ marginTop: 2 }}>
+                            <strong>逐项描述</strong>
+                            {activeGbc.moss_layout.parts.items.map((it, i) => (
+                              <div key={`${it.name}-${i}`} style={{ color: "var(--text-muted)" }}>
+                                {it.name}：{it.caption}
+                              </div>
+                            ))}
+                          </div>
+                          <div style={{ marginTop: 2, color: "var(--text-muted)" }}>
+                            由 {activeGbc.moss_layout.model || "视觉模型"} 生成
+                            {activeGbc.moss_layout.elapsed_s
+                              ? `（${Math.round(activeGbc.moss_layout.elapsed_s)}s）` : ""}；
+                            style 与角色卡已折进 summary.caption（官方格式没有独立字段）。
+                          </div>
+                        </div>
+                      )}
+                      {activeGbc.moss_layout?.audit?.warnings && activeGbc.moss_layout.audit.warnings.length > 0 && (
+                        <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.7 }}>
+                          <strong>画面审计</strong>
+                          <span style={{ color: "var(--text-muted)" }}>（标签与画面对账，建议补标签）</span>
+                          {activeGbc.moss_layout.audit.warnings.map((w, i) => (
+                            <div key={`audit-${i}`} style={{ color: "var(--warning, #c80)" }}>{w}</div>
                           ))}
                         </div>
                       )}
-                      <div style={{ marginTop: 2 }}>
-                        <strong>逐项描述</strong>
-                        {activeGbc.moss_layout.parts.items.map((it, i) => (
-                          <div key={`${it.name}-${i}`} style={{ color: "var(--text-muted)" }}>
-                            {it.name}：{it.caption}
-                          </div>
-                        ))}
-                      </div>
-                      <div style={{ marginTop: 2, color: "var(--text-muted)" }}>
-                        由 {activeGbc.moss_layout.model || "视觉模型"} 生成
-                        {activeGbc.moss_layout.elapsed_s
-                          ? `（${Math.round(activeGbc.moss_layout.elapsed_s)}s）` : ""}；
-                        style 与角色卡已折进 summary.caption（官方格式没有独立字段）。
-                      </div>
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      还没有场景图——点右上角「生成场景图」，复用上方已有标签产出实体/关系图与官方布局 JSON（不重新打标、不新建标签版本）。
                     </div>
                   )}
                 </DetailSection>
@@ -2791,11 +3423,11 @@ export function RepoGallery({
         <div className="modal-mask" onClick={() => setImportPick(null)}>
           <div className="modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginTop: 0 }}>
-              {groupId ? `导入到${groupName ? `「${groupName}」` : "当前组"}` : "导入到哪个作品？"}
+              {groupId ? `导入到${groupName ? `「${groupName}」` : "当前组"}` : "导入到哪个作品/组？"}
             </h3>
             <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 10 }}>
-              点仓库展开小仓库，再点收起；文件存进所选仓库的真实文件夹
-              {groupId ? "，导入后自动归入当前组" : ""}。
+              点仓库/组展开，再点收起；文件存进真实仓库，选组则导完归入该组
+              {groupId ? "（不选组归入当前组）" : ""}。
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 320, overflowY: "auto" }}>
               {importPickRows.map((node) => {
@@ -2824,9 +3456,11 @@ export function RepoGallery({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {node.name}
                     </span>
-                    {node.depth > 0 && (
+                    {node.kind === "group" ? (
+                      <span style={{ marginLeft: 6, fontSize: 11, opacity: 0.7 }}>组</span>
+                    ) : node.depth > 0 ? (
                       <span style={{ marginLeft: 6, fontSize: 11, opacity: 0.7 }}>小仓库</span>
-                    )}
+                    ) : null}
                   </button>
                 );
               })}
@@ -2834,17 +3468,27 @@ export function RepoGallery({
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
               <span style={{ fontSize: 12, color: "var(--text-muted)", flex: "1 1 200px", minWidth: 0 }}>
                 共 {importPick.length} 个文件
-                {pickTargetLabel ? ` · 存入 ${pickTargetLabel}` : ""}
-                {groupId ? ` → 归入${groupName ? `「${groupName}」` : "当前组"}` : ""}
+                {pickGroup
+                  ? ` · 存入 ${repoPickPath(importChoices, pickGroupRepo).join(" / ") || "真实仓库"} → 归入「${pickTargetLabel}」`
+                  : pickTargetLabel ? ` · 存入 ${pickTargetLabel}` : ""}
+                {groupId && !pickGroup ? ` → 归入${groupName ? `「${groupName}」` : "当前组"}` : ""}
               </span>
               <button className="btn" onClick={() => setImportPick(null)}>取消</button>
               <button className="btn primary" disabled={!pickTarget || importing}
                 onClick={() => {
                   const files = importPick;
                   setImportPick(null);
+                  if (pickGroup) {
+                    if (!pickGroupRepo) {
+                      showToast("没有可用的作品仓库：请先创建一个作品再导入。", "error");
+                      return;
+                    }
+                    void runImport(pickGroupRepo, files, { groupId: pickGroup.id, groupName: pickGroup.name });
+                    return;
+                  }
                   void runImport(pickTarget, files);
                 }}>
-                {importing ? "导入中…" : groupId ? "导入当前组" : "导入"}
+                {importing ? "导入中…" : pickGroup ? "导入并归组" : groupId ? "导入当前组" : "导入"}
               </button>
             </div>
           </div>

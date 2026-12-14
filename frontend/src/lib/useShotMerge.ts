@@ -58,7 +58,7 @@ export function useShotMerge(input: {
   const retryShotMerge = (messageId: string): boolean => {
     if (!repoId || !outputDir) return false;
     const state = collectShotSequence(messages, messageId);
-    if (!state) return false;
+    if (!state || !canMergeShotSequence({ ...state, hasMerged: false })) return false;
     const urls = orderedShotUrls(state).filter(Boolean);
     if (urls.length !== state.total) return false;
     const key = `${messageId}:${state.sequenceId}`;

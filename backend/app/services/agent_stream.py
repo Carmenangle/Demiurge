@@ -412,9 +412,15 @@ def _ordered_illustration_events(result_text: str, recs: list[dict]) -> list[dic
             "actors": rec.get("actors") or [],
         }
         # V1.5/B1：视频协议可选字段透传（有值才带；旧前端/旧数据宽松忽略）
+        # ⚠ 本列表与 `agent_agency._streamed_illustration_events` **必须逐键一致**，
+        # 且必须是 `chat_stream_protocol.encode_event` 白名单的子集（T15 三层一致性锁）。
         for _key in ("video_mode", "first_frame_desc", "last_frame_desc",
                      "prev_tail_desc", "last_frame_url", "transition", "bridge_prev_slot",
-                     "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type"):
+                     "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type",
+                     "shot_reference_form", "shot_reference_form_source",
+                     # T15：槽级模板开关的通道标记。这两个曾在两层构造器里同时漏掉
+                     # ⇒ `encode_event` 支持也没用（`req.get` 永远拿不到）⇒ 前端收不到。
+                     "image_channel", "video_channel"):
             _value = rec.get(_key)
             if isinstance(_value, str) and _value:
                 request[_key] = _value
@@ -445,6 +451,13 @@ def _ordered_illustration_events(result_text: str, recs: list[dict]) -> list[dic
             request["transition_video_params"] = _video_params_payload(_transition_vr)
         if isinstance(rec.get("scene_spec"), dict) and rec["scene_spec"]:
             request["scene_spec"] = rec["scene_spec"]
+        if isinstance(rec.get("shot_scene_reference"), dict) and rec["shot_scene_reference"]:
+            request["shot_scene_reference"] = rec["shot_scene_reference"]
+        for _key in ("shot_image_references", "shot_character_references",
+                     "shot_character_refs", "shot_missing_character_refs"):
+            _value = rec.get(_key)
+            if isinstance(_value, list) and _value:
+                request[_key] = _value
         events.append({"illustrate_request": request, "id": rec.get("id")})
         cursor = anchor
     if cursor < len(result_text):

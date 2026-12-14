@@ -3,9 +3,16 @@
 // generated/wireContracts（AGENT_INVOCATION_WIRE_FIELDS）合同锁约束。
 import type { AgentInvocationWire } from "../../generated/wireContracts";
 import { workspaceModeForWire, type WorkMode } from "../../lib/viewRouting";
-import type { PresetSampling } from "../../stores/settings";
+import { normalizeGenLang, normalizeUiLang, type GenLang, type PresetSampling, type UiLang } from "../../stores/settings";
 import { chatBody, sseEmbed, type Chat, type Embed } from "./wire";
 import type { FileAttachmentMeta } from "./attachments";
+
+// 生成输出语言解析（follow→界面语言→zh）：编码层唯一口径，调用方传 genLang/uiLang 原值。
+function resolveOutputLangWire(genLang?: GenLang, uiLang?: UiLang): "" | "zh" | "en" | "ja" | "ko" {
+  const gen = normalizeGenLang(genLang);
+  if (gen !== "follow") return gen;
+  return normalizeUiLang(uiLang);
+}
 
 // 2026-09-04：智能体参数预设（前端 camelCase）→ wire 字段（后端 snake_case）。
 // 后端 _roleplay_sampling 读 ctx.preset_sampling，按键逐字段覆盖 builtin sampling。
@@ -100,8 +107,17 @@ export interface AgentInvocation {
   videoTemplateId?: string;
   // 全局模式分镜序列总时长预算（秒，0=后端按模板/正文估算）
   videoDurationHint?: number;
+  /** 生成输出语言（2026-11-29）：genLang 显式值或 follow（编码层按 uiLang 解析成具体语言）。 */
+  outputLang?: GenLang;
+  /** 界面语言：outputLang=follow 时的解析真源（调用方从 settings 透传）。 */
+  uiLang?: UiLang;
   appearanceSource: "worldbook" | "character_card";
   illustrationViewpoint?: "" | "first_person" | "third_person";
+  /** 全局模式参考形态开关：空/"auto"＝按有没有云端 key 判；local/cloud＝用户显式指定。 */
+  referenceFormOverride?: "" | "auto" | "local" | "cloud";
+  /** 显式关闭了 ComfyUI 模板的槽（text2img/img2img/inpaint/reference/video/audio）；
+   *  出现在列表里＝该槽改走设置里的云端模型。 */
+  templateDisabledSlots?: string[];
   illustrationBatchCount?: number;
   characterBaseImages: Record<string, string>;
   illustrationActorNames: string[];
@@ -198,8 +214,16 @@ export function agentInvocationBody(request: AgentInvocation): AgentInvocationWi
     video_prompt_template_id: request.videoPromptTemplateId || "",
     video_template_id: request.videoTemplateId || "",
     video_duration_hint: request.videoDurationHint || 0,
+    // 生成输出语言（属主 stores/settings.ts 的 genLang；follow 在编码层解析成具体语言，
+    // 后端 output_lang.py 只兜非法值→user_state→zh）
+    output_lang: resolveOutputLangWire(request.outputLang, request.uiLang),
     appearance_source: request.appearanceSource,
     illustration_viewpoint: request.illustrationViewpoint || "",
+    reference_form_override:
+      request.referenceFormOverride && request.referenceFormOverride !== "auto"
+        ? request.referenceFormOverride
+        : "",
+    template_disabled_slots: request.templateDisabledSlots || [],
     illustration_batch_count: request.illustrationBatchCount || 0,
     character_base_images: request.characterBaseImages,
     illustration_actor_names: request.illustrationActorNames,

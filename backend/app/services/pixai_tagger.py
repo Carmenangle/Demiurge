@@ -176,6 +176,7 @@ def _preprocess(image_path: Path, input_size: int = INPUT_SIZE, layout: str = "N
     """图片 → [1,3,N,N] 或 [1,N,N,3] float32（等比缩放 → 黑边 pad → /255 → mean/std 0.5）。"""
     import numpy as np
     from PIL import Image, ImageOps
+    from app.services import image_guard  # noqa: F401 — 解码像素上限属主
 
     with Image.open(image_path) as opened:
         img = ImageOps.exif_transpose(opened)

@@ -16,6 +16,14 @@ describe("newChatModel：三个来源各自成型", () => {
     expect(model.id).toBeTruthy();
   });
 
+  it("API 卡默认「继承全局」，不是强制走代理", () => {
+    // 2026-11-29 定案：新建模型的代理默认必须是 inherit。
+    // 旧默认 "on" = 用户显式强制，代理关掉后仍往死地址送 ⇒ 编排等请求挂死
+    //（实测：intern-latest 被设为 on、Clash 未开、7890 无监听，/a 编排永远等不到回复）。
+    // inherit 的语义是「探测到代理就走、探测不到就直连」，这才是该有的默认。
+    expect(newChatModel("api").proxyMode).toBe("inherit");
+  });
+
   it("Ollama 卡预填本机地址、占位 Key 与直连", () => {
     const model = newChatModel("ollama");
 

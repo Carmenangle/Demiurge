@@ -241,6 +241,59 @@ describe("chat stream protocol", () => {
       type: "illustrate_request", prompt: "p", motion: 0, actors: [],
     });
   });
+
+  // 第 134 刀：槽级模板开关 → 提交通道。缺省＝ComfyUI（旧后端不带这两键）。
+  it("decodes per-shot cloud channel markers (第 134 刀)", () => {
+    expect(decodeChatStreamEvent(event("illustrate_request", {
+      prompt: "p", motion: 0, actors: [], image_channel: "cloud", video_channel: "cloud",
+    }))).toEqual({
+      type: "illustrate_request", prompt: "p", motion: 0, actors: [],
+      imageChannel: "cloud", videoChannel: "cloud",
+    });
+  });
+
+  it("通道键缺席或非法值 ⇒ 不写键（旧路径逐字节不变）", () => {
+    for (const extra of [{}, { image_channel: "comfyui" }, { video_channel: "" }]) {
+      expect(decodeChatStreamEvent(event("illustrate_request", {
+        prompt: "p", motion: 0, actors: [], ...extra,
+      }))).toEqual({
+        type: "illustrate_request", prompt: "p", motion: 0, actors: [],
+      });
+    }
+  });
+
+  it("decodes global shot sequence and slot fields", () => {
+    expect(decodeChatStreamEvent(event("illustrate_request", {
+      prompt: "p", motion: 0, actors: [], video_mode: "shots",
+      shot_sequence_id: "seq-1", shot_index: 0, shot_total: 3,
+      shot_type: "establish", shot_duration_s: 8, image_key: "anchor-0",
+      incoming_shot_index: 2, incoming_shot_type: "move",
+      image_channel: "cloud", video_channel: "cloud",
+      bridge_prev_slot: "illo-2:video", batch_index: 1,
+    }))).toEqual({
+      type: "illustrate_request", prompt: "p", motion: 0, actors: [], videoMode: "shots",
+      shotSequenceId: "seq-1", shotIndex: 0, shotTotal: 3,
+      shotType: "establish", shotDurationS: 8, imageKey: "anchor-0",
+      incomingShotIndex: 2, incomingShotType: "move",
+      imageChannel: "cloud", videoChannel: "cloud",
+      bridgePrevSlotId: "illo-2:video", batchIndex: 1,
+    });
+  });
+
+  it.each(["establish", "cut", "move", "move_single"] as const)(
+    "decodes %s shot type",
+    (shotType) => {
+      expect(decodeChatStreamEvent(event("illustrate_request", {
+        prompt: "p", motion: 0, actors: [], shot_type: shotType,
+      }))).toMatchObject({ type: "illustrate_request", shotType });
+    },
+  );
+
+  it("drops unknown shot type", () => {
+    expect(decodeChatStreamEvent(event("illustrate_request", {
+      prompt: "p", motion: 0, actors: [], shot_type: "bogus",
+    }))).toEqual({ type: "illustrate_request", prompt: "p", motion: 0, actors: [] });
+  });
 });
 
 describe("thinking 事件", () => {

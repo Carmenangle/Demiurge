@@ -8,7 +8,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.config import BUILD_TIME_BUDGET_SEC
-from app.services import node_index, structured_output, workflow_build_turn, workflow_graph_rules, workflow_merge
+from app.services import (
+    comfyui_client, node_index, structured_output, workflow_build_turn,
+    workflow_graph_rules, workflow_merge,
+)
 from app.services.pathnames import safe_seg
 
 _LOG = logging.getLogger("uvicorn.error")
@@ -58,6 +61,36 @@ def _trim_catalog(packs: list[dict], per_pack: int = 1500, total: int = 12000) -
     return "\n\n".join(parts)
 
 
+def _ensure_graph_schemas(graph: dict, object_info: dict, comfy_url: str) -> dict:
+    """把模型图里出现、但候选集没覆盖的节点类型补进 object_info。
+
+    候选集现在只含「知识库目录 + RAG 命中 + 公共节点」，模型可能合法地用到一个
+    没被检索到的已装节点。校验/拆缺失节点前必须按图内类型补齐 schema，
+    否则会把「没检索到」误判成「没安装」，把好节点拆掉。
+    只按类型逐个问（实测 0.005~0.03s），绝不回头拉全量 /object_info。
+    """
+    types = sorted({
+        str(node.get("class_type") or "")
+        for node in (graph or {}).values()
+        if isinstance(node, dict) and node.get("class_type")
+    })
+    unknown = [name for name in types if name not in object_info]
+    if not unknown:
+        return object_info
+    manifest = comfyui_client.fetch_object_info_types(comfy_url, tuple(unknown))
+    for name, schema in manifest.items():
+        if isinstance(schema, dict):
+            object_info[name] = schema
+    unasked = [name for name in unknown if name not in manifest]
+    if unasked:
+        # 没问到 ≠ 没安装：先按「未知」保留，绝不能让 split_missing_nodes 把节点拆掉。
+        # 空 schema 不产生必填口要求，校验会跳过它；真正的缺失由下一次同步/校验暴露。
+        _LOG.warning("搭建图内节点 schema 未问到（按未知保留，不当作未安装）: %s", unasked)
+        for name in unasked:
+            object_info[name] = {"input": {}, "output": [], "_schema_unknown": True}
+    return object_info
+
+
 def _missing_hint(missing: list[str], alts: dict | None = None) -> list[str]:
     """把被拆掉的未装节点转成给用户的「推荐安装 + 本机平替」提示（作为 warnings 回前端）。
     alts: {缺失节点: [本机同类平替...]}，有平替就一并告知，让用户知道可换本机已装的。"""
@@ -68,7 +101,7 @@ def _missing_hint(missing: list[str], alts: dict | None = None) -> list[str]:
         for miss, sub in alts.items():
             if sub:
                 lines.append(f"「{miss}」本机可用同类平替：{'、'.join(sub[:5])}（可让我改用这些重搭）")
-    lines.append("若要装缺失的节点：点下方「去安装」按钮会跳到节点管理市场并自动搜索；搜不到就用它给的 Git 链接装。装完「同步节点库」再重搭。")
+    lines.append("若要装缺失的节点：点下方「去安装」按钮会跳到节点管理市场并自动搜索；市场搜不到时点「联网搜 GitHub 仓库」找候选地址，可复制或一键安装。装完「同步节点库」再重搭。")
     return lines
 
 
@@ -222,6 +255,7 @@ def build_graph(chat_fn, *, base_url: str, api_key: str, model: str, proxy: str,
             last_errors = [f"输出解析失败：{e}"]
             convo += f"\n\n上次输出无法解析为 JSON（{e}），请只输出合法 JSON。"
             continue
+        object_info = _ensure_graph_schemas(graph, object_info, comfy_url)
         # 用了没装的节点：还有重试就回喂让 AI 换真实节点；没重试了就拆掉+提示安装
         _missing = [nid for nid, n in graph.items()
                     if isinstance(n, dict) and n.get("class_type", "") not in object_info]
@@ -303,6 +337,7 @@ def build_module(chat_fn, *, base_url: str, api_key: str, model: str, proxy: str
             convo += "\n\n上次没有输出 nodes，请给出本模块要新增的节点。"
             continue
         merged = workflow_merge.merge_module(base, module_nodes, anchors)["graph"]
+        object_info = _ensure_graph_schemas(merged, object_info, comfy_url)
         workflow_graph_rules.fill_combo_defaults(merged, object_info)
         errors = workflow_graph_rules.validate_graph(merged, object_info)
         if not errors:
@@ -368,6 +403,7 @@ def build_direct(chat_fn, *, base_url: str, api_key: str, model: str, proxy: str
                 convo += f"\n\n上次输出无法解析为 JSON（{e}），请只输出合法 JSON。"
                 continue
             return {"ok": False, "graph": {}, "errors": last_errors, "warnings": []}
+        object_info = _ensure_graph_schemas(graph, object_info, comfy_url)
         # 后端自动修：拆幻觉节点 + 规整 combo/补默认/拆错接的 widget 连线
         graph, missing = workflow_graph_rules.split_missing_nodes(graph, object_info)
         workflow_graph_rules.fill_combo_defaults(graph, object_info)
@@ -427,8 +463,8 @@ def build_plan(chat_fn, *, base_url: str, api_key: str, model: str, proxy: str,
     catalog_text = node_catalog or "RAG 本轮未命中；以下方案仅依据 ComfyUI object_info 本机库存。"
     convo = (
         f"用户需求：{need}\n\n"
-        f"【安装状态事实】ComfyUI object_info 共返回 {len(object_info)} 个节点。"
-        "下方接口表中的节点均已确认安装；接口表只是按需求筛选的子集，未出现不代表未安装。"
+        f"【安装状态事实】本轮已从 ComfyUI 按需求取到 {len(object_info)} 个节点 schema（子集，"
+        "不是全量清单）。下方接口表中的节点均已确认安装；未出现不代表未安装。"
         "本轮没有提供【已确认缺失节点】，禁止建议安装或声称节点缺失。\n\n"
         f"【检索参考（不能用于判断安装状态）】\n{catalog_text}"
     )

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Activity, X } from "lucide-react";
 import { subscribeWorkflowBuildActivities, type WorkflowBuildActivity } from "../lib/workflowBuildActivity";
 import { subscribeChatBackgroundActivities, type ChatBackgroundActivity } from "../lib/chatBackgroundActivity";
 import {
   subscribeComfyBackgroundActivities, type ComfyActivityKind, type ComfyBackgroundActivity,
 } from "../lib/comfyBackgroundActivity";
-import { subscribeJobActivities, JOB_KIND_LABEL, type JobActivity } from "../lib/jobActivity";
+import { subscribeJobActivities, JOB_KIND_LABEL, jobTarget, type JobActivity } from "../lib/jobActivity";
+import { type Generation } from "../api/ai/rag";
 import { subscribeSubsystemActivities, type SubsystemActivity } from "../lib/subsystemActivity";
 import {
   subscribePlanTaskActivities,
@@ -37,6 +39,8 @@ export function SupportWidget(props: {
   onOpenChat: (threadId: string) => void;
   /** 点击下载/节点/LoRA 活动时跳到设置对应子视图（models / node-manager / lora-data）。 */
   onOpenSettings?: (subView: string) => void;
+  /** 点击反推/描述/场景图 job 时深链回该资产详情（2026-11-19；目标由前端 registerJobTarget 登记）。 */
+  onOpenAsset?: (gen: Generation) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [activities, setActivities] = useState<WorkflowBuildActivity[]>([]);
@@ -47,7 +51,17 @@ export function SupportWidget(props: {
   const [subsystemActivities, setSubsystemActivities] = useState<SubsystemActivity[]>([]);
   const [fabTop, setFabTop] = useState<number>(() => {
     const value = Number(localStorage.getItem(FAB_TOP_KEY));
-    return Number.isFinite(value) && value > 0 ? value : window.innerHeight - 80;
+    // 快捷工具默认 innerHeight-148 ⇒ 后台活动再高 66px（56 高 + 10 间隙）。
+    const fallback = window.innerHeight - 214;
+    if (!Number.isFinite(value) || value <= 0) return fallback;
+    // 旧默认 `innerHeight-80` 会被 CSS 钉在右下、与快捷工具重叠；一次性抬到快捷工具上方。
+    if (Math.abs(value - (window.innerHeight - 80)) < 8) return fallback;
+    // 两个浮标位置完全相同＝历史锁死/拖动残留，错开 66px，别叠成一个。
+    const quickTop = Number(localStorage.getItem("laf_quick_tools_fab_top"));
+    if (Number.isFinite(quickTop) && Math.abs(value - quickTop) < 8) {
+      return Math.max(8, quickTop - 66);
+    }
+    return value;
   });
   const [hidden, setHidden] = useState(() => localStorage.getItem(FAB_HIDDEN_KEY) === "1");
   const dragRef = useRef<{ moved: boolean; startY: number; startTop: number } | null>(null);
@@ -114,7 +128,7 @@ export function SupportWidget(props: {
       <span className="support-fab-emblem" aria-hidden="true" />
     </button>
   );
-  return (
+  return createPortal(
     <div className="support-panel">
       <header><span>后台活动</span><button className="icon-btn" onClick={() => setOpen(false)}><X size={18} /></button></header>
       <div className="support-body">
@@ -128,9 +142,13 @@ export function SupportWidget(props: {
         ))}
         {[...runningJobs, ...failedJobs].map((job) => {
           const pct = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+          const target = jobTarget(job.id);
+          const clickable = !!target && !!props.onOpenAsset;
           return (
             <div key={`job-${job.id}`} className="support-activity"
-              style={{ display: "block", textAlign: "left" }}>
+              style={{ display: "block", textAlign: "left", cursor: clickable ? "pointer" : "default" }}
+              title={clickable ? "点击打开该资产详情" : undefined}
+              onClick={clickable ? () => { props.onOpenAsset?.(target as Generation); setOpen(false); } : undefined}>
               <strong>{JOB_KIND_LABEL[job.kind] ?? job.kind}</strong>
               <span>
                 {job.label}
@@ -176,7 +194,9 @@ export function SupportWidget(props: {
         {chatActivities.map((item) => (
           <button key={`chat-${item.taskId || item.threadId}`} className="support-activity"
             onClick={() => openRepoChat(item.threadId)}>
-            <strong>{item.kind === "running" ? "生成中" : "排队中"}</strong>
+            <strong>
+              {item.activity === "plan" ? "编排中" : item.kind === "running" ? "生成中" : "排队中"}
+            </strong>
             <span>{item.label}{item.need ? `：${item.need}` : ""}</span>
           </button>
         ))}
@@ -199,6 +219,7 @@ export function SupportWidget(props: {
           </button>
         ))}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -5,21 +5,42 @@ import { rawWorkflowByPath } from "../api/workflows";
 import { lockUrl, postToFrame, isLafMessageFromStrict } from "../lib/lafLock";
 import { MOBILE_PROFILE } from "../lib/mobileProfile";
 import { MobileCanvasNotice } from "./MobileCanvasNotice";
+import {
+  applyNodePick, removeNodePick,
+  type PickerNode, type PickerSelections,
+} from "../lib/nodePickerGroups";
+
+export interface NodePickerGroup {
+  key: string;
+  label: string;
+  multi: boolean;
+}
 
 interface Props {
-  title: string;            // 提示词输入口 / 图像输入口
+  title: string;            // 弹窗标题（整体）
   comfyUrl: string;
   sourcePath: string;       // 工作流原始文件路径
-  onPick: (id: string, nodeTitle: string) => void;
+  nodeTypes?: readonly string[];
+  groups: NodePickerGroup[];
+  initialSelections?: PickerSelections;
+  // 「完成」一次性提交所有组；「取消」丢弃
+  onDone: (selections: PickerSelections) => void;
   onCancel: () => void;
 }
 
-// 在真实 ComfyUI 画布里长按选择一个节点作为输入口；选中后弹确认。
-export function NodePickerModal({ title, comfyUrl, sourcePath, onPick, onCancel }: Props) {
+// 在真实 ComfyUI 画布里长按选择节点；第 139 刀改批量模式：弹窗不关闭、按组累加，
+// 一口气选完输入/输出/主输出再「完成」，不再每选一个就重载一次画布。
+export function NodePickerModal({ title, comfyUrl, sourcePath, nodeTypes = [], groups, initialSelections, onDone, onCancel }: Props) {
   useOverlayRoute("node-picker", onCancel);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [hint, setHint] = useState("");
-  const [pending, setPending] = useState<{ id: string; title: string } | null>(null);
+  const [selections, setSelections] = useState<PickerSelections>(initialSelections || {});
+  const [activeKey, setActiveKey] = useState<string>(groups[0]?.key || "");
+  // 消息监听只在挂载/重新载入画布时注册：不能把 activeKey 加进它的依赖（会重跑握手、
+  // 重置 ready 并误报「桥接未就绪」），所以它必须经 ref 读最新分组——否则闭包里永远是
+  // 首组的 key，切到「主输出」再长按，节点仍被记进「替换输入节点」。
+  const activeKeyRef = useRef(activeKey);
+  useEffect(() => { activeKeyRef.current = activeKey; }, [activeKey]);
   // 递增即强制 iframe 卸载重建（手动「重新载入画布」兜底）
   const [reloadKey, setReloadKey] = useState(0);
   // 跨标签争用自愈（对齐 WorkflowTemplates 编辑页）：另开的 ComfyUI 标签会话恢复会把本画布覆盖成
@@ -73,8 +94,27 @@ export function NodePickerModal({ title, comfyUrl, sourcePath, onPick, onCancel 
           setHint(`画布被其他 ComfyUI 标签抢占（出现 ${foreign.length} 个非本模板节点）。请关掉其他 ComfyUI 标签后点「重新载入画布」。`);
         }
       } else if (d.type === "node_selected") {
-        const id = String(d.payload.id);
-        setPending({ id, title: d.payload.title || `#${id}` });
+        const node: PickerNode = { id: String(d.payload.id), title: d.payload.title || `#${d.payload.id}` };
+        const group = groups.find((g) => g.key === activeKeyRef.current);
+        if (!group) return;
+        setSelections((prev) => {
+          const list = prev[group.key] ?? [];
+          const wasPicked = list.some((x) => x.id === node.id);
+          // 已在组里的 id 再点一次＝取消选择（去掉画布高亮）
+          if (wasPicked) {
+            if (!group.multi) return prev;
+            postToFrame(iframeRef.current?.contentWindow, "deselect", { id: node.id }, comfyUrl);
+            return removeNodePick(prev, group.key, node.id);
+          }
+          // 单选组换人：旧节点必须从画布撤高亮。扩展的 selectedIds 是全局集合，
+          // 不清掉会让旧节点保持高亮，且下次长按它时扩展认为「已选过」不再回 node_selected。
+          if (!group.multi) {
+            for (const stale of list) {
+              postToFrame(iframeRef.current?.contentWindow, "deselect", { id: stale.id }, comfyUrl);
+            }
+          }
+          return applyNodePick(prev, group.key, node, group.multi);
+        });
       }
     };
     window.addEventListener("message", onMsg);
@@ -98,13 +138,7 @@ export function NodePickerModal({ title, comfyUrl, sourcePath, onPick, onCancel 
     };
   }, [sourcePath, comfyUrl, reloadKey]);
 
-  // 重选：取消当前候选并清除画布高亮
-  const reselect = () => {
-    if (pending) {
-      postToFrame(iframeRef.current?.contentWindow, "deselect", { id: pending.id }, comfyUrl);
-    }
-    setPending(null);
-  };
+  const activeGroup = groups.find((g) => g.key === activeKey) || groups[0];
 
   return (
     <div className="modal-mask" style={{ zIndex: 110 }}>
@@ -114,7 +148,7 @@ export function NodePickerModal({ title, comfyUrl, sourcePath, onPick, onCancel 
           <button
             className="btn"
             style={{ marginLeft: "auto" }}
-            onClick={() => { setHint(""); setPending(null); setReloadKey((k) => k + 1); }}
+            onClick={() => { setHint(""); setReloadKey((k) => k + 1); }}
             title="画布空白或载入了别的工作流时点这里，重新挂载画布并重载"
           >
             <RotateCcw size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
@@ -122,49 +156,80 @@ export function NodePickerModal({ title, comfyUrl, sourcePath, onPick, onCancel 
           </button>
         </div>
         <p style={{ color: "var(--text-muted)", marginTop: 6, fontSize: 13 }}>
-          在画布上长按要作为「{title}」的节点；选中后确认。
+          切换下方分组后长按画布节点加入；选好的节点列在各分组里，全部选完点「完成」一次性提交，不用反复重载画布。
         </p>
         {hint && <p style={{ color: "#c98a1a", fontSize: 13 }}>{hint}</p>}
 
-        <div className="lock-canvas" style={{ height: "min(60vh, 520px)" }}>
+        {groups.length > 1 && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+            {groups.map((g) => {
+              const count = (selections[g.key] ?? []).length;
+              return (
+                <button
+                  key={g.key}
+                  className="btn"
+                  style={{
+                    fontWeight: g.key === activeKey ? 700 : 400,
+                    borderColor: g.key === activeKey ? "var(--accent)" : undefined,
+                  }}
+                  onClick={() => setActiveKey(g.key)}
+                >
+                  {g.label}{count > 0 ? `（${count}）` : ""}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="lock-canvas" style={{ height: "min(56vh, 480px)" }}>
           {MOBILE_PROFILE ? (
             <MobileCanvasNotice
               title="选节点需要在电脑上操作"
-              hint={`手机端不提供 ComfyUI 画布，无法长按「${title}」节点选取输入口。`}
+              hint={`手机端不提供 ComfyUI 画布，无法长按选择${activeGroup?.label || "节点"}。`}
             />
           ) : (
             <iframe
               key={`${sourcePath}::${reloadKey}`}
               ref={iframeRef}
-              src={lockUrl(comfyUrl)}
+              src={lockUrl(comfyUrl, nodeTypes)}
               title="选择节点"
               className="lock-frame"
             />
           )}
         </div>
 
-        {pending && (
-          <p style={{ marginTop: 10 }}>
-            已选：<strong>{pending.title}</strong>{" "}
-            <span style={{ color: "var(--text-muted)" }}>#{pending.id}</span>
-          </p>
-        )}
+        {groups.map((g) => {
+          const list = selections[g.key] ?? [];
+          if (list.length === 0) return null;
+          return (
+            <div key={g.key} style={{ marginTop: 8 }}>
+              <div style={{ color: "var(--text-muted)", fontSize: 12, marginBottom: 4 }}>{g.label}：</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {list.map((node) => (
+                  <button
+                    key={node.id}
+                    className="btn"
+                    style={{ fontSize: 12 }}
+                    title="点击移除"
+                    onClick={() => {
+                      setSelections((prev) => removeNodePick(prev, g.key, node.id));
+                      postToFrame(iframeRef.current?.contentWindow, "deselect", { id: node.id }, comfyUrl);
+                    }}
+                  >
+                    {node.title} ✕
+                  </button>
+                ))}
+              </div>
+            </div>
+          );
+        })}
 
         <div className="modal-actions" style={{ marginTop: 12 }}>
           <button className="btn" onClick={onCancel}>
             取消
           </button>
-          {pending && (
-            <button className="btn" onClick={reselect}>
-              重选
-            </button>
-          )}
-          <button
-            className="btn primary"
-            disabled={!pending}
-            onClick={() => pending && onPick(pending.id, pending.title)}
-          >
-            确认
+          <button className="btn primary" onClick={() => onDone(selections)}>
+            完成
           </button>
         </div>
       </div>

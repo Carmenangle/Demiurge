@@ -219,3 +219,62 @@ def test_non_image_host_keeps_httpx_path(monkeypatch):
     data = image_store._download_external_url("https://example.com/img.png")
     assert data == b"DATA"
     assert calls == ["https://example.com/img.png"]
+
+
+# ===== 素材详情「打开文件夹地址」：jail + 降级（2026-12-04）=====
+
+
+def test_resolve_web_material_path_jail与降级(tmp_path):
+    """filename 必须收窄在 _web_materials/ 内；../ 逃逸与不存在文件一律 None。"""
+    d = image_store.web_materials_dir(str(tmp_path))
+    d.mkdir(parents=True, exist_ok=True)
+    real = d / "20261018_test.jpeg"
+    real.write_bytes(_PNG)
+
+    assert image_store.resolve_web_material_path(str(tmp_path), "20261018_test.jpeg") == real
+    # 路径逃逸：传绝对路径 / ../ 都只取 name，落回 _web_materials 内的同名文件
+    assert image_store.resolve_web_material_path(str(tmp_path), "../../evil.jpeg") is None
+    assert image_store.resolve_web_material_path(str(tmp_path), str(tmp_path / "20261018_test.jpeg")) == real
+    # 不存在 / 空值降级
+    assert image_store.resolve_web_material_path(str(tmp_path), "missing.jpeg") is None
+    assert image_store.resolve_web_material_path(str(tmp_path), "") is None
+    assert image_store.resolve_web_material_path("", "20261018_test.jpeg") is None
+
+
+def test_web_material_open_folder_路由_jail与降级(monkeypatch, tmp_path):
+    """路由：works_root 校验 → jail → reveal；不存在返回 ok=false 不弹 explorer。"""
+    from app.routers import comfyui
+
+    d = image_store.web_materials_dir(str(tmp_path))
+    d.mkdir(parents=True, exist_ok=True)
+    real = d / "ok.jpeg"
+    real.write_bytes(_PNG)
+
+    monkeypatch.setattr(comfyui.repo_meta, "works_root_violation", lambda _o: None)
+    seen = []
+    monkeypatch.setattr(
+        "app.services.collection_artifacts.reveal_in_folder",
+        lambda path, *, select=True: seen.append((path, select)) or True,
+    )
+
+    res = comfyui.web_material_open_folder(
+        comfyui.WebMaterialOpenFolderRequest(output_dir=str(tmp_path), filename="ok.jpeg")
+    )
+    assert res["ok"] is True
+    assert res["path"] == str(real)
+    assert seen == [(real, True)]
+
+    # 不存在的文件：ok=false，不调 explorer
+    seen.clear()
+    res2 = comfyui.web_material_open_folder(
+        comfyui.WebMaterialOpenFolderRequest(output_dir=str(tmp_path), filename="gone.jpeg")
+    )
+    assert res2 == {"ok": False, "path": ""}
+    assert seen == []
+
+    # 路径逃逸：../ 解析回 _web_materials 内的同名（不存在）→ 降级
+    res3 = comfyui.web_material_open_folder(
+        comfyui.WebMaterialOpenFolderRequest(output_dir=str(tmp_path), filename="../ok.jpeg")
+    )
+    assert res3["ok"] is True
+    assert res3["path"] == str(real)

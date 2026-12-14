@@ -209,7 +209,11 @@ export function WebMaterialsView({
       if (view.gbc) setGbcSaved((cur) => ({ ...cur, [id]: view.gbc! }));
       const saved = view.gbc;
       if (!saved?.outline || saved.outline.entities.length === 0) return;
-      if (saved.moss_layout?.layout || autoMossFor.current === id) return;
+      // busy[id] 还在飞（重开太快）时不再叠加第二发请求，省一次模型调用
+      // 残缺判据与资产库同口径：compose 会给每个实体各补一条 item，所以「有布局」不等于
+      // 「写全了」——`layout_gap` 非空说明有实体是 GBC 旧描述兜底（2026-11-18）。
+      const complete = !!saved.moss_layout?.layout && !(saved.layout_gap?.length);
+      if (complete || autoMossFor.current === id || mossBusy[id]) return;
       autoMossFor.current = id;
       const vlm = activeVlmChat(settings);
       if (!vlm) {
@@ -222,13 +226,16 @@ export function WebMaterialsView({
         if (r.mossLayout) {
           setGbcSaved((cur) => {
             const prev = cur[id];
-            return prev ? { ...cur, [id]: { ...prev, moss_layout: r.mossLayout } } : cur;
+            // 补齐成功后清掉 gap 标记，否则下一次打开还会被当成「残缺」再跑一遍
+            return prev ? { ...cur, [id]: { ...prev, moss_layout: r.mossLayout, layout_gap: [] } } : cur;
           });
         } else {
           setMossErrors((cur) => ({ ...cur, [id]: r.error || "官方布局生成失败" }));
         }
       }).finally(() => {
-        if (alive) setMossBusy((cur) => ({ ...cur, [id]: false }));
+        // busy 按 id 记录，与 alive 无关：弹窗中途关掉时本 effect 已 alive=false，
+        // 若跳过复位，busy 永远 true ⇒ 重开详情一直「官方布局生成中…」（2026-11-18 实测卡死形状）。
+        setMossBusy((cur) => ({ ...cur, [id]: false }));
       });
     });
     return () => { alive = false; };
@@ -718,6 +725,7 @@ export function WebMaterialsView({
       {detailMaterial && (
         <WebMaterialDetailModal
           item={detailMaterial}
+          outputDir={outputDir}
           onClose={() => setDetailMaterial(null)}
           onDelete={(filename) => {
             // 2026-10-18：详情里的删除同样先确认（文件将从磁盘删除）

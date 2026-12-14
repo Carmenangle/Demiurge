@@ -1,11 +1,16 @@
 app/__init__.py
 app/asyncio_quiet.py
+app/builtin_plugins/__init__.py
+app/builtin_plugins/demo_provider.py
 app/config.py
 app/db.py
 app/file_lock.py
 app/generated/__init__.py
 app/generated/wire_contracts.py
 app/main.py
+app/plugin_runtime.py
+app/plugin_gateway_host.py
+app/plugin_panels.py
 app/routers/__init__.py
 app/routers/activity.py
 app/routers/agents.py
@@ -26,6 +31,7 @@ app/routers/config_transfer.py
 app/routers/docs.py
 app/routers/gguf_importer.py
 app/routers/gif_sprite.py
+app/routers/image_collage.py
 app/routers/image_resize.py
 app/routers/jobs.py
 app/routers/loras.py
@@ -36,6 +42,7 @@ app/routers/narrative.py
 app/routers/node_manager.py
 app/routers/palette.py
 app/routers/plans.py
+app/routers/plugins.py
 app/routers/preset.py
 app/routers/procedures.py
 app/routers/rag.py
@@ -45,6 +52,7 @@ app/routers/scenario.py
 app/routers/skills.py
 app/routers/state.py
 app/routers/table.py
+app/routers/translate.py
 app/routers/user_state.py
 app/routers/visual_ci.py
 app/routers/workflows.py
@@ -58,6 +66,7 @@ app/schemas/run.py
 app/schemas/workflow.py
 app/services/__init__.py
 app/services/activity_feed.py
+app/services/actor_names.py
 app/services/agency.py
 app/services/agency_illustration_actors.py
 app/services/agency_maintenance.py
@@ -139,6 +148,7 @@ app/services/gguf_importer.py
 app/services/gif_sprite.py
 app/services/illustration_prompt_store.py
 app/services/image_agent.py
+app/services/image_collage.py
 app/services/image_gen.py
 app/services/image_magic.py
 app/services/image_payload.py
@@ -160,6 +170,7 @@ app/services/inspiration_store.py
 app/services/instruction_provenance.py
 app/services/jobs.py
 app/services/json_file_store.py
+app/services/layout_audit.py
 app/services/llm.py
 app/services/local_auth.py
 app/services/local_media.py
@@ -170,6 +181,7 @@ app/services/lora_service.py
 app/services/lora_store.py
 app/services/manual_table_fill.py
 app/services/material_sources.py
+app/services/mcp_capability.py
 app/services/mcp_client.py
 app/services/mcp_store.py
 app/services/memory_rollback.py
@@ -185,6 +197,7 @@ app/services/narrative_memory.py
 app/services/narrative_store.py
 app/services/node_candidates.py
 app/services/node_index.py
+app/services/node_repo_search.py
 app/services/node_store.py
 app/services/node_update.py
 app/services/novel_tools.py
@@ -230,6 +243,7 @@ app/services/scene_renderers.py
 app/services/shot_plan.py
 app/services/shot_prompt_composer.py
 app/services/skeleton_store.py
+app/services/skill_invocation.py
 app/services/skills_store.py
 app/services/smithery_client.py
 app/services/sse.py
@@ -255,8 +269,12 @@ app/services/thumbnail_store.py
 app/services/tool_agent_adapter.py
 app/services/trace_replay.py
 app/services/transition_extract.py
+app/services/translation.py
+app/services/translation_advanced.py
 app/services/update_progress.py
+app/services/upload_guard.py
 app/services/url_guard.py
+app/services/image_guard.py
 app/services/video_gen.py
 app/services/video_merge.py
 app/services/video_prompt.py

@@ -357,7 +357,59 @@ def test_custom_lora_loader_is_recognized(tmp_path):
     assert collect_triggers(nodes, [], {"a.safetensors": ["t"]}) == ["t"]
 
 
-def test_non_lora_node_with_lora_in_name_is_ignored(tmp_path):
+def test_non_lora_node_with_lora_name_widget_is_ignored(tmp_path):
     nodes = [{"id": "3", "type": "LoraTagsHelper", "widgets": [{"name": "text", "value": "x"}]}]
-    # 没有 lora_name widget，不是加载器
+    # 没有 lora_name widget，也不是动态槽，不是加载器
+    assert collect_triggers(nodes, [], {"a.safetensors": ["t"]}) == []
+
+
+def _slot_node(slots, node_id="1446"):
+    """rgthree 组节点在 API 图里的形态：lora_N 是对象输入，schema 侧落成同名 widget。"""
+    return {
+        "id": node_id,
+        "type": "Power Lora Loader (rgthree)",
+        "widgets": [{"name": f"lora_{i}", "value": value} for i, value in slots],
+    }
+
+
+def test_dynamic_slot_node_collects_enabled_slots_in_slot_order(tmp_path):
+    nodes = [_slot_node([
+        (1, {"on": True, "lora": "a.safetensors", "strength": 1}),
+        (2, {"on": False, "lora": "off.safetensors", "strength": 1}),
+        (10, {"on": True, "lora": "c.safetensors", "strength": 0.5}),
+        (3, {"on": True, "lora": "b.safetensors", "strength": 0.8}),
+    ])]
+    # 关掉的槽不加载；顺序按槽号而不是字典序（lora_10 不能排到 lora_2 前面）
+    assert collect_triggers(nodes, [], {
+        "a.safetensors": ["a1"], "b.safetensors": ["b1"], "c.safetensors": ["c1"],
+        "off.safetensors": ["never"],
+    }) == ["a1", "b1", "c1"]
+
+
+def test_dynamic_slot_without_on_flag_still_counts(tmp_path):
+    # ComfyUI 的槽对象省略 on 时按启用处理，不能当成关闭
+    nodes = [_slot_node([(1, {"lora": "a.safetensors", "strength": 1})])]
+    assert collect_triggers(nodes, [], {"a.safetensors": ["t"]}) == ["t"]
+
+
+def test_dynamic_slot_with_unnamed_widget_falls_back_to_widget_order(tmp_path):
+    # UI 格式导出的 widgets_values 展开后槽名是 widget_N，仍要按出现顺序认出槽
+    nodes = [{
+        "id": "1446",
+        "type": "Power Lora Loader (rgthree)",
+        "widgets": [
+            {"name": "widget_0", "value": {}},
+            {"name": "widget_1", "value": {"type": "PowerLoraLoaderHeaderWidget"}},
+            {"name": "widget_2", "value": {"on": True, "lora": "a.safetensors"}},
+            {"name": "widget_3", "value": {"on": True, "lora": "b.safetensors"}},
+        ],
+    }]
+    assert collect_triggers(nodes, [], {"a.safetensors": ["a1"], "b.safetensors": ["b1"]}) == [
+        "a1", "b1",
+    ]
+
+
+def test_bypassed_dynamic_slot_node_is_skipped(tmp_path):
+    nodes = [_slot_node([(1, {"on": True, "lora": "a.safetensors"})])]
+    nodes[0]["mode"] = 4
     assert collect_triggers(nodes, [], {"a.safetensors": ["t"]}) == []

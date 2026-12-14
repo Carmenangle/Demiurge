@@ -38,6 +38,16 @@ def _graph() -> dict:
     }
 
 
+def _asset_row(**over) -> None:
+    """目标条目写进**主表**（2026-11-17 真源下沉）：向量库有没有 doc 都不该影响打标。"""
+    from app.services import asset_store
+
+    item = {"id": "a1", "repo_id": "home", "image_url": "/pictures/a.png",
+            "prompt": "p", "description": "", "tags": [], "created_at": 1}
+    item.update(over)
+    asset_store.upsert_asset(item)
+
+
 def test_to_moss_delivered_centers_bbox_y_first() -> None:
     moss = gbc_tagger.to_moss(_graph())
     assert moss["summary"]["canvas"] == "single"
@@ -99,15 +109,17 @@ def test_build_config_keeps_key_out_of_file(tmp_path: Path) -> None:
     namespace: dict = {}
     exec(compile(text, "config.py", "exec"), namespace)  # noqa: S102 - 生成物必须可执行
     assert namespace["engines"]["detect"]["model"] == str(tmp_path / "sam3")
-    assert namespace["engines"]["detect"]["devices"] == ["cuda:0"]
+    # 本机端点 ⇒ detect 挪 CPU（见 test_local_vlm_keeps_detector_off_the_shared_gpu）
+    assert namespace["engines"]["detect"]["devices"] == ["cpu"]
     assert namespace["engines"]["vlm"]["endpoints"][0]["base_url"] == "http://127.0.0.1:11434/v1"
     assert namespace["engines"]["vlm"]["endpoints"][0]["api_key_env"] == gbc_tagger.API_KEY_ENV
     assert namespace["controls"]["root"] == "tags"
     assert namespace["controls"]["max_top_level"] == 8
     assert namespace["source"]["path"] == str(tmp_path / "job.jsonl")
-    # 本机 VLM（Ollama/vLLM）保留 schema 文法，且不覆盖 GBC 自己的输出上限
+    # 本机 VLM（Ollama/vLLM）保留 schema 文法；输出预算本地/云端一律 4096
+    # （2026-11-18 gemma4 thinking 默认开，512 被思考 tokens 烧光 ⇒ 0 实体）
     assert "structured" not in namespace["engines"]["vlm"]
-    assert "sampling" not in namespace["engines"]["vlm"]
+    assert namespace["engines"]["vlm"]["sampling"] == {"max_tokens": gbc_tagger._CLOUD_MAX_TOKENS}
 
     plain = gbc_tagger.build_config(
         work_dir=tmp_path, job_path=tmp_path / "job.jsonl", sink_path=tmp_path / "out.jsonl",
@@ -135,6 +147,45 @@ def test_cloud_vlm_asks_json_in_prompt_and_leaves_room_for_reasoning(tmp_path: P
     assert vlm["structured"] == "prompt"
     assert vlm["sampling"]["max_tokens"] >= 4096
     assert vlm["endpoints"][0]["base_url"] == "https://api.deepseek.com"
+
+
+def test_local_vlm_keeps_detector_off_the_shared_gpu(tmp_path: Path) -> None:
+    """本机 VLM 与 SAM3 共卡会 CUDA OOM，且**必然先杀掉最小的 region**。
+
+    2026-11-18 0357 实锤：SAM3 native 峰值 4.73 GiB reserved（GBC 自估 5.0 GB）＋
+    qwen3vl:8b ≈5.5 GiB > 8 GiB 卡；Ollama 16:44:10.892 `runtime OOM detected` ⇒
+    HTTP 500。togeari `default_classify` 只把 429/503 当可重试的 UnitError，500 归
+    ItemError ⇒ 不重试、直接 fault，GBC 仍报 ok 交残缺图。而 `priority=area_depth`
+    是大框优先，POV 手脚天生小框（hand 2.39 % 面积排 4/4）⇒ 每次抖动都恰好杀掉
+    刚挂靠上的那只手。故本机端点一律把 detect 挪到 CPU（dtype 交 auto ⇒ float32）。
+    """
+    rt = GbcRuntime(exe="gbc.exe", sam3_dir=str(tmp_path / "sam3"),
+                    embed_dir=str(tmp_path / "embed"), device="cuda")
+
+    def detect_for(base_url: str) -> dict:
+        text = gbc_tagger.build_config(
+            work_dir=tmp_path, job_path=tmp_path / "job.jsonl",
+            sink_path=tmp_path / "out.jsonl", rt=rt,
+            vlm_base_url=base_url, vlm_model="m", has_api_key=False,
+        )
+        namespace: dict = {}
+        exec(compile(text, "config.py", "exec"), namespace)  # noqa: S102
+        return namespace["engines"]["detect"]
+
+    for local in ("http://127.0.0.1:11434/v1", "http://localhost:11434/v1",
+                  "http://[::1]:11434/v1"):
+        detect = detect_for(local)
+        assert detect["devices"] == ["cpu"], local
+        assert detect["dtype"] == "auto", local
+
+    # 云端/局域网 VLM 不占本机显存 ⇒ 仍按用户选的 device 走，保住 GPU 速度
+    for remote in ("https://api.deepseek.com", "http://192.168.1.20:8000/v1"):
+        detect = detect_for(remote)
+        assert detect["devices"] == ["cuda:0"], remote
+        assert detect["dtype"] == "bfloat16", remote
+
+    # 没配 VLM 端点时无从判断共卡，不动用户的 device
+    assert detect_for("")["devices"] == ["cuda:0"]
 
 
 def test_detect_device_gets_index(tmp_path: Path) -> None:
@@ -202,6 +253,22 @@ def test_caption_from_tags_normalizes_counts_phrases_and_plurals() -> None:
     assert "twin braids" not in caption
 
 
+def test_caption_from_tags_drops_act_and_state_tags() -> None:
+    """行为/状态词不是物体：留在种子描述里只会占满顶层名额（0357 实测 4/10 浪费）。
+
+    ⚠ 只是「不当作物体」——标签本身仍保留，`moss_layout.act_hint` 靠它写 caption。
+    """
+    caption = gbc_tagger.caption_from_tags([
+        "1girl", "1boy", "sex", "sex_from_behind", "hetero", "nude", "erection",
+        "ahegao", "solo_focus", "uncensored", "public_indecency", "viewer_holding_leash",
+        "garter_belt", "sideboob", "midriff",
+    ])
+    assert caption == "Objects in the image: girl, boy, garter belt."
+    for noise in ("sex", "hetero", "nude", "erection", "ahegao", "solo focus",
+                  "uncensored", "indecency", "leash", "sideboob", "midriff"):
+        assert noise not in caption
+
+
 def test_caption_from_tags_drops_background_and_single_letter_tags() -> None:
     """背景/构图头词与单字母噪声不得变成实体（PixAI 场景词命中率明显高于 WD14）。"""
     caption = gbc_tagger.caption_from_tags([
@@ -215,6 +282,87 @@ def test_caption_from_tags_empty_without_objects() -> None:
     assert gbc_tagger.caption_from_tags(["solo", "outdoors", "sky", "smile"]) == ""
     assert gbc_tagger.caption_from_tags([]) == ""
     assert gbc_tagger.caption_from_tags(None) == ""
+
+
+def test_pov_boost_prefers_the_tag_that_survives_the_caption_filter() -> None:
+    """能过描述过滤器的肢体标签（`own_hands_together`）直接置顶原标签：名字最准、单框。
+
+    第一轮实测：它与另起的代理 `hands` 并存 ⇒ 3 个重叠实体（same-wave 不合并）。
+    所以这里必须**只返回一条**，且优先原标签（检出 0.962、单框覆盖双手）。
+    """
+    assert gbc_tagger.boost_candidates({
+        "1girl": 0.99, "own_hands_together": 0.489, "pov": 0.44,
+    }) == {"own_hands_together": 1.0}
+
+
+def test_pov_boost_falls_back_to_singular_hand_proxy() -> None:
+    """过不了描述过滤器的部位词（`own_hands` / `pov_hands` / `hand_on_own_*`）走单数代理。
+
+    复数 `hands` 会被引擎判 multi 并保留多框（第一轮实测出 hands_0/hands_1）。
+    """
+    assert gbc_tagger.boost_candidates({"pov_hands": 0.6}) == {"hand": 1.0}
+    assert gbc_tagger.boost_candidates({"own_hands": 0.7}) == {"hand": 1.0}
+    assert gbc_tagger.boost_candidates({"hand_on_own_chest": 0.3}) == {"hand": 1.0}
+    # 两者都在时也只出一条（走原标签）
+    assert gbc_tagger.boost_candidates(
+        {"own_hands": 0.7, "own_hands_together": 0.5}) == {"own_hands_together": 1.0}
+
+
+def test_pov_boost_ignores_view_tag_but_uses_real_part_tags() -> None:
+    """`pov` 只说明机位；标签真标出的部位仍然要提案（按实际情况，不按预设）。"""
+    assert gbc_tagger.boost_candidates({"1girl": 0.99, "pov": 0.44}) == {}
+    # 已有手部标签时不再另起代理：POV 分支优先用能过过滤器的原标签
+    assert gbc_tagger.boost_candidates(
+        {"own_hands_together": 0.5, "hands": 0.4}) == {"own_hands_together": 1.0}
+    assert gbc_tagger.boost_candidates({"own_hands": 0.3, "hand": 0.36}) == {"hand": 1.0}
+    assert gbc_tagger.boost_candidates({}) == {}
+    assert gbc_tagger.boost_candidates(["own_hands_together"]) == {}
+
+
+def test_pov_boost_follows_the_tags_not_a_position_table() -> None:
+    """2026-11-19 用户定案：部位由**标签实际标出**的词决定，不由体位推。
+
+    - 标了 `belly` / `thigh` / `hand` ⇒ 各用各的（复→单数归一）；
+    - 只标了体位（`sex_from_behind` 等）而没有任何部位词 ⇒ **不提案**（文字承载，不猜）。
+    """
+    assert gbc_tagger.boost_candidates({"belly": 0.8}) == {"belly": 1.0}
+    assert gbc_tagger.boost_candidates({"thighs": 0.7}) == {"thigh": 1.0}
+    assert gbc_tagger.boost_candidates({"hand": 0.9}) == {"hand": 1.0}
+    # 多个部位词：取 WD14 分最高的那个
+    assert gbc_tagger.boost_candidates({"thigh": 0.5, "belly": 0.8}) == {"belly": 1.0}
+    # 主体自有部位不进候选（已在 character 框里，再建只会重复）
+    assert gbc_tagger.boost_candidates({"ass": 0.9, "breasts": 0.9}) == {}
+    # 只有体位、没有部位词 ⇒ 不猜
+    for position in ("sex_from_behind", "missionary", "cowgirl_position", "fellatio"):
+        assert gbc_tagger.boost_candidates({position: 0.9}) == {}
+    # 普通图不触发
+    assert gbc_tagger.boost_candidates({"1girl": 0.99, "cup": 0.9}) == {}
+
+
+def test_pov_boost_prioritises_pov_body_over_other_parts() -> None:
+    """POV 肢体标签（明确属于观者）优先于其他部位词。"""
+    assert gbc_tagger.boost_candidates(
+        {"1girl": 0.9, "sex": 0.9, "belly": 0.8,
+         "own_hands_together": 0.5}) == {"own_hands_together": 1.0}
+    assert gbc_tagger.boost_candidates(
+        {"1girl": 0.9, "thigh": 0.6, "pov_hands": 0.5}) == {"hand": 1.0}
+
+
+def test_pov_body_tag_matches_families_only() -> None:
+    """词族判定只认镜头角色身体；`pov` 本身和普通物体标签不算。"""
+    assert gbc_tagger.pov_body_tag("own_hands_together")
+    assert gbc_tagger.pov_body_tag("pov_hands")
+    assert gbc_tagger.pov_body_tag("hand_on_own_chest")
+    assert not gbc_tagger.pov_body_tag("pov")
+    assert not gbc_tagger.pov_body_tag("hands")
+    assert not gbc_tagger.pov_body_tag("1girl")
+
+
+def test_caption_from_tags_appends_proxy_phrase_only() -> None:
+    """代理词是唯一能进种子描述的部位词：裸 `hands` 仍被挡，显式代理才放行。"""
+    assert gbc_tagger.caption_from_tags(["1girl", "hands"]) == "Objects in the image: girl."
+    assert (gbc_tagger.caption_from_tags(["1girl", "cup"], proxies={"hand": 1.0})
+            == "Objects in the image: girl, cup, hand.")
 
 
 def test_gbc_tag_asset_builds_caption_from_tags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -231,8 +379,7 @@ def test_gbc_tag_asset_builds_caption_from_tags(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
         ("1girl", 0.98), ("white_one-piece_swimsuit", 0.81), ("sword", 0.2),
     ])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    _asset_row()
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     seen: dict = {}
 
@@ -260,6 +407,101 @@ def test_gbc_tag_asset_builds_caption_from_tags(monkeypatch: pytest.MonkeyPatch)
     assert out["total"] == 1
 
 
+def test_gbc_tag_asset_boosts_one_pov_hand_proposal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """POV 肢体标签：只多条置顶提案、名字沿用原标签、名额与种子描述其余部分不变。
+
+    第一轮真机（2026-11-18）：`own hands together` + 代理 `hands` 并存 ⇒ 3 个重叠手部实体。
+    这条钉住「同一片像素只出一条提案」。
+    """
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
+        ("1girl", 0.99), ("cup", 0.9), ("own_hands_together", 0.489), ("pov", 0.44),
+    ])
+    _asset_row()
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    seen: dict = {}
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return {"img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+                "vertices": [{"vertex_id": "own hands together", "label": "entity",
+                              "bbox": {"left": 0.26, "top": 0.87, "right": 0.49, "bottom": 0.98},
+                              "descs": [{"text": "two hands, fingers interlaced"}]}]}
+
+    monkeypatch.setattr(gbc_tagger, "run_one", fake_run)
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    snaps: dict = {}
+
+    def fake_snapshot(_id, _repo, _cfg, tags, **_kw):
+        snaps["tags"] = list(tags)
+        return {"id": "s1", "tags": list(tags)}
+
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot", fake_snapshot)
+
+    out = asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+
+    # 种子描述不变（原标签本来就过过滤器），也没有多出 `hand`
+    assert seen["caption"] == ("Objects in the image: girl, cup, own hands together.")
+    # 只有一条置顶：原标签 1.0，其余保持打标器原分
+    assert seen["tags"] == {"1girl": 0.99, "cup": 0.9, "pov": 0.44,
+                            "own_hands_together": 1.0}
+    assert seen["rt"].max_top_level == 10
+    assert saved["engine"]["pov_boost"] == {"own_hands_together": 1.0}
+    assert saved["engine"]["tags"] == ["1girl", "cup", "own_hands_together", "pov"]
+    # 标签快照只留打标器真实产出
+    assert snaps["tags"] == ["1girl", "cup", "own_hands_together", "pov"]
+    assert out["total"] == 4
+
+
+def test_gbc_tag_asset_adds_hand_proxy_when_body_word_filtered(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """`own_hands` / `pov_hands` 这类过不了描述过滤器的部位词 ⇒ 走单数代理 `hand`。"""
+    from app.services import asset_library, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
+        ("1girl", 0.99), ("pov_hands", 0.6),
+    ])
+    _asset_row()
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    seen: dict = {}
+    monkeypatch.setattr(gbc_tagger, "run_one", lambda **kw: (
+        seen.update(kw) or {"img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+                            "vertices": [{"vertex_id": "hand", "label": "entity",
+                                          "bbox": {"left": 0.3, "top": 0.9, "right": 0.5,
+                                                   "bottom": 1.0},
+                                          "descs": [{"text": "a hand"}]}]}))
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda _i, _r, _c, tags, **_k: {"id": "s1", "tags": list(tags)})
+
+    asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+
+    assert seen["caption"] == "Objects in the image: girl, hand."
+    assert seen["tags"]["hand"] == 1.0
+    # 原部位词留在表里也无害：种子描述没有它，引擎 grounded() 直接丢弃
+    assert seen["tags"]["pov_hands"] == 0.6
+    assert saved["engine"]["pov_boost"] == {"hand": 1.0}
+
+
 def test_gbc_tag_asset_stops_when_no_object_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services import asset_library, tagger_registry, thumbnail_store
     from app.services.rag_backend import EmbedConfig
@@ -269,8 +511,7 @@ def test_gbc_tag_asset_stops_when_no_object_tags(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
     monkeypatch.setattr(tagger_registry, "predict",
                         lambda *_a, **_k: [("solo", 0.9), ("looking_at_viewer", 0.8)])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    _asset_row()
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     monkeypatch.setattr(gbc_tagger, "run_one",
                         lambda **_kw: pytest.fail("没有物体标签时不得启动 GBC"))
@@ -298,8 +539,7 @@ def test_gbc_tag_asset_uses_tagger_family_threshold(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
         ("1girl", 0.98), ("sword", 0.2),
     ])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    _asset_row()
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     seen: dict = {}
 
@@ -353,8 +593,7 @@ def test_gbc_seed_caption_stays_mechanical_even_with_tipo(monkeypatch: pytest.Mo
     monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
         ("1girl", 0.98), ("white_one-piece_swimsuit", 0.81),
     ])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png"}])
+    _asset_row()
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     called: list[str] = []
     monkeypatch.setattr(tipo_captioner, "generate_caption",
@@ -395,9 +634,7 @@ def test_gbc_failure_writes_tipo_fallback_description(monkeypatch: pytest.Monkey
     monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [
         ("1girl", 0.98), ("white_one-piece_swimsuit", 0.81),
     ])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png",
-                                            "description": ""}])
+    _asset_row(description="")
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     tipo_text = "A young woman in a white one-piece swimsuit stands by the water."
     monkeypatch.setattr(tipo_captioner, "fallback_caption",
@@ -433,9 +670,7 @@ def test_gbc_failure_keeps_existing_description(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
     monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
     monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [("1girl", 0.98)])
-    monkeypatch.setattr(asset_library.rag_store, "list_generations",
-                        lambda *_a, **_k: [{"id": "a1", "image_url": "/pictures/a.png",
-                                            "description": "已有描述"}])
+    _asset_row(description="已有描述")
     monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
     monkeypatch.setattr(tipo_captioner, "fallback_caption",
                         lambda *_a, **_k: ("新文段", "tipo"))
@@ -755,3 +990,186 @@ def test_empty_graph_error_only_when_vlm_faulted(tmp_path: Path) -> None:
     clean = tmp_path / "clean"
     (clean / "report").mkdir(parents=True)
     assert gbc_tagger._empty_graph_error(empty, clean, cloud=True) is None
+
+
+def test_run_one_marks_partial_graph_with_vlm_faults(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """残缺图不得静默接受（2026-11-18 真机 0357：hand region 被 OOM 500 fault 掉、
+    14 条语句被压掉，GBC 仍报 ok 交 3 实体残缺图）。有实体但 chat 有 fault ⇒
+    图上挂 `_faults`，交给编排层变成用户可见告警；干净的图不带这个键。"""
+    graph = {"img_size": [100, 100], "detail_caption": "x", "vertices": [
+        {"vertex_id": "", "label": "image",
+         "bbox": {"left": 0.0, "top": 0.0, "right": 1.0, "bottom": 1.0},
+         "descs": [{"text": "root"}]},
+        {"vertex_id": "girl", "label": "entity",
+         "bbox": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9},
+         "descs": [{"text": "a girl"}]}]}
+    faulted = {"value": True}
+
+    class _Proc:
+        returncode = 0
+        pid = 123
+
+        def __init__(self, cmd: list, **_kw: object) -> None:
+            self.work = Path(cmd[2]).parent   # gbc.exe run <config.py>
+
+        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
+            (self.work / "graphs.jsonl").write_text(
+                json.dumps(graph, ensure_ascii=False) + "\n", encoding="utf-8")
+            report = self.work / "report"
+            report.mkdir(exist_ok=True)
+            if faulted["value"]:
+                (report / "events.jsonl").write_text(
+                    _fault_event() + "\n", encoding="utf-8")
+            return ("ok", "")
+
+    monkeypatch.setattr(gbc_tagger, "missing_parts", lambda _rt: [])
+    monkeypatch.setattr(gbc_tagger, "_prune_work_dirs", lambda: None)
+    monkeypatch.setattr(gbc_tagger, "_WORK_ROOT", tmp_path)
+    monkeypatch.setattr(gbc_tagger.subprocess, "Popen", _Proc)
+    rt = GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e")
+
+    out = gbc_tagger.run_one(image_path=tmp_path / "a.png", caption="A girl.",
+                             tags={"1girl": 0.9}, rt=rt,
+                             vlm_base_url="http://v", vlm_model="m")
+    assert out["_faults"] == [
+        "HTTP 500 from POST https://api.deepseek.com/chat/completions"]
+
+    faulted["value"] = False
+    clean = gbc_tagger.run_one(image_path=tmp_path / "a.png", caption="A girl.",
+                               tags={"1girl": 0.9}, rt=rt,
+                               vlm_base_url="http://v", vlm_model="m")
+    assert "_faults" not in clean
+
+
+def test_gbc_tag_asset_surfaces_partial_graph_faults(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_one 挂出的 `_faults` 必须进用户可见的 warning（前端两条打标入口都已显示
+    result.warning）并落 engine 留痕——不能只存在日志里让用户以为图是完整的。"""
+    from app.services import asset_library, gbc_store, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict",
+                        lambda *_a, **_k: [("1girl", 0.98), ("swimsuit", 0.81)])
+    _asset_row()
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    fault = "HTTP 500 from POST http://localhost:11434/v1/chat/completions"
+    monkeypatch.setattr(gbc_tagger, "run_one", lambda **_kw: {
+        "img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+        "_faults": [fault],
+        "vertices": [
+            {"vertex_id": "", "label": "image",
+             "bbox": {"left": 0.0, "top": 0.0, "right": 1.0, "bottom": 1.0},
+             "descs": [{"text": "root"}]},
+            {"vertex_id": "girl", "label": "entity",
+             "bbox": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9},
+             "descs": [{"text": "a girl"}]}]})
+    monkeypatch.setattr(gbc_store, "get", lambda _id: None)
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: {"id": "s1", "tags": ["1girl"]})
+
+    out = asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+    assert out["ok"] is True
+    assert "视觉调用失败" in str(out["warning"]) and "可能不完整" in str(out["warning"])
+    assert fault in str(out["warning"])
+    assert saved["engine"]["vlm_faults"] == [fault]
+
+
+def test_gbc_tag_asset_empty_run_keeps_existing_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """空跑不得覆盖好数据（2026-11-18 真机：gemma4 thinking 烧光 512 预算 ⇒ 0 实体"成功"
+    ⇒ 把有实体有布局的旧场景图整行清掉）。本轮 0 实体而存档已有实体 ⇒ 502、不写任何东西。"""
+    from app.services import asset_library, gbc_store, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict",
+                        lambda *_a, **_k: [("1girl", 0.98), ("swimsuit", 0.81)])
+    _asset_row()
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    monkeypatch.setattr(gbc_tagger, "run_one", lambda **_kw: {
+        "img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+        "vertices": [{"vertex_id": "", "label": "image",
+                      "bbox": {"left": 0.0, "top": 0.0, "right": 1.0, "bottom": 1.0},
+                      "descs": [{"text": "root"}]}]})
+    prior_graph = {"img_size": [100, 100], "vertices": [
+        {"vertex_id": "girl", "label": "entity",
+         "bbox": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9},
+         "descs": [{"text": "a girl"}]}]}
+    monkeypatch.setattr(gbc_store, "get", lambda _id: {"graph": prior_graph, "engine": {}})
+    saved: list = []
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda *_a, **_k: saved.append(_k))
+    snaps: list = []
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: snaps.append(_k))
+
+    with pytest.raises(gbc_tagger.GbcFailed, match="已保留原有场景图与官方布局"):
+        asset_library.gbc_tag_asset(
+            "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+            vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+    assert saved == [] and snaps == []   # 旧场景图与标签快照都不被动
+
+
+def test_gbc_tag_asset_empty_run_first_time_still_saves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """没有旧场景图时 0 实体维持成功（历史行为，手册「描述质量问题」），否则新图永远起不来。"""
+    from app.services import asset_library, gbc_store, tagger_registry, thumbnail_store, tipo_captioner
+    from app.services.rag_backend import EmbedConfig
+
+    monkeypatch.setattr(tipo_captioner, "generate_caption", lambda *_a, **_k: "")
+    spec = tagger_registry.TaggerSpec("wd14", "WD14", Path("models"))
+    monkeypatch.setattr(tagger_registry, "resolve", lambda _id: spec)
+    monkeypatch.setattr("app.services.wd14_tagger.model_available", lambda _dir: True)
+    monkeypatch.setattr(tagger_registry, "predict", lambda *_a, **_k: [("1girl", 0.98)])
+    _asset_row()
+    monkeypatch.setattr(thumbnail_store, "local_path_of_url", lambda _url: Path("a.png"))
+    monkeypatch.setattr(gbc_tagger, "run_one", lambda **_kw: {
+        "img_size": [100, 100], "detail_caption": "x", "_elapsed_s": 1.0,
+        "vertices": [{"vertex_id": "", "label": "image",
+                      "bbox": {"left": 0.0, "top": 0.0, "right": 1.0, "bottom": 1.0},
+                      "descs": [{"text": "root"}]}]})
+    monkeypatch.setattr(gbc_store, "get", lambda _id: None)   # 从没跑过 GBC
+    saved: dict = {}
+    monkeypatch.setattr("app.services.gbc_store.save",
+                        lambda _id, _repo, **kw: saved.update(kw))
+    monkeypatch.setattr(asset_library.rag_store, "add_tag_snapshot",
+                        lambda *_a, **_k: {"id": "s1", "tags": ["1girl"]})
+
+    out = asset_library.gbc_tag_asset(
+        "a1", "home", runtime=GbcRuntime(exe="gbc.exe", sam3_dir="s", embed_dir="e"),
+        vlm_base_url="http://v", vlm_model="m", vlm_api_key="", cfg=EmbedConfig())
+    assert saved["graph"]["vertices"] and saved["engine"]["tagger"] == "wd14"
+    assert out["ok"] is True
+
+
+def test_canvas_from_tags_person_count() -> None:
+    """人数标签是 canvas 判定的唯一真源：`1girl, 1boy`＝双人 ⇒ multi（2026-11-18 实测双人图被判单人）。"""
+    f = gbc_tagger.canvas_from_tags
+    assert f(["1girl", "1boy", "hetero"]) == "multi"
+    assert f(["1girl"]) == "single"
+    assert f(["1boy"]) == "single"
+    assert f(["2girls"]) == "multi"
+    assert f(["multiple_boys"]) == "multi"
+    assert f(["4+girls", "1boy"]) == "multi"
+    assert f(["1girl (cosplay)"]) == "single"      # 括号限定词剥掉再判
+    assert f(["1girls", "2boys"]) == "multi"       # 复数形式
+    assert f(["solo", "outdoors"]) == "single"     # 无人数字段 ⇒ 保守 single
+    assert f([]) == "single" and f(None) == "single"
+
+
+def test_to_moss_canvas_follows_tags() -> None:
+    graph = {"img_size": [100, 100], "detail_caption": "x", "vertices": []}
+    assert gbc_tagger.to_moss(graph, tags=["1girl", "1boy"])["summary"]["canvas"] == "multi"
+    assert gbc_tagger.to_moss(graph, tags=["1girl"])["summary"]["canvas"] == "single"
+    assert gbc_tagger.to_moss(graph)["summary"]["canvas"] == "single"   # 未传标签维持 single

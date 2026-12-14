@@ -117,10 +117,42 @@ def test_判定函数_在线同步拉包精确放行_导出仍拒():
         remote_gate.INTERLOCK_DETAIL)
 
 
+def test_判定函数_输出路径审计与迁移远程拒绝():
+    """P3-2（2026-11-29 R4）：old_dir/new_dir 每请求任意 ⇒ 远程目录枚举/整树拷贝原语。
+
+    audit 枚举「任意含 _repo.json 标记的子树」全部文件清单，migrate 是任意目录间拷贝，
+    都不该进远程能力面——与 comfyui/config 同属 PC 独占的路径配置操作。
+    """
+    for path in ("/api/assets/output-path/audit", "/api/assets/output-path/migrate"):
+        assert "PC 独占" in remote_gate.verdict(path, None, token_enabled=True), path
+        # 互锁优先：裸远端仍然先撞令牌门
+        assert remote_gate.verdict(path, None, token_enabled=False) == (
+            remote_gate.INTERLOCK_DETAIL)
+    # 同前缀下的只读列表不受影响（L2 本意是手机消费 PC 数据真源）
+    assert remote_gate.verdict("/api/assets/", None, token_enabled=True) is None
+
+
 def test_写闸_回环no_op_远程域外抛错():
     remote_gate.ensure_write_scope("127.0.0.1", "C:/anywhere")  # 回环：不做任何事
     with pytest.raises(ValueError):
         remote_gate.ensure_write_scope("10.1.1.5", "C:/Windows/evil")
+
+
+def test_通用路径域闸_远程越域抛错_数据根内与空串放行(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """ensure_path_scope（2026-11-29 R2 P3）：wallpapers 三端点的每请求 dir/from/to 闸。
+
+    本机回环 no-op；远程越域 ValueError（路由层转 403）；空串＝未指定走默认，跳过。
+    """
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(remote_gate.config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(repo_meta, "DATA_DIR", data_dir)
+
+    remote_gate.ensure_path_scope("127.0.0.1", "C:/anywhere")  # 回环：不做任何事
+    assert remote_gate.ensure_path_scope("10.1.1.5", str(data_dir / "wallpapers")) is None
+    assert remote_gate.ensure_path_scope("10.1.1.5", "") is None  # 缺省＝默认位置，不判
+    with pytest.raises(ValueError, match="remote_gate"):
+        remote_gate.ensure_path_scope("10.1.1.5", "C:/Windows", str(data_dir / "ok"))
 
 
 def test_写闸_作品根取自settings_outputDir(monkeypatch: pytest.MonkeyPatch, tmp_path):

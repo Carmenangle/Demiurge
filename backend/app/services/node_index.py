@@ -5,11 +5,14 @@
 增量同步：对比当前 object_info 的包与已入库的，只处理新增/变更。
 同步在后台线程跑并实时上报进度（done/total/当前包名），前端轮询 /nodes/sync-progress 显示。
 """
+import copy
 import re
 import threading
+import time
 
 from app.services import comfyui_client as _cc
 from app.services import node_store as _rag
+from app.services import rag_backend as _rag_backend
 from app.services import reranker as _reranker
 from app.services.rag_middleware import expand_query as expand_query, plan_queries
 from app.services.rag_backend import EmbedConfig
@@ -26,6 +29,59 @@ _PROGRESS: dict = {"running": False, "done": 0, "total": 0, "current": "",
                    "synced": 0, "skipped": 0, "failed": 0, "failures": [],
                    "error": "", "finished": False}
 _LOCK = threading.Lock()
+
+# 节点知识库缓存：同一需求在 TTL 内重复搭建直接命中，不再做多路 embedding + rerank。
+# 键带 node_store 写版本：同步/手改包正文后立即失效，不会拿旧节点名去搭图。
+_SEARCH_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+_CATALOG_CACHE: dict[tuple, tuple[float, list[str]]] = {}
+_CACHE_TTL = 300.0
+_CACHE_LOCK = threading.Lock()
+
+
+def clear_caches() -> None:
+    """测试与同步收尾用：清空检索/节点目录缓存（不影响 Chroma 数据）。"""
+    with _CACHE_LOCK:
+        _SEARCH_CACHE.clear()
+        _CATALOG_CACHE.clear()
+
+
+def _cfg_cache_key(cfg) -> tuple[object, int]:
+    """缓存键容忍测试桩/半成品 cfg：取不到嵌入键或写版本时退回对象身份。"""
+    embed_key: object
+    try:
+        embed_key = _rag_backend.embedding_key(cfg)
+    except Exception:  # noqa: BLE001 - 测试桩没有 mode 等字段；缓存键不能因此炸掉
+        embed_key = ("__cfg__", id(cfg))
+    try:
+        version = _rag.cache_version(cfg)
+    except Exception:  # noqa: BLE001 - 同上的测试桩兼容
+        version = 0
+    return embed_key, version
+
+
+def catalog_names(cfg: EmbedConfig) -> list[str]:
+    """本机已同步的全部节点类名（去重保序）。
+
+    来源是节点知识库的包元数据，不是 ComfyUI 实时 /object_info：
+    全量 object_info 在本机要 60~80s，而这份目录同步时已经付过一次代价。
+    缓存键带 node_store 写版本，同步完成/手改正文后下一次自动重建。
+    """
+    key = _cfg_cache_key(cfg)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(key)
+        if cached and now - cached[0] < _CACHE_TTL:
+            return list(cached[1])
+    names: list[str] = []
+    seen: set[str] = set()
+    for pack in _rag.list_node_packs(cfg):
+        for name in pack.get("node_names", []) or []:
+            if isinstance(name, str) and name and name not in seen:
+                names.append(name)
+                seen.add(name)
+    with _CACHE_LOCK:
+        _CATALOG_CACHE[key] = (now, list(names))
+    return names
 
 
 def _search_fused(groups: list[list[dict]], k: int, *,
@@ -298,7 +354,24 @@ def _do_sync(packs: dict[str, dict], cfg: EmbedConfig, full: bool) -> None:
 
 
 def search(cfg: EmbedConfig, need: str, k: int = 8) -> list[dict]:
-    """多路召回、RRF/MMR 融合，再用 Cross-Encoder 一次性精排。"""
+    """多路召回、RRF/MMR 融合，再用 Cross-Encoder 一次性精排。
+
+    命中缓存时直接返回上一次结果（同一需求反复搭建/多轮纠错是常态）；
+    同步或手改节点包正文后 node_store 版本号变化，缓存自动失效。
+    """
+    key = (*_cfg_cache_key(cfg), need.strip(), k)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached and now - cached[0] < _CACHE_TTL:
+            return copy.deepcopy(cached[1])
+    result = _search_uncached(cfg, need, k)
+    with _CACHE_LOCK:
+        _SEARCH_CACHE[key] = (now, copy.deepcopy(result))
+    return result
+
+
+def _search_uncached(cfg: EmbedConfig, need: str, k: int = 8) -> list[dict]:
     candidate_k = max(k * 4, 24)
     branches = plan_queries(need)
     dense_index = next(

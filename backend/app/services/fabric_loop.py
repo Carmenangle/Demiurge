@@ -87,6 +87,50 @@ def _manifest_lines(capabilities: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def skill_unlock_payload(result_payload: dict, caps: list[dict],
+                          configured_models: set[str] | frozenset[str]) -> None:
+    """固化 skill tools 绑定消费（2026-11-17）：load_doc 命中后就地给结果附
+    「解锁清单」，把技能声明的已注册工具补进本 run 可见面。
+
+    白名单只管可见性（执行闸=注册表+审批+路径域，见 run_loop 决策段），故解锁
+    形态=manifest 行随尾部 tool_result 给模型；messages[0] 前缀逐字节静态，不写回。
+    未注册名 fail-closed 进 ignored；未配置模型的能力不显形（与基础面同口径）。
+    解锁≠免批：durable/expensive 仍走 authorize 一次性指纹审批。
+    """
+    tools = result_payload.get("tools")
+    if not isinstance(tools, list):
+        return
+    valid: list[str] = []
+    ignored: list[str] = []
+    for item in tools:
+        name = str(item).strip()
+        if not name:
+            continue
+        if capability_registry.get(name) is not None:
+            if name not in valid:
+                valid.append(name)
+        elif name not in ignored:
+            ignored.append(name)
+    have = {c.get("operation") for c in caps}
+    fresh = [c for c in capability_registry.with_availability(configured_models)
+             if c.get("operation") in valid and c.get("operation") not in have
+             and c.get("available", True)]
+    if not fresh and not ignored:
+        return
+    caps.extend(fresh)
+    unlock: dict[str, Any] = {
+        "operations": [c["operation"] for c in fresh],
+        "note": "以上工具已随技能装载解锁可见，按参数清单调用；审批与路径域合同不变"
+                "（durable/expensive 仍需批准）。ignored 是未注册名，已忽略，禁止调用。",
+    }
+    lines = _manifest_lines(fresh)
+    if lines:
+        unlock["manifest"] = lines
+    if ignored:
+        unlock["ignored"] = ignored
+    result_payload["skill_unlocked"] = unlock
+
+
 _SYSTEM = (
     "你是 Demiurge 的智能编造 Agent。你可以自由调用工具完成用户目标：\n"
     "每步只输出一个 JSON 对象，格式二选一：\n"
@@ -622,15 +666,20 @@ def _dispatch(operation: str, params: dict) -> dict:
     cap = capability_registry.get(operation)
     if cap is None:
         raise ValueError(f"能力清单里没有「{operation}」")
+    # 只透传 schema 声明的参数（薄适配纪律）
+    allowed = set((cap.params_schema or {}).get("properties") or {})
+    filtered = {k: v for k, v in params.items() if k in allowed}
+    if cap.dynamic_binding is not None:
+        # MCP 受控能力（2026-11-17）：动态绑定走桥接执行，与静态 handler 同享
+        # 上游全部闸门（注册表存在性/审批租约/路径域/schema 过滤）。
+        from app.services import mcp_capability
+        return mcp_capability.invoke_binding(cap.dynamic_binding, filtered)
     if not cap.handler:
         raise ValueError(f"能力「{operation}」未注册 handler")
     module_name, _, func_name = cap.handler.partition(":")
     import importlib
     module = importlib.import_module(module_name)
     func = getattr(module, func_name)
-    # 只透传 schema 声明的参数（薄适配纪律）
-    allowed = set((cap.params_schema or {}).get("properties") or {})
-    filtered = {k: v for k, v in params.items() if k in allowed}
     result = func(**filtered)
     return result if isinstance(result, dict) else {"result": result}
 
@@ -1360,6 +1409,12 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
             result_payload = _dispatch(operation, params)
             step_record["ok"] = True
             step_record["result"] = result_payload
+            if operation in ("knowledge.load_doc", "skill.load"):
+                skill_unlock_payload(result_payload, caps, configured_models)
+                if trace is not None and "skill_unlocked" in result_payload:
+                    trace("skill.unlock",
+                          unlocked=result_payload["skill_unlocked"]["operations"],
+                          ignored=result_payload["skill_unlocked"].get("ignored") or [])
             result_text = json.dumps(result_payload, ensure_ascii=False, default=str)
         except Exception as exc:  # noqa: BLE001 - 单步失败回填给模型，让它换方案
             step_record["error"] = str(exc)

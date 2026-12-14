@@ -50,3 +50,17 @@ export function planImportBatches(media: File[], sidecars: File[], limit = IMPOR
   if (current.length > 0) batches.push(current);
   return batches;
 }
+
+/** 导入收尾：把「正开着的详情弹窗」同步到回执里的最新行（2026-11-20 用户报障「仅更新
+ *  提示词后没刷新前端就看不到新值」）。列表 refresh 只重拉 items，已打开的详情是独立快照、
+ *  不会跟着变；按 id 命中回执就用新行覆盖弹窗内容，并回报要重拉版本 bundle 的 id
+ *  （让新「重拖更新」版立刻进版本下拉）。没开着 / 没命中 ⇒ 原样返回，refreshId 为空。 */
+export function syncOpenDetailFromReceipt<T extends { id: string }, R extends { id: string }>(
+  open: T | null,
+  receiptById: Map<string, R>,
+): { next: T | null; refreshId: string } {
+  if (!open) return { next: open, refreshId: "" };
+  const fresh = receiptById.get(open.id);
+  if (!fresh) return { next: open, refreshId: "" };
+  return { next: { ...open, ...fresh }, refreshId: open.id };
+}

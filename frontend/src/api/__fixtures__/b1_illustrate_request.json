@@ -1,36 +1,75 @@
-[
-  {
-    "protocol": "laf-chat-stream",
-    "version": 1,
-    "type": "illustrate_request",
-    "data": {
-      "prompt": "三人举杯同框，暖黄吊灯",
-      "motion": 3,
-      "actors": [
-        "纪含章",
-        "林屿",
-        "苏绾"
-      ],
-      "scene_spec": {
-        "narrative": "三人围坐举杯，气氛升温",
-        "appearance": "纪含章米色针织开衫",
-        "wardrobe": "全员日常私服",
-        "locale": "温暖小面馆内景",
+{
+  "_comment": "由 backend/scripts/b1_emit_wire.py 生成，勿手改；_input_keys 是送进 SSE 白名单的 illustrate_request 键集。",
+  "_input_keys": [
+    "actors",
+    "batch_index",
+    "bridge_prev_slot",
+    "first_frame_desc",
+    "image_channel",
+    "image_key",
+    "incoming_shot_index",
+    "incoming_shot_type",
+    "last_frame_desc",
+    "last_frame_url",
+    "motion",
+    "offset",
+    "prev_tail_desc",
+    "prompt",
+    "scene_spec",
+    "shot_duration_s",
+    "shot_index",
+    "shot_sequence_id",
+    "shot_total",
+    "shot_type",
+    "video_channel",
+    "video_mode"
+  ],
+  "events": [
+    {
+      "protocol": "laf-chat-stream",
+      "version": 1,
+      "type": "illustrate_request",
+      "data": {
+        "prompt": "三人举杯同框，暖黄吊灯",
+        "motion": 3,
         "actors": [
           "纪含章",
           "林屿",
           "苏绾"
         ],
-        "rating": "sfw",
-        "aspect_ratio": "16:9"
-      },
-      "offset": 12,
-      "video_mode": "firstlast",
-      "first_frame_desc": "雨夜门口，纪含章收伞，暖黄灯笼倒影",
-      "last_frame_desc": "三人举杯同框，温情对视",
-      "prev_tail_desc": "上一楼层：林屿在门口抽烟回望",
-      "last_frame_url": "data:image/png;base64,ZmFrZS10YWlsLWZyYW1l",
-      "id": "slot-1"
+        "scene_spec": {
+          "narrative": "三人围坐举杯，气氛升温",
+          "appearance": "纪含章米色针织开衫",
+          "wardrobe": "全员日常私服",
+          "locale": "温暖小面馆内景",
+          "actors": [
+            "纪含章",
+            "林屿",
+            "苏绾"
+          ],
+          "rating": "sfw",
+          "aspect_ratio": "16:9"
+        },
+        "offset": 12,
+        "video_mode": "firstlast",
+        "first_frame_desc": "雨夜门口，纪含章收伞，暖黄灯笼倒影",
+        "last_frame_desc": "三人举杯同框，温情对视",
+        "prev_tail_desc": "上一楼层：林屿在门口抽烟回望",
+        "last_frame_url": "data:image/png;base64,ZmFrZS10YWlsLWZyYW1l",
+        "shot_sequence_id": "shotseq-repo-b1-7",
+        "shot_type": "establish",
+        "image_key": "shot-00-establish",
+        "incoming_shot_type": "move",
+        "image_channel": "cloud",
+        "video_channel": "cloud",
+        "bridge_prev_slot": "slot-0",
+        "shot_index": 0,
+        "shot_total": 5,
+        "shot_duration_s": 6,
+        "incoming_shot_index": 1,
+        "batch_index": 2,
+        "id": "slot-1"
+      }
     }
-  }
-]
+  ]
+}

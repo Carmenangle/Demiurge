@@ -403,6 +403,25 @@ def _create_schema() -> None:
                 engine_json text not null default '{}',
                 created_at integer not null default 0
             );
+            -- 标签版本（2026-11-17）：快照列表 + 当前版的**真源**。此前只存 Chroma
+            -- 元数据，而导入资产的向量由后台队列后补 ⇒ 没补上的图反推写不进快照，
+            -- 读域也查不到它（用户实锤「反推失败：资产不存在」）。向量库自此只是投影。
+            create table if not exists asset_tag_state (
+                asset_id text primary key,
+                snapshots_json text not null default '[]',
+                active text not null default ''
+            );
+            -- 字段版本（2026-11-18）：提示词/视觉描述/GBC 场景图与标签快照同构的
+            -- 版本真源。field ∈ prompt|description|gbc_scene；快照载荷 value 为
+            -- 字符串（前两者）或 asset_gbc 整行快照 dict（gbc_scene）。激活/删除
+            -- 版本时字段值必须跟着走（见 asset_store.write_field_state）。
+            create table if not exists asset_field_state (
+                asset_id text not null,
+                field text not null,
+                snapshots_json text not null default '[]',
+                active text not null default '',
+                primary key (asset_id, field)
+            );
             -- 资产库「组」（2026-11-16）：用户在资产库里自建的虚拟文件夹。
             -- 不是仓库：不落盘、不改 image_url、不进仓库注册表；只记成员关系。
             -- asset_group_items.asset_id 是主键 ⇒ 一张图最多在一个组里（「转移」语义，
@@ -411,6 +430,7 @@ def _create_schema() -> None:
                 id text primary key,
                 name text not null,
                 parent_id text not null default '',
+                repo_id text not null default '',
                 created_at integer not null default 0
             );
             create table if not exists asset_group_items (
@@ -462,6 +482,33 @@ def _create_schema() -> None:
             connection.execute(
                 "alter table asset_groups add column parent_id text not null default ''"
             )
+        # 组的归属仓库（2026-11-25）：空＝资产库根目录的全局组；非空＝挂在该仓库视图下
+        # （例如「anima / 素材」）。只决定**显示位置**，不限制成员来源——组仍可收任意
+        # 仓库的图（成员的物理仓库另由 list_groups 的 repo_ids 反查）。同样**不升版本**。
+        if "repo_id" not in group_columns:
+            connection.execute(
+                "alter table asset_groups add column repo_id text not null default ''"
+            )
+        # 语义索引游标（2026-11-17）：0＝待补向量。待补状态必须落库，否则重启就丢
+        # （旧版内存队列蒸发过 961 张导入图的索引）。同样**不升 _DB_VERSION**。
+        asset_columns = {
+            row["name"] for row in connection.execute("pragma table_info(assets)")
+        }
+        if "indexed_at" not in asset_columns:
+            connection.execute(
+                "alter table assets add column indexed_at integer not null default 0"
+            )
+        # 版本戳（2026-11-18）：0＝待补向量之外的第二根游标。任何改嵌入内容的写点
+        # （覆盖导入/复活/改描述）在同一语句里置 indexed_at=0 并抬 revised_at；
+        # worker 条件盖戳 `where revised_at=取货时戳`，戳变了盖不上 ⇒ 待补标记存活、
+        # 下轮按主表新内容重嵌（修：无条件盖戳会把在途旧向量钉成「已索引」）。
+        if "revised_at" not in asset_columns:
+            connection.execute(
+                "alter table assets add column revised_at integer not null default 0"
+            )
+        connection.execute(
+            "create index if not exists idx_assets_unindexed on assets(indexed_at)"
+        )
         _stamp_schema_version(connection)
         connection.commit()
     finally:

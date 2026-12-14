@@ -115,10 +115,18 @@ class RunContext:
     video_template_id: str = ""
     # 全局模式分镜序列总时长预算（秒，0=按模板/正文估算）。
     video_duration_hint: int = 0
+    # 生成输出语言（2026-11-29，属主=services/output_lang.py）：zh/en/ja/ko 具体值
+    # （wire output_lang 前端已解析 follow；空/非法回退 user_state）。视频提示词/分镜/
+    # 正文指令/智能体回答按它输出；zh 恒等改前行为（字节等价）。
+    output_lang: str = "zh"
     appearance_source: str = "worldbook"  # worldbook / character_card
     # 画面人称手选（2026-09-20，UI＝多元数据插入面板按钮组）："" = 自动判定（按锚点段），
     # first_person / third_person = 用户手选优先（`scene_illustration.frame_viewpoint` 的 override）。
     illustration_viewpoint: str = ""
+    # 全局模式参考形态开关（2026-11-20）："auto"|"local"|"cloud"；空=auto（按有没有云端 key 判）。
+    reference_form_override: str = ""
+    # 显式关闭 ComfyUI 模板的槽（text2img/img2img/inpaint/reference/video/audio）。
+    template_disabled_slots: list[str] = field(default_factory=list)
     # 高潮点模式「批量生图数目」（2026-09-24，UI＝多元数据插入面板，仅高潮点模式出现）：
     # 0/缺省 = 1 张（单张路径逐字不变）；≥1 = 至多出这么多张锚点图（≥锚点数 ⇒ 全出，
     # < 锚点数 ⇒ 按判据 score 降序取前 N）。面板最小 1、无上限。
@@ -209,8 +217,11 @@ class RunContext:
             "video_prompt_template_id": self.video_prompt_template_id,
             "video_template_id": self.video_template_id,
             "video_duration_hint": self.video_duration_hint,
+            "output_lang": self.output_lang,
             "appearance_source": self.appearance_source,
             "illustration_viewpoint": self.illustration_viewpoint,
+            "reference_form_override": self.reference_form_override,
+            "template_disabled_slots": self.template_disabled_slots,
             "illustration_batch_count": self.illustration_batch_count,
             "character_base_images": self.character_base_images,
             "illustration_actor_names": self.illustration_actor_names,

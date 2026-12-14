@@ -96,6 +96,15 @@ export function restoreChatArchive(threadId: string, name: string) {
   );
 }
 
+// 删除一份归档（2026-11-30 用户需求）。归档只增不减会一直占盘，用户需要能清理。
+// 只能由用户显式触发；removed=false 表示该归档本就不存在（重复点击按成功处理）。
+export function deleteChatArchive(threadId: string, name: string) {
+  return apiPost<{ ok: boolean; removed: boolean }>(
+    "/ai/chat/archives/delete",
+    { thread_id: threadId, name },
+  );
+}
+
 let lastSnapshotRevision = Date.now();
 
 // 落盘前端完整消息流快照（含工作流卡/反推卡等非对话消息），作为可靠真源。

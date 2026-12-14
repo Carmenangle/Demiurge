@@ -1130,7 +1130,9 @@ def _illustrate_rec(request: dict, *, repo_id, turn: int, turn_id: str,
     if index > 0 and str(request.get("video_mode") or "") != "shots":
         rec["batch_index"] = index
     # 2026-11-09 全局模式分镜序列：镜头归属与顺序字段（有值才带，旧路径逐字节不变）。
-    for _key in ("shot_sequence_id", "shot_type", "image_key", "incoming_shot_type"):
+    for _key in ("shot_sequence_id", "shot_type", "image_key", "incoming_shot_type",
+                 "image_channel", "video_channel", "shot_reference_form",
+                 "shot_reference_form_source"):
         _value = request.get(_key)
         if isinstance(_value, str) and _value:
             rec[_key] = _value
@@ -1138,6 +1140,13 @@ def _illustrate_rec(request: dict, *, repo_id, turn: int, turn_id: str,
         _value = request.get(_key)
         if isinstance(_value, int):
             rec[_key] = int(_value)
+    if isinstance(request.get("shot_scene_reference"), dict) and request["shot_scene_reference"]:
+        rec["shot_scene_reference"] = request["shot_scene_reference"]
+    for _key in ("shot_image_references", "shot_character_references",
+                 "shot_character_refs", "shot_missing_character_refs"):
+        _value = request.get(_key)
+        if isinstance(_value, list) and _value:
+            rec[_key] = _value
     return rec
 
 
@@ -1239,6 +1248,18 @@ def finalize_turn(draft: TurnFinalization, hooks: TurnFinalizationHooks) -> dict
         for index, request in enumerate(requests):
             anchor_offset = hooks.anchor_offset(reply, request)
             if anchor_offset is None:
+                # 第 167 刀（C）：分镜锚点全不匹配 ⇒ 丢槽必须留痕（不静默跳过）。
+                if str(request.get("video_mode") or "") == "shots":
+                    try:
+                        from app.services import run_trace as _slot_trace
+
+                        _slot_trace.emit(
+                            draft.ctx, "illustration.slot", status="warning",
+                            reason="anchor_missing",
+                            anchor=str(request.get("anchor") or "")[:120],
+                        )
+                    except Exception:  # noqa: BLE001 [EXC-保留] 观测失败不得打断出图链
+                        pass
                 continue
             illustrate_recs.append(_illustrate_rec(
                 request, repo_id=repo_id, turn=draft.turn, turn_id=turn_id,
@@ -1251,11 +1272,15 @@ def finalize_turn(draft: TurnFinalization, hooks: TurnFinalizationHooks) -> dict
             try:
                 from app.services import run_trace as _slot_trace
 
+                extra: dict = {}
+                if request.get("anchor_relocated"):
+                    extra["anchor_relocated"] = True
+                    extra["anchor_similarity"] = request.get("anchor_similarity")
                 _slot_trace.emit(
                     draft.ctx, "illustration.slot",
                     slot_id=illustrate_recs[-1]["id"], index=index,
                     anchor=str(request.get("anchor") or ""),
-                    anchor_offset=anchor_offset,
+                    anchor_offset=anchor_offset, **extra,
                 )
             except Exception:  # noqa: BLE001 [EXC-保留] 观测失败不得打断出图链；无日志价值（trace 端点自身不可用）
                 pass

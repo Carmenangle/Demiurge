@@ -11,7 +11,10 @@ from __future__ import annotations
 from app.services.image_prompt_profile_templates import (  # noqa: F401  模板数据真源，2026-10-24 拆出
     ANIMA_NEGATIVE_TAGS,
     ANIMA_QUALITY_TAGS,
+    PROFILE_DELIVERY,
     PROFILE_IDS,
+    delivery_language,
+    delivery_structure,
     _ANIMA_SYSTEM,
     _ART_DIRECTION,
     _COMMON,
@@ -50,6 +53,7 @@ from app.services.image_prompt_profiles._base import (  # noqa: F401  全量 re-
     _FACE_NOUN,
     _FIELD_PATTERNS,
     _FP_HIGH_ANGLE_ONLY,
+    _FP_HAND_REACH_TAG,
     _FP_LIMB_ENTRY_MARK,
     _FP_LIMB_ENTRY_TAG,
     _FP_LOWER_BODY_RE,
@@ -84,6 +88,11 @@ from app.services.image_prompt_profiles._base import (  # noqa: F401  全量 re-
     _NARRATOR_LIMB_RULES,
     _NARRATOR_SELF_RE,
     _PENETRATION_SOURCE,
+    pose_finalize,
+    pov_ensure_declaration,
+    pov_finalize,
+    pov_local_repair,
+    pov_violations,
     _PENIS_NOUN,
     _REFUSAL_RE,
     _SCENE_ACTION_RULES,
@@ -112,8 +121,10 @@ from app.services.image_prompt_profiles._base import (  # noqa: F401  全量 re-
     _action_fact_part_re,
     _actor_designated_by,
     _actor_visual_details,
+    _anchor_action_facts,
     _anima_dedupe_tags,
     _anonymize_prompt_names,
+    replacement_readability_errors,
     _anonymize_scene_characters,
     _appearance_designations,
     _character_labels,
@@ -131,6 +142,8 @@ from app.services.image_prompt_profiles._base import (  # noqa: F401  全量 re-
     _drop_unsourced_device_mentions,
     _english_scene_details,
     _ensure_first_person_height_angle,
+    _ensure_first_person_lead_facing,
+    _ensure_first_person_side_view,
     _ensure_first_person_view_tag,
     _environment_phrase,
     _escape_bare_control_chars,
@@ -170,7 +183,9 @@ from app.services.image_prompt_profiles._base import (  # noqa: F401  全量 re-
     _multi_actor_contract_errors,
     _multi_actor_count,
     _multi_actor_sentences,
+    _narrator_leads_subject_facing,
     _narrator_limb_facts,
+    _narrator_views_from_side,
     _normalize_aspect_ratio,
     _replace_character_name,
     _required_event_facts,
@@ -235,6 +250,7 @@ from app.services.image_prompt_profiles.anima import (  # noqa: F401  全量 re-
     _extra_field_prose,
     _labelled_fields_object,
     _safe_anima_draft_tags,
+    _temporal_process_errors,
     anima_quality_tags,
 )
 from app.services.image_prompt_profiles.niji import (  # noqa: F401  全量 re-export 门面
@@ -266,3 +282,7 @@ from app.services.image_prompt_profiles._render import (  # noqa: F401  全量 r
     profile_defaults,
     system_with_preset,
 )
+
+# 第 142 刀：布局 JSON 编译域。`as moss` 是**显式 re-export**（本模块是门面）——
+# 不加别名 ruff F401 会判「导入未使用」，而 `_render` 是 `from ... import moss` 消费它。
+from app.services.image_prompt_profiles import moss as moss  # noqa: E402

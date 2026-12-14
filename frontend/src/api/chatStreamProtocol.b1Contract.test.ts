@@ -9,16 +9,49 @@ import rawB2Fixture from "./__fixtures__/b2_climax_video_prompt.json";
 // B1 跨语言端到端契约：真实后端 `agent_graph._streamed_illustration_events`
 // + `chat_stream_protocol.encode_event` 产出的 wire JSON，经前端真实解码链路
 // 走到模板 values。fixture 由 backend/scripts/b1_emit_wire.py 生成。
-const fixture = rawFixture as Array<{
-  protocol: string; version: number; type: string; data: Record<string, unknown>;
-}>;
+// T15-c：`_input_keys` 是**送进 SSE 白名单的那份 illustrate_request 的键集**，
+// 由生成脚本写入 ⇒ 后端加字段而 fixture 没重生成/前端没登记解码，这里立刻红。
+const fixture = rawFixture as {
+  _input_keys: string[];
+  events: Array<{
+    protocol: string; version: number; type: string; data: Record<string, unknown>;
+  }>;
+};
 const b2Fixture = rawB2Fixture as Array<{
   protocol: string; version: number; type: string; data: Record<string, unknown>;
 }>;
 
+// wire 的 snake_case → 解码后事件对象的键。**新增 illustrate_request 字段必须在这里登记**
+// （否则 T15-c 会以「未登记字段」直接失败）；表本身就是这条链的字段真源清单。
+const WIRE_EVENT_KEY: Record<string, string> = {
+  prompt: "prompt",
+  motion: "motion",
+  actors: "actors",
+  offset: "offset",
+  scene_spec: "sceneSpec",
+  video_mode: "videoMode",
+  first_frame_desc: "firstFrameDesc",
+  last_frame_desc: "lastFrameDesc",
+  prev_tail_desc: "prevTailDesc",
+  last_frame_url: "lastFrameUrl",
+  // 分镜序列（T15）：12 个
+  shot_sequence_id: "shotSequenceId",
+  shot_index: "shotIndex",
+  shot_total: "shotTotal",
+  shot_type: "shotType",
+  shot_duration_s: "shotDurationS",
+  image_key: "imageKey",
+  incoming_shot_index: "incomingShotIndex",
+  incoming_shot_type: "incomingShotType",
+  image_channel: "imageChannel",
+  video_channel: "videoChannel",
+  bridge_prev_slot: "bridgePrevSlotId",
+  batch_index: "batchIndex",
+};
+
 describe("B1 协议透传 · 跨语言端到端契约", () => {
   it("后端 wire 事件能被前端解码为带视频字段的 illustrate_request", () => {
-    const wire = fixture[0];
+    const wire = fixture.events[0];
     expect(wire.protocol).toBe("laf-chat-stream");
     expect(wire.type).toBe("illustrate_request");
 
@@ -37,6 +70,48 @@ describe("B1 协议透传 · 跨语言端到端契约", () => {
     expect(event.sceneSpec?.locale).toBe("温暖小面馆内景");
   });
 
+  // T15：分镜序列字段必须与视频字段一样「snake → camel 全链路无丢失」。
+  // ⚠ 这条 + `_input_keys` 覆盖锁，就是当初漏字段的后端侧镜像：前端有契约、后端没有，
+  //   所以后端加字段时没人被拦。
+  it("T15：12 个分镜序列字段解码后在場（含 establish / 通道标记）", () => {
+    const event = decodeChatStreamEvent(fixture.events[0]);
+    if (event.type !== "illustrate_request") throw new Error("unreachable");
+
+    expect(event.shotSequenceId).toBe("shotseq-repo-b1-7");
+    expect(event.shotIndex).toBe(0);
+    expect(event.shotTotal).toBe(5);
+    // establish 是「非 cut/move」的那一档 —— 最容易在解码/派发里被漏掉
+    expect(event.shotType).toBe("establish");
+    expect(event.shotDurationS).toBe(6);
+    expect(event.imageKey).toBe("shot-00-establish");
+    expect(event.incomingShotIndex).toBe(1);
+    expect(event.incomingShotType).toBe("move");
+    // 槽级模板开关：提交通道（缺省＝ComfyUI）
+    expect(event.imageChannel).toBe("cloud");
+    expect(event.videoChannel).toBe("cloud");
+    expect(event.bridgePrevSlotId).toBe("slot-0");
+    expect(event.batchIndex).toBe(2);
+  });
+
+  it("T15-c：fixture 的 _input_keys 必须被解码对象全覆盖（后端加字段即红）", () => {
+    const event = decodeChatStreamEvent(fixture.events[0]);
+    if (event.type !== "illustrate_request") throw new Error("unreachable");
+    const decoded = event as unknown as Record<string, unknown>;
+
+    expect(fixture._input_keys.length).toBeGreaterThan(0);
+    const unknown = fixture._input_keys.filter((key) => !(key in WIRE_EVENT_KEY));
+    expect(
+      unknown,
+      `后端新增了未登记的 illustrate_request 字段：${unknown.join("、")}；` +
+      "请在本文件的 WIRE_EVENT_KEY 登记，并在 chatStreamProtocol 里解码",
+    ).toEqual([]);
+
+    const missing = fixture._input_keys
+      .map((key) => WIRE_EVENT_KEY[key])
+      .filter((key) => !(key in decoded));
+    expect(missing, `这些字段进了 SSE 但前端没解码：${missing.join("、")}`).toEqual([]);
+  });
+
   it("视频模式决策：事件 firstlast 覆盖 preset climax", () => {
     expect(resolveVideoMode({ videoMode: "climax" }, "firstlast")).toBe("firstlast");
   });
@@ -53,7 +128,7 @@ describe("B1 协议透传 · 跨语言端到端契约", () => {
   });
 
   it("视频字段经 illustrationTemplateValues 注入模板 exposed binding", () => {
-    const wire = fixture[0];
+    const wire = fixture.events[0];
     const event = decodeChatStreamEvent(wire);
     if (event.type !== "illustrate_request") throw new Error("unreachable");
 

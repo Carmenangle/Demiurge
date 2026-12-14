@@ -1,15 +1,17 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  Database, Eye, Image, ListChecks, MessageSquare, Plus, Search, Trash2, Video, X,
+  Database, Eye, HardDrive, ListChecks, Plus, Search, Trash2, X,
 } from "lucide-react";
 import type { PanelProps } from "./GeneralPanel";
 import {
   chatModelSource, modelDisplayName, remoteModelSource, OLLAMA_DEFAULT_BASE_URL,
   activeEmbedPreset, activeVlmPreset, addEmbedPreset, addVlmPreset,
   embedPresetName, removeEmbedPreset, removeVlmPreset, renameEmbedPreset, renameVlmPreset,
+  normalizeChatModelCatalog,
   selectEmbedPreset, selectVlmPreset, vlmPresetName, withEmbedPatch, withVlmPatch,
-  type ChatModel, type ChatModelSource, type ImageModel, type VideoModel, type EmbedModel, type VlmModel,
+  type AudioModel, type ChatModel, type ChatModelSource, type ImageModel, type VideoModel, type EmbedModel, type VlmModel,
 } from "../../stores/settings";
+import { groupCatalogEntries } from "../../lib/pluginChannelGroups";
 import { discoverProviderModels } from "../../api/aiProviders";
 import { filterModelNames } from "../../lib/modelSearch";
 import { probeModel, type ModelProbeKind, type ModelProbeResult } from "../../api/modelProbe";
@@ -21,6 +23,13 @@ import {
   applyChatLocalImport, applyVlmLocalImport, newChatModel, switchEmbedSource, switchVlmSource,
 } from "../../lib/modelSources";
 import { MOBILE_PROFILE, remoteActiveOnce } from "../../lib/mobileProfile";
+// 服务商视图（2026-12-01「一家一家」）：派生分组 + 卡组件。
+import {
+  findMergeCandidates, groupByProvider, mergeProviders, providerPatch,
+  type ProviderGroup, type ProviderGroupModel, type ProviderModelRef,
+} from "../../lib/providerGroups";
+import type { ModelKind } from "../../lib/modelKind";
+import { ProviderCard } from "./ProviderCard";
 import { loadMobileLocalModels } from "../../api/mobileRemote";
 import { isLoopbackUrl, replaceLoopbackHost } from "../../lib/loopbackUrl";
 
@@ -46,6 +55,8 @@ type CardModel = {
   apiKey: string;
   baseUrl: string;
   modelName: string;
+  /** 渠道卡内的模型目录（仅 chat 使用；见 `normalizeChatModelCatalog`）。 */
+  models?: ChatModel["models"];
   providerProfile?: ChatModel["providerProfile"];
   proxyMode?: ChatModel["proxyMode"];
   proxyUrl?: string;
@@ -88,6 +99,15 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
   lanIp?: string;
 }) {
   const [models, setModels] = useState<string[]>([]);
+  /**
+   * 最近一次「读取列表」拿到的显示名 / 渠道归属（2026-12-03）。
+   *
+   * 号池网关的模型 `id` 是内部代号（`smodel` / `dfmodel`），
+   * `labels[id]` 才是厂家真名（`Sonus` / `DeepSeek-Flash`）。
+   * **只用于显示与分组**：加进目录、发给上游的永远是 `id`。
+   */
+  const [labels, setLabels] = useState<Record<string, string>>({});
+  const [channels, setChannels] = useState<Record<string, string>>({});
   const [modelQuery, setModelQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
@@ -105,7 +125,37 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
       const r = await discoverProviderModels(model.baseUrl, model.apiKey);
       if (r.ok) {
         setModels(r.models);
+        // 显示名与渠道（2026-12-03）：后端从上游 `name`/`label` 提取。
+        // 缺席就是空对象 —— 此时前端退回 id，行为与以前一致。
+        const nextLabels = r.labels || {};
+        const nextChannels = r.channels || {};
+        setLabels(nextLabels);
+        setChannels(nextChannels);
         setModelQuery("");
+        // 🔴 **回填已有目录条目的显示名**（2026-12-04 用户第三次报障）。
+        //
+        // 用户之前把 `dfmodel` 加进过目录，那条记录里 `label` 是空的 ——
+        // `id` 一直没变，所以**光修后端不会让老条目变好**：
+        // 它只会让"新加的"条目带上名字，老的继续显示代号。
+        // 用户看到的还是 `dfmodel`，于是认为"又没修好"。
+        //
+        // 这里在每次读到列表时，给目录里缺 label 的条目补上，
+        // 让历史数据也能自愈。只补**缺的**，不覆盖用户自己设过的名字。
+        const catalog = model.models || [];
+        const patched = catalog.map((entry) => {
+          const upstreamLabel = nextLabels[entry.id];
+          const upstreamChannel = nextChannels[entry.id];
+          const next = { ...entry };
+          if (!next.label && upstreamLabel) next.label = upstreamLabel;
+          if (!next.channel && upstreamChannel) next.channel = upstreamChannel;
+          return next;
+        });
+        const changed = patched.some((entry, index) =>
+          entry.label !== catalog[index]?.label
+          || entry.channel !== catalog[index]?.channel);
+        if (changed) {
+          onChange(normalizeChatModelCatalog({ ...model, models: patched }));
+        }
       }
       else setErr(r.error || "读取失败");
     } catch (e) {
@@ -115,6 +165,32 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
     }
   };
   const filteredModels = filterModelNames(models, modelQuery);
+
+  /**
+   * 渠道目录的两个动作（仅 chat）：加/删模型条目。
+   *
+   * 两条都必须同时维护 `models`（目录）与 `modelName`（当前选中）——对话链只读 `modelName`，
+   * 两者一旦脱节，表现就是"目录里有但用不了"或"用的模型不在目录里"。
+   * 统一走 `normalizeChatModelCatalog` 收口，避免第三处再写一份同样的拼接逻辑。
+   */
+  const addCatalogEntry = (modelId: string) => {
+    // 🔴 `id` 永远是模型真名（调用键）；`label`/`channel` 只是显示用的附加信息。
+    // 早先这里只写 `{ id }`，于是目录里显示的就是 `dfmodel` 这种内部代号，
+    // 而用户明明是从「DeepSeek-Flash」这一项点进来的（2026-12-03 报障）。
+    const entry: { id: string; label?: string; channel?: string } = { id: modelId };
+    const label = labels[modelId];
+    if (label && label !== modelId) entry.label = label;
+    const channel = channels[modelId];
+    if (channel) entry.channel = channel;
+    const entries = [...(model.models || []), entry];
+    onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: modelId }));
+  };
+  const removeCatalogEntry = (modelId: string) => {
+    const entries = (model.models || []).filter((entry) => entry.id !== modelId);
+    // 删掉的是当前模型 ⇒ 落到目录里剩下的第一个（可能为空，此时 modelName 也清空）。
+    const nextName = modelId === model.modelName ? (entries[0]?.id || "") : model.modelName;
+    onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: nextName }));
+  };
 
   const test = async () => {
     setProbe({ testing: true });
@@ -133,7 +209,9 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
   };
 
   return (
-    <div className="image-model-card">
+    <div className="image-model-card"
+      // 给上层「服务商视图」一个跳转锚点：点模型 → 滚到这里编辑细节。
+      id={`model-card-${kind}-${(model as { id?: string }).id ?? ""}`}>
       <div className="row-head">
         <div className="model-card-title">
           <strong>{modelDisplayName(model)}</strong>
@@ -176,6 +254,7 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
           baseUrl={model.baseUrl}
           modelName={model.modelName}
           apiKey={model.apiKey || "ollama"}
+          capability="completion"
           urlExtra={<LoopbackFix baseUrl={model.baseUrl} lanIp={lanIp} onPick={(url) => onChange({ baseUrl: url })} />}
           onPatch={(patch) => onChange({ ...patch, source: "ollama", apiKey: "ollama", proxyMode: "off" })}
         />
@@ -205,7 +284,7 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
             </div>
             <div className="field">
               <label>连接代理</label>
-              <select value={model.proxyMode || "on"} onChange={(e) => onChange({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
+              <select value={model.proxyMode || "inherit"} onChange={(e) => onChange({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
                 <option value="on">使用代理</option>
                 <option value="off">直连</option>
                 <option value="inherit">继承全局</option>
@@ -213,7 +292,7 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
               <p className="field-hint">使用代理：始终使用全局代理地址；继承全局：跟随全局代理开关。</p>
             </div>
             <div className="field">
-              <label>API 模型名称</label>
+              <label>API 模型目录</label>
               <div style={{ display: "flex", gap: 6 }}>
                 <input value={model.modelName} onChange={(e) => onChange({ modelName: e.target.value })} placeholder="gpt-4o" style={{ flex: 1 }} />
                 <button className="btn" onClick={discover} disabled={loading} title="从该供应商读取可用模型列表">
@@ -221,6 +300,53 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
                   {loading ? "读取中…" : "读取列表"}
                 </button>
               </div>
+              {/* 渠道卡（2026-11-29 用户定案 A）：一个 key+url 下可挂多个模型。选中即「加入目录并切为当前」，
+                  不覆盖上一个——XD Pool 这类池子同渠道十几个模型，覆盖会逼用户一遍遍重拉。
+                  带 channel 的条目按渠道分组显示（M3 第二段）：同模型不同渠道时分组才明确。 */}
+              {(model.models?.length ?? 0) > 0 && (
+                <div className="model-catalog" style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                  {groupCatalogEntries(model.models || []).map((segment) => (
+                    <div key={segment.key} style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      {segment.key && (
+                        <span className="field-hint" style={{ opacity: 0.75, minWidth: 96 }}>{segment.key}：</span>
+                      )}
+                      {segment.entries.map((entry) => {
+                        const active = entry.id === model.modelName;
+                        return (
+                          <span
+                            key={entry.id}
+                            style={{
+                              display: "inline-flex", alignItems: "center", gap: 2,
+                              border: "1px solid var(--line, #3a3a44)", borderRadius: 6,
+                              padding: "1px 4px", opacity: active ? 1 : 0.72,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "0 4px", border: "none", background: "transparent", fontWeight: active ? 700 : 400 }}
+                              onClick={() => onChange({ modelName: entry.id })}
+                              title={active ? "当前使用" : `切换到这个模型${entry.channel ? `（${entry.channel}）` : ""}`}
+                            >
+                              {entry.label || entry.id}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "0 2px", border: "none", background: "transparent" }}
+                              onClick={() => removeCatalogEntry(entry.id)}
+                              title="从目录移除"
+                              aria-label={`从目录移除 ${entry.id}`}
+                            >
+                              <X size={12} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
               {err && <p className="field-hint" style={{ color: "#d23b3b" }}>{err}</p>}
               {models.length > 0 && (
                 <div className="model-list-picker">
@@ -243,12 +369,18 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
                   </div>
                   <select
                     value=""
-                    onChange={(e) => { if (e.target.value) onChange({ modelName: e.target.value }); }}
+                    onChange={(e) => { if (e.target.value) addCatalogEntry(e.target.value); }}
                   >
                     <option value="">
-                      {filteredModels.length > 0 ? "— 选择模型 —" : "— 没有匹配的模型 —"}
+                      {filteredModels.length > 0 ? "— 添加到目录 —" : "— 没有匹配的模型 —"}
                     </option>
-                    {filteredModels.map((m) => <option key={m} value={m}>{m}</option>)}
+                    {filteredModels.map((m) => (
+                      // 显示名给人看，`value` 仍是 id（发给上游的是它）。
+                      // 两者不同时把 id 也标出来，用户排查时不用猜。
+                      <option key={m} value={m}>
+                        {labels[m] && labels[m] !== m ? `${labels[m]}（${m}）` : m}
+                      </option>
+                    ))}
                   </select>
                 </div>
               )}
@@ -358,7 +490,7 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
             </div>
             <div className="field">
               <label>连接代理</label>
-              <select value={model.proxyMode || "on"} onChange={(e) => onChange({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
+              <select value={model.proxyMode || "inherit"} onChange={(e) => onChange({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
                 <option value="on">使用代理</option>
                 <option value="off">直连</option>
                 <option value="inherit">继承全局</option>
@@ -520,19 +652,174 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
   const removeChatModel = (id: string) =>
     setDraft((d) => ({ ...d, chatModels: d.chatModels.filter((m) => m.id !== id), activeChatModelId: d.activeChatModelId === id ? undefined : d.activeChatModelId }));
 
-  const addImageModel = () =>
-    setDraft((d) => ({ ...d, imageModels: [...d.imageModels, { id: crypto.randomUUID(), apiKey: "", baseUrl: "", modelName: "新模型", proxyMode: "on" }] }));
-  const updateImageModel = (id: string, patch: Partial<ImageModel>) =>
-    setDraft((d) => ({ ...d, imageModels: d.imageModels.map((m) => (m.id === id ? { ...m, ...patch } : m)) }));
+  // 生图 / 视频 / 音频只有"删除"还需要保留：新增与编辑已改由服务商卡
+  // 的「+ 生图 / + 视频 / + 音频」和就地编辑接管（2026-12-01 精简）。
   const removeImageModel = (id: string) =>
     setDraft((d) => ({ ...d, imageModels: d.imageModels.filter((m) => m.id !== id), activeImageModelId: d.activeImageModelId === id ? undefined : d.activeImageModelId }));
 
-  const addVideoModel = () =>
-    setDraft((d) => ({ ...d, videoModels: [...(d.videoModels || []), { id: crypto.randomUUID(), apiKey: "", baseUrl: "", modelName: "新模型", proxyMode: "on" }] }));
-  const updateVideoModel = (id: string, patch: Partial<VideoModel>) =>
-    setDraft((d) => ({ ...d, videoModels: (d.videoModels || []).map((m) => (m.id === id ? { ...m, ...patch } : m)) }));
   const removeVideoModel = (id: string) =>
     setDraft((d) => ({ ...d, videoModels: (d.videoModels || []).filter((m) => m.id !== id), activeVideoModelId: d.activeVideoModelId === id ? undefined : d.activeVideoModelId }));
+
+  // 音频模型（2026-12-01 新增）：与视频同构。
+  const removeAudioModel = (id: string) =>
+    setDraft((d) => ({ ...d, audioModels: (d.audioModels || []).filter((m) => m.id !== id), activeAudioModelId: d.activeAudioModelId === id ? undefined : d.activeAudioModelId }));
+
+  // ── 服务商视图（2026-12-01「一家一家」） ──────────────────────────────
+  //
+  // 🔴 这里做的是**派生视图**：仍写回 chatModels/imageModels/videoModels/
+  // audioModels 四套数组，存储结构不变 —— 所有读它们的地方（ChatView、
+  // 群聊、智能体）零改动。见 `lib/providerGroups.ts` 的模块文档。
+  const providerGroups = useMemo(() => groupByProvider({
+    chatModels: draft.chatModels as unknown as ProviderModelRef[],
+    imageModels: draft.imageModels as unknown as ProviderModelRef[],
+    videoModels: (draft.videoModels || []) as unknown as ProviderModelRef[],
+    audioModels: (draft.audioModels || []) as unknown as ProviderModelRef[],
+  }), [draft.chatModels, draft.imageModels, draft.videoModels, draft.audioModels]);
+
+  //: 本地模型（Ollama / GGUF）—— 设置里单独一区，云端模型的 URL/Key
+  //: 那套对它们不适用（2026-12-01 精简：只留服务商/本地/视觉大模型/Embedding）。
+  const localChatModels = draft.chatModels.filter((model) => {
+    const source = chatModelSource(model);
+    return source === "local" || source === "ollama";
+  });
+
+  /** 改一家的 URL/Key/名字 → 同步到它名下所有模型。 */
+  const patchProvider = (group: ProviderGroup, patch: {
+    baseUrl?: string; apiKey?: string; customName?: string;
+  }) => {
+    const patches = providerPatch(group, patch);
+    if (!patches.length) return;
+    setDraft((d) => {
+      const next = { ...d };
+      for (const item of patches) {
+        const apply = (list: { id?: string }[] | undefined) =>
+          (list || []).map((m) => (m.id === item.id ? { ...m, ...item.patch } : m));
+        if (item.slot === "chat") next.chatModels = apply(d.chatModels) as ChatModel[];
+        else if (item.slot === "image") next.imageModels = apply(d.imageModels) as ImageModel[];
+        else if (item.slot === "video") next.videoModels = apply(d.videoModels) as VideoModel[];
+        else next.audioModels = apply(d.audioModels) as AudioModel[];
+      }
+      return next;
+    });
+  };
+
+  /** 删掉一家 → 连同名下所有模型。 */
+  const removeProvider = (group: ProviderGroup) => {
+    const ids = new Set(group.models.map((m) => `${m.slot}:${m.id}`));
+    setDraft((d) => {
+      const keep = (slot: string, list: { id?: string }[] | undefined) =>
+        (list || []).filter((m) => !ids.has(`${slot}:${m.id}`));
+      return {
+        ...d,
+        chatModels: keep("chat", d.chatModels) as ChatModel[],
+        imageModels: keep("image", d.imageModels) as ImageModel[],
+        videoModels: keep("video", d.videoModels) as VideoModel[],
+        audioModels: keep("audio", d.audioModels) as AudioModel[],
+      };
+    });
+  };
+
+  /** 删一家里的某个模型。 */
+  const removeProviderModel = (model: ProviderGroupModel) => {
+    if (model.slot === "chat") removeChatModel(model.id);
+    else if (model.slot === "image") removeImageModel(model.id);
+    else if (model.slot === "video") removeVideoModel(model.id);
+    else removeAudioModel(model.id);
+  };
+
+  /** 给一家加一个某类别的模型（继承这家的 URL 与 Key）。 */
+  const addProviderModel = (group: ProviderGroup, kind: ModelKind) => {
+    const base = {
+      id: crypto.randomUUID(),
+      apiKey: group.apiKey,
+      baseUrl: group.baseUrl,
+      modelName: "新模型",
+      proxyMode: "inherit" as const,
+    };
+    setDraft((d) => {
+      if (kind === "image") return { ...d, imageModels: [...d.imageModels, base] };
+      if (kind === "video") return { ...d, videoModels: [...(d.videoModels || []), base] };
+      if (kind === "audio") return { ...d, audioModels: [...(d.audioModels || []), base] };
+      // vision/ppt/embedding 都进对话数组（chat 是通用入口）。
+      return { ...d, chatModels: [...d.chatModels, { ...base, source: "api" as ChatModelSource }] };
+    });
+  };
+
+  /** 新增一家空白服务商（先给一个空对话模型占位，用户填 URL/Key 后再生效）。 */
+  const addBlankProvider = () => {
+    setDraft((d) => ({
+      ...d,
+      chatModels: [...d.chatModels, {
+        id: crypto.randomUUID(), apiKey: "", baseUrl: "",
+        modelName: "新模型", proxyMode: "inherit" as const, source: "api" as ChatModelSource,
+      }],
+    }));
+  };
+
+  /**
+   * 点模型 → 展开服务商卡里的编辑区。
+   *
+   * 2026-12-01 精简后，「生图/视频/音频」三个能力区已删除，
+   * 所以这里**没有"下方卡片"可跳**了 —— 编辑改成就地展开
+   * （展开状态由 `ProviderCard` 自己管）。这个回调保留为语义占位。
+   */
+  const jumpToModel = (_model: ProviderGroupModel) => {
+    // 就地编辑在 ProviderCard 内完成；这里暂时不需要动作。
+  };
+
+  /**
+   * 就地改某个模型的细节（2026-12-01）。
+   *
+   * 为什么现在必须有：删掉那三个能力区后，卡片里的「模型名」和
+   * 「生图自定义尺寸开关」就没有别的入口了。不在这里补上就是
+   * **功能丢失**，不是版面简化。
+   */
+  const patchModel = (model: ProviderGroupModel, patch: Record<string, unknown>) => {
+    setDraft((d) => {
+      const apply = (list: { id?: string }[] | undefined) =>
+        (list || []).map((one) => (one.id === model.id ? { ...one, ...patch } : one));
+      if (model.slot === "chat") return { ...d, chatModels: apply(d.chatModels) as ChatModel[] };
+      if (model.slot === "image") return { ...d, imageModels: apply(d.imageModels) as ImageModel[] };
+      if (model.slot === "video") return { ...d, videoModels: apply(d.videoModels) as VideoModel[] };
+      return { ...d, audioModels: apply(d.audioModels) as AudioModel[] };
+    });
+  };
+
+  /**
+   * 合并候选（2026-12-01 用户要求）。
+   *
+   * 用户把 `https://gateway.example.com/` 改成 `https://gateway.example.com/v1` 时，
+   * 若另一家 Key 相同就提示合并 —— **Key 不同绝不提示**
+   * （用户明确说不同 Key 可能调不了对方的模型）。
+   */
+  const mergeCandidatesOf = (group: ProviderGroup): ProviderGroup | null => {
+    const found = findMergeCandidates(providerGroups, group.key);
+    return found.length ? found[0].source : null;
+  };
+
+  /** 真的合并：把另一家的模型并到这家。 */
+  const mergeInto = (target: ProviderGroup, source: ProviderGroup) => {
+    setDraft((d) => {
+      // 四套数组类型不同（`ChatModel` 的 id 可空、`ImageModel` 不可），
+      // 所以分开调各自那次，避免联合返回类型漏到 Settings 上。
+      const chat = mergeProviders(
+        { chatModels: d.chatModels, imageModels: [], videoModels: [], audioModels: [] },
+        source, target).chatModels;
+      const image = mergeProviders(
+        { chatModels: [], imageModels: d.imageModels, videoModels: [], audioModels: [] },
+        source, target).imageModels;
+      const video = mergeProviders(
+        { chatModels: [], imageModels: [], videoModels: d.videoModels || [], audioModels: [] },
+        source, target).videoModels;
+      const audio = mergeProviders(
+        { chatModels: [], imageModels: [], videoModels: [], audioModels: d.audioModels || [] },
+        source, target).audioModels;
+      return {
+        ...d,
+        chatModels: chat, imageModels: image, videoModels: video, audioModels: audio,
+      };
+    });
+  };
 
   const testEmbed = async () => {
     setEmbedProbe({ testing: true });
@@ -643,24 +930,103 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
       <p className="field-hint model-probe-notice">
         模型测试只做无计费连接/模型目录探测；不会调用聊天、Embedding、图片或视频生成。填写本地目录时会执行一次本地最小推理。
       </p>
-      {/* 对话模型 */}
+
+      {/* ══ 服务商视图（2026-12-01 用户要求「一家一家的格式」）══════════════
+          以前同一个服务商要在对话/生图/视频三处各填一遍 URL+Key，
+          改地址得改三处。上面这个视图按 `(URL, Key)` 聚成一家，
+          改一处同步到名下所有模型。
+
+          下方保留原来的「按能力」分区作为**高级模式**：
+          Ollama / 本地 GGUF / 嵌入模型这些有专属字段的配置放那里更合适，
+          硬塞进服务商卡反而更乱。 */}
+      <div className="settings-section">
+        <div className="model-capability-head">
+          <CapabilityTitle
+            icon={<Database size={18} />}
+            title="服务商"
+            count={providerGroups.length}
+            configured={providerGroups.some((g) => Boolean(g.baseUrl && g.models.length))}
+          />
+          <button className="btn" onClick={addBlankProvider}>
+            <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />添加服务商
+          </button>
+        </div>
+        <p className="field-hint" style={{ marginTop: 8 }}>
+          一家（一个 URL + Key）可以挂多个模型，每家的地址与密钥<strong>只填一次</strong>。
+          每个模型旁边标了它的类别（对话 / 生图 / 视频 / 音频 / PPT），
+          类别会先按模型名自动识别，也可以手动改。
+        </p>
+        <div style={{ marginTop: 12 }}>
+          {providerGroups.length === 0 && (
+            <p className="field-hint">还没有服务商，点右上角「添加服务商」，或在下方按能力添加。</p>
+          )}
+          {providerGroups.map((group) => {
+            const mergeSource = mergeCandidatesOf(group);
+            return (
+            <ProviderCard
+              key={group.key}
+              group={group}
+              lanIp={lanIp}
+              mergeHint={mergeSource
+                ? `这个地址和「${mergeSource.name}」等价（且 Key 相同），`
+                  + `要把它的 ${mergeSource.models.length} 个模型一并合并过来吗？`
+                : null}
+              onMerge={mergeSource ? () => mergeInto(group, mergeSource) : undefined}
+              onPatchProvider={(patch) => patchProvider(group, patch)}
+              onRemoveProvider={() => removeProvider(group)}
+              onEditModel={(model) => jumpToModel(model)}
+              onPatchModel={(model, patch) => patchModel(model, patch)}
+              onRemoveModel={(model) => removeProviderModel(model)}
+              onAddModel={(kind) => addProviderModel(group, kind)}
+            />
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ══ 本地模型（2026-12-01 用户要求精简设置结构）══════════════════════
+          原来这里是「对话 / 生图 / 视频 / 音频」四个独立能力区。
+          用户原话：
+
+          > 设置模型中的服务商其实可以把对话,生图,视频,音频等添加渠道都不用了,
+          > 只需要服务商,本地模型,视觉大模型,Embedding 这四个就可以了
+
+          道理是对的：**云端模型都在「服务商」里配**（一家一个 URL+Key，
+          卡内挂多类别模型），下面再按能力各列一遍是重复的。
+          而本地模型（Ollama / GGUF）没有 URL+Key 那套，塞进服务商卡反而别扭 ——
+          所以单独一区。
+
+          🔴 只列 `source` 为 `local` / `ollama` 的对话模型；
+          云端（`api`）的那些已经在服务商视图里，这里不再重复。 */}
       <div className="settings-section model-capability-card">
         <div className="model-capability-head">
-          <CapabilityTitle icon={<MessageSquare size={18} />} title="对话" count={draft.chatModels.length}
-            configured={draft.chatModels.some((model) => Boolean(model.baseUrl && model.modelName))} />
+          <CapabilityTitle
+            icon={<HardDrive size={18} />}
+            title="本地模型"
+            count={localChatModels.length}
+            configured={localChatModels.some((model) => Boolean(model.modelName))}
+          />
           <div className="model-add-group">
-            <button className="btn" onClick={() => addChatModel("api")}><Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />API</button>
-            <button className="btn" onClick={() => addChatModel("ollama")}><Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />Ollama</button>
-            <button className="btn" onClick={() => addChatModel("local")}><Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />本地模型</button>
+            <button className="btn" onClick={() => addChatModel("ollama")}>
+              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />Ollama
+            </button>
+            <button className="btn" onClick={() => addChatModel("local")}>
+              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />本地 GGUF
+            </button>
           </div>
         </div>
         <p className="field-hint" style={{ marginTop: 8 }}>
-          智能体的大脑（也用于反推图片）。来源三选一：<strong>云端 API</strong>、<strong>本机 Ollama</strong>、
-          <strong>本地 GGUF</strong>（导入本机 Ollama）。可配多个，在对话框左下角图标处切换。
+          跑在本机的模型：<strong>Ollama</strong>（已装好直接用）或
+          <strong>本地 GGUF</strong>（导入本机 Ollama）。不需要 URL 与密钥。
+          云端模型请在上方「服务商」里配。
         </p>
         <div style={{ marginTop: 12 }}>
-          {draft.chatModels.length === 0 && <p className="field-hint">还没有对话模型：按来源点右上角「+ API / + Ollama / + 本地模型」。</p>}
-          {draft.chatModels.map((m) => (
+          {localChatModels.length === 0 && (
+            <p className="field-hint">
+              还没有本地模型。云端（API）模型请在上方「服务商」里添加。
+            </p>
+          )}
+          {localChatModels.map((m) => (
             <ModelCard
               key={m.id}
               model={m}
@@ -676,47 +1042,10 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
         </div>
       </div>
 
-      {/* 生图模型 */}
-      <div className="settings-section model-capability-card">
-        <div className="model-capability-head">
-          <CapabilityTitle icon={<Image size={18} />} title="生图" count={draft.imageModels.length}
-            configured={draft.imageModels.some((model) => Boolean(model.baseUrl && model.modelName))} />
-          <button className="btn" onClick={addImageModel}><Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />添加</button>
-        </div>
-        <div style={{ marginTop: 12 }}>
-          {draft.imageModels.length === 0 && <p className="field-hint">还没有生图模型，点击「添加」。</p>}
-          {draft.imageModels.map((m) => (
-            <ModelCard
-              key={m.id}
-              model={m}
-              kind="image"
-              customSizeSupported={m.supportsCustomSize}
-              onCustomSizeSupport={(enabled) => updateImageModel(m.id, { supportsCustomSize: enabled })}
-              onChange={(p) => updateImageModel(m.id, p as Partial<ImageModel>)}
-              onRemove={() => removeImageModel(m.id)}
-              globalProxyUrl={globalProxyAddress(draft)}
-              globalProxyEnabled={draft.proxyEnabled}
-              lanIp={lanIp}
-            />
-          ))}
-        </div>
-      </div>
-
-      {/* 视频模型 */}
-      <div className="settings-section model-capability-card">
-        <div className="model-capability-head">
-          <CapabilityTitle icon={<Video size={18} />} title="视频" count={(draft.videoModels || []).length}
-            configured={(draft.videoModels || []).some((model) => Boolean(model.baseUrl && model.modelName))} />
-          <button className="btn" onClick={addVideoModel}><Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />添加</button>
-        </div>
-        <p className="field-hint" style={{ marginTop: 8 }}>文生视频（OpenAI 兼容 video/generations，多为异步任务）。可配多个供应商，对话里说"生成视频"即调用。</p>
-        <div style={{ marginTop: 12 }}>
-          {(draft.videoModels || []).length === 0 && <p className="field-hint">还没有视频模型，点击「添加」。</p>}
-          {(draft.videoModels || []).map((m) => (
-            <ModelCard key={m.id} model={m} kind="video" onChange={(p) => updateVideoModel(m.id, p as Partial<VideoModel>)} onRemove={() => removeVideoModel(m.id)} globalProxyUrl={globalProxyAddress(draft)} globalProxyEnabled={draft.proxyEnabled} lanIp={lanIp} />
-          ))}
-        </div>
-      </div>
+      {/* 生图 / 视频 / 音频 区已移除（2026-12-01 用户要求精简）：
+          这三类云端模型现在统一在「服务商」卡里按类别添加 ——
+          一家的 URL/Key 只填一次，卡内挂多类别模型。
+          再按能力各列一遍是重复的。 */}
 
       {/* 视觉大模型（Visual CI 验收） */}
       <div className="settings-section model-capability-card">
@@ -768,7 +1097,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
               <div className="field"><label>API Key</label><input type="password" value={draft.vlmModel.apiKey} onChange={(e) => setVlm({ apiKey: e.target.value })} /></div>
               <div className="field">
                 <label>连接代理</label>
-                <select value={draft.vlmModel.proxyMode || "on"} onChange={(e) => setVlm({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
+                <select value={draft.vlmModel.proxyMode || "inherit"} onChange={(e) => setVlm({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
                   <option value="on">使用代理</option>
                   <option value="off">直连</option>
                   <option value="inherit">继承全局</option>
@@ -783,6 +1112,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
                 modelName={draft.vlmModel.modelName}
                 apiKey={draft.vlmModel.apiKey || "ollama"}
                 presets={VLM_OLLAMA_MODELS}
+                capability="vision"
                 urlExtra={<LoopbackFix baseUrl={draft.vlmModel.baseUrl} lanIp={lanIp} onPick={(url) => setVlm({ baseUrl: url })} />}
                 onPatch={(patch) => setVlm({ mode: "remote", source: "ollama", apiKey: "ollama", proxyMode: "off", ...patch })}
               />
@@ -858,7 +1188,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
               <div className="field"><label>API Key</label><input type="password" value={draft.embedModel.apiKey} onChange={(e) => setEmbed({ apiKey: e.target.value })} /></div>
               <div className="field">
                 <label>连接代理</label>
-                <select value={draft.embedModel.proxyMode || "on"} onChange={(e) => setEmbed({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
+                <select value={draft.embedModel.proxyMode || "inherit"} onChange={(e) => setEmbed({ proxyMode: e.target.value as "on" | "off" | "inherit" })}>
                   <option value="on">使用代理</option>
                   <option value="off">直连</option>
                   <option value="inherit">继承全局</option>
@@ -873,6 +1203,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
                 modelName={draft.embedModel.modelName}
                 apiKey={draft.embedModel.apiKey || "ollama"}
                 presets={EMBED_OLLAMA_MODELS}
+                capability="embedding"
                 urlExtra={<LoopbackFix baseUrl={draft.embedModel.baseUrl} lanIp={lanIp} onPick={(url) => setEmbed({ baseUrl: url })} />}
                 onPatch={(patch) => setEmbed({ mode: "remote", source: "ollama", apiKey: "ollama", proxyMode: "off", ...patch })}
               />

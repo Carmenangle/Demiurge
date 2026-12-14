@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import plan_tasks, repo_meta
+from app.services import plan_tasks, recipe_match, repo_meta
 from app.services.structured_contracts import GenerationPlan
 
 router = APIRouter()
@@ -109,7 +109,9 @@ def save_recipe(task_id: str, req: RecipeRequest | None = None) -> dict:
 
 @router.get("/recipes/all")
 def list_recipes() -> dict:
-    return plan_tasks.list_recipes()
+    # 重放分类属主在 recipe_match；这里只附加展示标注，不写回存储
+    return {rid: {**r, "replay_safety": recipe_match.replay_safety(r)}
+            for rid, r in plan_tasks.list_recipes().items()}
 
 
 @router.post("/recipes/{recipe_id}/keep")

@@ -60,7 +60,7 @@ export function saveBuiltinOverrides(overrides: BuiltinOverrides) {
   return apiPost<BuiltinAgent[]>("/agents/builtin", overrides);
 }
 
-// ④ 固化知识库（DATA_DIR/agent_knowledge/*.md，智能编造 Agent 规范）
+// ④ 本地技能文档（DATA_DIR/agent_knowledge/*.md，智能编造 Agent 规范；管理面在技能扩展 → 本地技能）
 export interface KnowledgeDoc {
   name: string;      // 文件主名（展示/读取用）
   file: string;      // 完整文件名（xxx.md）

@@ -72,6 +72,65 @@ def is_solidifiable(judge_text: str) -> bool:
                 or plan_compiler.wants_tooling_intent(source))
 
 
+# 技能触发匹配：whenToUse 是场景描述，与用户原话（如「用 skills 按模板批量重绘」）
+# 措辞差异极大，纯字符 Jaccard 只有 0.03 量级——不可用。改用「技能 id 词元信号 +
+# 中文别名」的关键词判据（零 LLM、可解释）。仍要求话术带 skills/skill 或足够长的意图，
+# 且命中具体技能关键词，短句「帮我看看」不会误命中。
+_SKILL_SIGNAL = re.compile(r"skills?|技能", re.I)
+# 技能 id 词元 → 中文别名（用户话术里更可能出现的说法）。键是 id 里必含的英文词元。
+_SKILL_ALIASES: dict[str, tuple[str, ...]] = {
+    "batch-image": ("批量", "重绘", "生图", "出图", "蒙版", "模板"),
+    "novel-to-collection": ("小说", "合集卡", "条目化"),
+    "st-migration": ("st", "sillytavern", "角色卡", "世界书", "预设"),
+    "context-merge": ("合并", "设定", "上下文", "纪要"),
+    "prompt-spec": ("提示词", "外貌", "服装", "一致性"),
+}
+
+
+def match_skill(intent_text: str) -> dict[str, str] | None:
+    """本轮意图是否命中了现成的契约技能（固化知识库 / 本地技能）。
+
+    命中返回 `{"name": 技能显示名, "skill": kebab id}`，未命中返回 None。
+    用途：`_pc_ask_recipe_offer` 在弹「要不要固化流程」之前先查这里——
+    已有技能能覆盖的场景不该被当成「没有同类、要自己造一条流程」（2026-12-04 用户实锤）。
+
+    判据（零 LLM）：话术须含 skills/skill/技能 通用信号，且命中某个技能的
+    id 词元或中文别名；命中多个取别名覆盖最多者。技能目录读取失败只返回 None。
+    """
+    source = str(intent_text or "")
+    if not _SKILL_SIGNAL.search(source):
+        return None
+    low = source.lower()
+    from app.services import agent_knowledge, skills_store
+    candidates: list[dict[str, str]] = []
+    for doc in agent_knowledge.list_docs():
+        sid = str(doc.get("skill") or "").strip()
+        if sid:
+            candidates.append({"name": str(doc.get("name") or sid), "skill": sid})
+    for s in skills_store.enabled_contract_skills():
+        sid = str(s.get("id") or "").strip()
+        if sid:
+            candidates.append({"name": str(s.get("name") or sid), "skill": sid})
+    best: dict[str, str] | None = None
+    best_hits = 0
+    for c in candidates:
+        sid = c["skill"].lower()
+        # id 里的英文词元直接出现（如 batch / image）
+        tokens = [t for t in re.findall(r"[a-z]{3,}", sid) if not t.isdigit()
+                  and t not in ("curing", "design", "discussion")]
+        hits = sum(1 for t in tokens if t in low)
+        # 中文别名
+        for key, aliases in _SKILL_ALIASES.items():
+            if all(part in sid for part in key.split("-")):
+                hits += sum(1 for a in aliases if a in low)
+        if hits > best_hits:
+            best_hits = hits
+            best = c
+    if best is not None and best_hits > 0:
+        return {"name": best["name"], "skill": best["skill"]}
+    return None
+
+
 # 参数里超过这个长度的文本视为「内容型参数」（如 doc.create_repo 的 content）。
 _LONG_PARAM_CHARS = 200
 

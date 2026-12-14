@@ -520,7 +520,7 @@ def filter_relevant(query: str, results: list[dict]) -> list[dict]:
 
 
 def web_search(query: str, max_results: int = 6, proxy: str = "",
-               provider: str | None = None) -> list[dict]:
+               provider: str | None = None, filter_relevance: bool = True) -> list[dict]:
     """返回 [{title, snippet, url}]。失败返回空列表（不抛，调用方兜底）。
 
     provider 为搜索源名称（`bing-cn` / `ddg`）；**None / 空 / "auto" = 走自动回落链**
@@ -532,6 +532,8 @@ def web_search(query: str, max_results: int = 6, proxy: str = "",
 
     每个源的结果先过 `filter_relevant`：引擎改写查询返回的无关结果**等同该源失败**，
     继续回落，而不是把垃圾喂给调用方的模型。
+    `filter_relevance=False` 供自带域判据的调用方（如 node_repo_search 的 git 仓库
+    提取）绕过散文过滤——camelCase 专名与标题 token 对不上时，散文过滤会误杀精确命中。
     """
     name = (provider or "").strip()
     names = _AUTO_CHAIN if (not name or name.lower() == "auto") else (name,)
@@ -540,7 +542,8 @@ def web_search(query: str, max_results: int = 6, proxy: str = "",
         if adapter is None:
             continue
         results = adapter.search(query, max_results=max_results, proxy=proxy)
-        results = filter_relevant(query, results)
+        if filter_relevance:
+            results = filter_relevant(query, results)
         if results:
             return results
     return []

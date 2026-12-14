@@ -90,3 +90,73 @@ def test_regenerate_masked_image_reuploads_bound_mask(monkeypatch, tmp_path):
     assert result["regeneration"]["imageMask"] == {
         "image": "original.png", "mask": "mask.png",
     }
+
+
+def _cloud_image_req(tmp_path, **overrides):
+    base = {
+        "thread_id": "thread-1", "repo_id": "repo-1", "prompt": "锚点画面",
+        "gen_base_url": "https://images.example", "gen_api_key": "secret",
+        "gen_model": "image-v2", "output_dir": str(tmp_path),
+    }
+    base.update(overrides)
+    return ai_agent.RegenerateImageRequest(**base)
+
+
+def _capture_persist_and_slot(monkeypatch, resolved=True):
+    from app.services import chat_snapshot
+
+    persist: list[dict] = []
+    slots: list[dict] = []
+
+    def fake_persist(*args, **kwargs):
+        persist.append(kwargs)
+        return {"id": "img-9", "url": "saved9.png"}
+
+    def fake_resolve(thread_id, message_id, slot_id, url, **kwargs):
+        slots.append({"thread_id": thread_id, "message_id": message_id,
+                      "slot_id": slot_id, "url": url, **kwargs})
+        return resolved
+
+    monkeypatch.setattr(image_gen, "generate", lambda *a, **k: "https://cdn/i.png")
+    monkeypatch.setattr(generation_store, "persist_image", fake_persist)
+    monkeypatch.setattr(chat_snapshot, "resolve_media_slot", fake_resolve)
+    return persist, slots
+
+
+def test_带槽位目标_原位回填且不追加新消息(monkeypatch, tmp_path):
+    """第 134 刀：全局模式逐镜云端出图要回填**已认领的槽**，不是追加一条新消息。"""
+    _wire_configured_root(monkeypatch, tmp_path)
+    persist, slots = _capture_persist_and_slot(monkeypatch)
+
+    result = ai_agent.regenerate_image(_cloud_image_req(
+        tmp_path, target_message_id="msg-1", target_slot_id="msg-1:illo"))
+
+    assert persist and persist[0]["write_snapshot"] is False
+    assert slots[0]["message_id"] == "msg-1"
+    assert slots[0]["slot_id"] == "msg-1:illo"
+    assert slots[0]["url"] == "saved9.png"
+    assert slots[0]["media_type"] == "image"
+    assert slots[0]["regeneration"]["prompt"] == "锚点画面"
+    assert result["slot_resolved"] is True
+
+
+def test_槽位回填失败_明确回报不假装成功(monkeypatch, tmp_path):
+    _wire_configured_root(monkeypatch, tmp_path)
+    _capture_persist_and_slot(monkeypatch, resolved=False)
+
+    result = ai_agent.regenerate_image(_cloud_image_req(
+        tmp_path, target_message_id="msg-1", target_slot_id="msg-1:illo"))
+
+    assert result["slot_resolved"] is False
+
+
+def test_无槽位目标_仍追加快照_逐字节零回归(monkeypatch, tmp_path):
+    """历史「重新生图」没有槽 ⇒ 落盘仍写快照，且绝不去碰槽位。"""
+    _wire_configured_root(monkeypatch, tmp_path)
+    persist, slots = _capture_persist_and_slot(monkeypatch)
+
+    result = ai_agent.regenerate_image(_cloud_image_req(tmp_path))
+
+    assert persist == [{}]
+    assert slots == []
+    assert "slot_resolved" not in result

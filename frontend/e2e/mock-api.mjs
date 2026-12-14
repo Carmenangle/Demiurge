@@ -13,6 +13,13 @@ const snapshot = [{
     // V1.3 视频槽（promptId=mock-video-prompt → mock 返回视频产物）
     { type: "media-slot", slotId: "slot-video", status: "pending", promptId: "mock-video-prompt" },
   ],
+}, {
+  id: "workflow-scene", role: "assistant", text: "",
+  workflow: {
+    templateId: "workflow-e2e", templateName: "编排测试流", done: true,
+    draftGraph: null,
+    capturedGraph: { "6": { class_type: "CLIPTextEncode", inputs: { text: "旧提示词" } } },
+  },
 }];
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 
@@ -76,7 +83,13 @@ createServer((request, response) => {
     return;
   }
   if (url.pathname === "/api/agents") return send(response, []);
-  if (url.pathname === "/api/workflows/templates") return send(response, { items: [] });
+  if (url.pathname === "/api/workflows/templates") return send(response, { items: [{
+    id: "workflow-e2e", name: "编排测试流", source_path: "", exposed: [], node_order: ["6"],
+    input_node_ids: ["6"], output_node_ids: [], created_at: 1, updated_at: 1,
+  }] });
+  if (url.pathname === "/api/workflows/templates/workflow-e2e/raw") return send(response, {
+    exposed_ids: ["6"], workflow: { nodes: [{ id: 6, type: "CLIPTextEncode", widgets_values: ["旧提示词"] }], links: [] },
+  });
   if (url.pathname === "/api/generations") return send(response, { items: [] });
   // 提示词模版（2026-10-25 新增接口）：ChatView 首次渲染就要 builtins/items，
   // 落到兜底 `{}` 会让 builtins 为 undefined → 渲染期 `.filter` 崩溃（整树黑屏）。

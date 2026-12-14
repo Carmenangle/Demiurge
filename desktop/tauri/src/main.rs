@@ -431,6 +431,12 @@ fn build_window_with(
 
 /// 被拒导航/新窗口的唯一出口：只有 http(s) 外链才交系统默认浏览器。
 /// 内部再校验一次协议白名单，防止未来新调用点绕过；日志只留 scheme + host。
+///
+/// 🔴 **不能用 `explorer.exe <url>`**（2026-12-01 用户实锤）：explorer 收到一个 URI
+/// 参数时不是"用默认浏览器打开"，而是**当成文件系统路径去浏览**——于是用户点「登录」
+/// 得到的是一个"文档"文件夹窗口，登录页压根没出现。它只在 `shell:...` 或真实目录
+/// 路径上才是预期行为。这里改用 `rundll32 url.dll,FileProtocolHandler`：这是
+/// ShellExecute 的官方协议处理入口，会按注册表把 http(s) 交给默认浏览器。
 fn open_in_system_browser(url: &tauri::Url) {
     if !url_policy::is_external_http(url) {
         shell_log::warn(&format!(
@@ -446,7 +452,11 @@ fn open_in_system_browser(url: &tauri::Url) {
     // 壳是 Windows-only；非 Windows 仅留痕（编译可过）。
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(url.as_str()).spawn();
+        // 用 argv 直接传参（不经过 cmd），`&` 等查询串字符不会被当成分隔符。
+        let _ = std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url.as_str())
+            .spawn();
     }
 }
 

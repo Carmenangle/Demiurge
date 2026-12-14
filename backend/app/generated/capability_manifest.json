@@ -333,7 +333,7 @@
     {
       "operation": "knowledge.load_doc",
       "category": "knowledge",
-      "description": "按名拉取固化技能/知识全文（readonly）。固化技能（frontmatter 带 skill，见目录注入的【固化技能库】清单）命中触发场景时，必须先调用本能力拉全文照其结构与质量标准执行，禁止凭目录一句话另搞一套；无 frontmatter 的普通知识文档由注入常驻，无需调用。",
+      "description": "按名拉取固化技能/知识全文（readonly）。固化技能（frontmatter 带 skill，见目录注入的【固化技能库】清单）命中触发场景时，必须先调用本能力拉全文照其结构与质量标准执行，禁止凭目录一句话另搞一套；无 frontmatter 的普通知识文档由注入常驻，无需调用。装载成功后其 tools 声明的已注册能力会随结果解锁进本轮可见清单（审批/路径域合同不变）。",
       "params_schema": {
         "type": "object",
         "properties": {
@@ -690,6 +690,27 @@
       "side_effect_level": "durable",
       "channel": "sync",
       "handler": "app.services.capability_handlers:run_shell"
+    },
+    {
+      "operation": "skill.load",
+      "category": "knowledge",
+      "description": "按名装载已启用的技能扩展全文（readonly）。技能扩展（设置页安装，见目录注入的【技能扩展】清单）命中触发场景时，调用本能力拉全文照其执行；装载成功后其 tools 声明的已注册能力（含 MCP 受控能力）会随结果解锁进本轮可见清单（审批/路径域合同不变）。纯提示词技能由对话注入常驻，无需调用。",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "needs_model": null,
+      "side_effect_level": "readonly",
+      "channel": "sync",
+      "handler": "app.services.capability_handlers:skill_load"
     },
     {
       "operation": "task.digest_materials",

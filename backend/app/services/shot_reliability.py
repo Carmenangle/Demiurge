@@ -96,3 +96,34 @@ def complete_json(
             break
         text += addition
     return text
+
+
+def _continuation_prompt(partial: str) -> str:
+    """续写指令：只要求接着最后一个字符补全，不重复、不解释。"""
+    return (
+        "你上一条回复的 JSON 尚未输出完（被截断）。请紧接着已输出的最后一个字符"
+        "继续输出，补全剩余 JSON；不要重复任何已输出内容，不要解释，"
+        "不要 markdown 代码块标记。\n已输出部分的结尾：\n" + partial[-400:]
+    )
+
+
+def chat_json(
+    chat: Callable[[str], str],
+    prompt: str,
+    *,
+    max_attempts: int = 3,
+    min_new_chars: int = 1,
+) -> str:
+    """一次「要求 JSON」的调用 + 截断续写（本地小模型 num_predict 上限的物理兜底）。
+
+    `chat` 由调用方注入（携带 base/key/model/system/timeout），本层不发网络请求。
+    首发完整 ⇒ 只花一次调用；截断 ⇒ 最多续写 `max_attempts` 次；
+    续写无进展即停。返回拼好的原文（仍可能不闭合，由解析层兜底）。
+    """
+    partial = chat(prompt)
+    return complete_json(
+        partial,
+        lambda text: chat(_continuation_prompt(text)),
+        max_attempts=max_attempts,
+        min_new_chars=min_new_chars,
+    )

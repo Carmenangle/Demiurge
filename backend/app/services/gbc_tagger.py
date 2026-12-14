@@ -65,6 +65,22 @@ _NON_OBJECT_TAGS = frozenset({
     "multiple views", "close-up", "full body", "upper body", "cowboy shot",
     "portrait", "no humans", "animal focus", "male focus", "female focus",
     "sky", "cloud", "blurry", "depth of field", "pun",
+    # 行为/状态标签（2026-11-18，真机实测 SAM3 一律 0 框）：引擎的 `tag_element` 只挡
+    # 整串非物体词 + `-ing` 尾 + 头脸部位词，判不出「这个短语不是物体」⇒ 它们照样提案、
+    # 占满顶层名额，然后检出为空被丢掉。0357 实测 10 个名额里 4 个浪费在
+    # `boy`/`hetero`/`sex`/`sex_from_behind` 上（`boy` 是人物词、保留；其余三个 0 框）。
+    # 挡在种子描述之外 ⇒ 引擎 `grounded()` 找不到词 ⇒ 连名额都不占
+    # （`seeded_root` 先 grounded 再计数）。行为本身由 `moss_layout.act_hint` 写进 caption。
+    # ⚠ 这里只是「不当作物体」，不代表画面里没有——标签与 engine.tags 仍然保留。
+    "sex", "sex from behind", "hetero", "paizuri", "fellatio", "cunnilingus", "mating press",
+    "imminent penetration", "after sex", "cumdrip", "cum in pussy", "cum overflow",
+    "public indecency", "exhibitionism", "public nudity", "nude", "completely nude",
+    "covering crotch", "covering privates", "solo focus", "uncensored", "erection",
+    "ahegao", "viewer holding leash",
+    # 机位标签（2026-11-18）：`pov` 是「从观者视角拍」，不是画面里的物体；它本身能过
+    # `_is_object_phrase`（末词 pov 不在任何表里），会白占一个顶层名额——POV 图本来就
+    # 缺名额（实测 `pov` 在 0354 上是提案第 10 名，`own_hands_together` 在 0009 上是第 15）。
+    "pov",
 })
 #: GBC 的部位词头（复数由 _part_head 处理）
 _PART_HEADS = frozenset({
@@ -85,6 +101,9 @@ _BODY_HEADS = frozenset({
     "fingers", "arm", "arms", "shoulder", "shoulders", "neck", "stomach",
     "belly", "waist", "collarbone", "armpit", "armpits", "skin", "mole",
     "freckles", "scar", "scars", "tattoo", "veins", "tail", "wings",
+    # 躯干/胸部取景词（2026-11-18）：与 cleavage 同族，都是「某个部位怎么露」，
+    # 不是能落成实体的物体；留在种描述里只会占名额（0357 上 `sideboob` 排在 `thighhighs` 前面）。
+    "sideboob", "underboob", "midriff",
 })
 #: 表情/状态短语（头词命中的常见款另由 _BODY_HEADS/_PART_HEADS 兜住）
 _EXPRESSION_TAGS = frozenset({
@@ -182,6 +201,12 @@ def _is_cloud_endpoint(base_url: str) -> bool:
     return bool(host) and host not in _LOOPBACK_HOSTS
 
 
+def _shares_local_gpu(base_url: str) -> bool:
+    """端点是否落在本机（⇒ 它的模型与 SAM3 抢同一张卡）。空端点无从判断，不算。"""
+    host = (urlsplit(base_url or "").hostname or "").strip().lower()
+    return host in _LOOPBACK_HOSTS
+
+
 def build_config(*, work_dir: Path, job_path: Path, sink_path: Path, rt: GbcRuntime,
                  vlm_base_url: str, vlm_model: str, has_api_key: bool,
                  tag_threshold: float = TAG_THRESHOLD) -> str:
@@ -201,18 +226,30 @@ def build_config(*, work_dir: Path, job_path: Path, sink_path: Path, rt: GbcRunt
         "entry": "api", "protocol": "openai", "flavour": "openai",
         "model": (vlm_model or "").strip(), "endpoints": [endpoint],
         "timeout_s": 600,
+        # thinking 默认开启的模型（gemma4 / DeepSeek 一类）思考 tokens 就能把引擎默认
+        # 512 输出预算烧光 ⇒ 正文被截断 ⇒ 引擎把「解析不出」当「没有描述」吞掉，
+        # 整轮只剩 image 根顶点（2026-11-18 gemma4:e4b 真机 0 实体实锤，qwen3vl 同日
+        # 同图 5 实体）。本地与云端一视同仁抬到 4096：本地不花钱，只是允许更长输出。
+        "sampling": {"max_tokens": _CLOUD_MAX_TOKENS},
     }
     if _is_cloud_endpoint(vlm_base_url):
         # 云端不保证支持 response_format json_schema strict（DeepSeek 直接 400），
-        # 改由提示词索要 JSON；同时抬高输出上限，避免思考 tokens 吃掉正文。
+        # 改由提示词索要 JSON。
         vlm["structured"] = "prompt"
-        vlm["sampling"] = {"max_tokens": _CLOUD_MAX_TOKENS}
+    # 本机 VLM 与 SAM3 共卡必然挤爆显存：2026-11-18 0357 实测 SAM3 峰值 4.73 GiB
+    # ＋ qwen3vl:8b ≈5.5 GiB > 8 GiB ⇒ Ollama CUDA OOM 回 500，而 togeari 只重试
+    # 429/503，500 直接 fault 掉那个 region，GBC 仍报 ok 交残缺图。又因 priority
+    # 是大框优先，最小的 POV 手/脚永远排最后 ⇒ 每次抖动都恰好杀掉刚挂靠的肢体。
+    # 检测挪 CPU 实测同框同分（hand 0.922），代价每次 detect +33 s。
+    local_gpu = _shares_local_gpu(vlm_base_url)
     values: dict[str, object] = {
         "engines": {
             "vlm": vlm,
             "detect": {
                 "entry": "torch", "model": str(Path(rt.sam3_dir).expanduser()),
-                "dtype": "bfloat16", "devices": [_device(rt)], "max_batch": 2,
+                "dtype": "auto" if local_gpu else "bfloat16",
+                "devices": ["cpu"] if local_gpu else [_device(rt)],
+                "max_batch": 2,
             },
             "embed": {
                 "entry": "torch", "model": str(Path(rt.embed_dir).expanduser()),
@@ -312,17 +349,113 @@ def object_phrases(tags: object) -> list[str]:
             if not any(other != text and other.endswith(" " + text) for other in phrases)]
 
 
-def caption_from_tags(tags: object) -> str:
+def caption_from_tags(tags: object, proxies: object = ()) -> str:
     """WD14/PixAI 标签（按置信度排序）→ GBC 种子描述：只点名标签里真有的物体。
 
     GBC 按「名词在描述里逐字出现」把标签落成实体，所以描述必须是标签的名词清单，
     而不是另一轮视觉模型的自由发挥。返回空串 = 没有可用的物体标签。
     第 128 刀起这是**第三层兜底**：TIPO 扩写可用且过闸时由它顶上（见 tipo_captioner）。
+
+    `proxies`：由标签派生的可检测代理词（见 `pov_proxy_tags`）。它们本来就是部位词，
+    会被 `object_phrases` 按末词挡掉，只有这里放行——不放行就进不了描述，
+    引擎的 `grounded()` 找不到词，提案直接作废（2026-11-18 POV 手部实证）。
     """
     kept = object_phrases(tags)
+    for phrase in proxies if isinstance(proxies, (list, tuple, set, dict)) else []:
+        text = re.sub(r"\s+", " ", str(phrase).replace("_", " ")).strip().lower()
+        if text and text not in kept:
+            kept.append(text)
     if not kept:
         return ""
     return "Objects in the image: " + ", ".join(kept) + "."
+
+
+# ─────────────── POV / 对方身体入画：标签 → 一个可检测部位候选（2026-11-18／11-19 修订） ───────────────
+# 真机实证：这类图里镜头角色（或对方）的肢体与器官基本不进实体。两条与代码有关的成因：
+# ① 肢体词是 Danbooru 部位词，`_is_object_phrase` 按末词挡住（`hands` / `pov_hands` /
+#    `hand_on_own_chest` 都进不了种子描述）⇒ 引擎 `grounded()` 找不到词，提案作废；
+#    唯一漏网的是 `own_hands_together`（末词 `together` 不在任何词表里）。
+# ② 就算进了提案，还要排进 `max_top_level` 名额：0009 实测它是第 15 名，默认 10 直接截断。
+# 🔴 2026-11-19 用户定案「不要只盯手，要针对 POV 角色可能入镜的所有身体」后修正：
+# 0357 真机部位扫描（`_tmp/probe_0357_pov_parts.py`，同检测器同闸门）——
+#   活下来：hand 0.922 / arm 0.818 / belly 0.741（左下 26.6%）/ lower body 0.700 /
+#           thigh 0.714 / leg 0.594 / torso 0.577 / abdomen 0.527 / waist 0.490
+#   全 0 框：hips / buttocks / ass / pelvis / groin / penis
+# 那张图里男方入镜的是**下腹**（左下），而 hand 0.922 的框在右下、其实是女孩撑桌的手
+# ⇒ 旧的「行为场景一律置顶 hand」是错的口径：检出一只手既不能证明画面有手，更不能指定主人。
+# 新口径：**按体位选部位**，点位不明就不猜（动作由 caption 承载，不拿没把握的部位占名额）。
+# 代理词仍由标签派生、不由模型编造；一次只出一条（`register` 只在跨 wave 合并，同 wave 不去重）。
+_POV_HANDS_PREFIXES = ("own_hands", "pov_hands", "hand_on_own_", "hands_on_own_")
+#: 兜底代理名（只有原标签过不了描述过滤器时才用）：**单数** `hand`——复数 `hands` 会被引擎
+#: 判成 multi，`select` 保留多框，第一轮实测拆出 `hands_0`/`hands_1` 两个重叠实体。
+POV_PROXY_TAG = "hand"
+# ── 部位候选：只认标签真标出来的词（2026-11-19 用户定案「按实际情况，不按预设」） ──
+#: 词形 → 单数代理名。WD14 标出哪个部位就用哪个，不再由「什么体位 ⇒ 什么部位」推。
+#: 只收可能由对方带进画面的肢体/躯干；`breasts` / `ass` / `pussy` 这类主体自有部位不收——
+#: 它们已经在 character 的整体框里，再建一条只会重复。
+_PART_WORDS: tuple[tuple[str, str], ...] = (
+    ("belly", "belly"), ("abdomen", "abdomen"), ("midriff", "midriff"),
+    ("waist", "waist"), ("hips", "hip"), ("hip", "hip"),
+    ("thighs", "thigh"), ("thigh", "thigh"), ("legs", "leg"), ("leg", "leg"),
+    ("feet", "foot"), ("foot", "foot"), ("shoulder", "shoulder"),
+    ("arms", "arm"), ("arm", "arm"), ("torso", "torso"),
+    ("hands", "hand"), ("hand", "hand"),
+)
+#: 置顶分（只用于排序与门槛，不改几何）。置顶保证它进任何名额，不必抬 `max_top_level`。
+_POV_BOOST_SCORE = 1.0
+
+
+def _norm_tag(name: object) -> str:
+    return re.sub(r"[\s-]+", "_", str(name).strip().lower())
+
+
+def pov_body_tag(name: object) -> bool:
+    """是不是「镜头角色身体入画」的标签（`own_hands*` / `pov_hands*` / `hand_on_own_*` …）。"""
+    return _norm_tag(name).startswith(_POV_HANDS_PREFIXES)
+
+
+def _part_proxy(name: object) -> str | None:
+    """标签名 → 单数部位代理（`thighs` → `thigh`）；不是部位词返回 None。"""
+    norm = _norm_tag(name)
+    for word, proxy in _PART_WORDS:
+        if norm == word:
+            return proxy
+    return None
+
+
+def boost_candidates(tags: object) -> dict[str, float]:
+    """标签表 `{name: score}` → 需要**置顶**的一个入镜部位候选（最多一条，绝不并存）。
+
+    2026-11-19 用户定案：**按标签的实际情况，不按体位预设**——WD14 标出哪个部位就用哪个，
+    不再维护「什么姿势 ⇒ 什么部位」的表。目标仍是「同一片像素只出一个顶点」：GBC 的
+    `register` 只在跨 wave 合并，同一个 wave 的两个 region 不会互相去重，所以只返回**一个**名字：
+
+    1. POV 肢体标签（`own_hands*` / `pov_hands*`）优先：能过描述过滤器的用原标签，
+       否则用单数代理 `hand`（明确属于观者）；
+    2. 否则看标签自己标出的部位（`belly` / `waist` / `thigh` / `arm` / `hand` …）——
+       **谁的分高用谁**，统一换成单数代理名再写进种子描述；
+    3. 都没有 ⇒ 不提案。动作与接触由 caption 承载，不拿没标过的部位去占名额。
+    `pov` 单独不触发：第一人称俯视不等于身体入画，硬派生会凭空长出手。
+    """
+    if not isinstance(tags, dict):
+        return {}
+    body = [str(name) for name in tags if pov_body_tag(name)]
+    for name in body:
+        if _is_object_phrase(_tag_text(name)):
+            return {name: _POV_BOOST_SCORE}
+    if body:
+        return {POV_PROXY_TAG: _POV_BOOST_SCORE}
+    best: tuple[float, int, str] | None = None
+    for order, (raw, score) in enumerate(tags.items()):
+        proxy = _part_proxy(raw)
+        if proxy is None:
+            continue
+        value = float(score) if isinstance(score, (int, float)) else 0.0
+        if best is None or value > best[0]:
+            best = (value, order, proxy)
+    if best is not None:
+        return {best[2]: _POV_BOOST_SCORE}
+    return {}
 
 
 def _prune_work_dirs() -> None:
@@ -606,6 +739,11 @@ def run_one(*, image_path: Path, caption: str, tags: dict[str, float], rt: GbcRu
     error = _empty_graph_error(graph, work_dir, cloud=_is_cloud_endpoint(vlm_base_url))
     if error:
         raise GbcFailed(error)
+    # 有实体但中途 VLM 掉线（fault.taken 压掉陈述）时图是残缺的，GBC 仍报成功——
+    # 2026-11-18 0357 实测手部实体被静默吞掉。留痕交给上层告警，不在这里判死。
+    faults = _vlm_faults(work_dir)
+    if faults:
+        graph["_faults"] = faults
     graph["_elapsed_s"] = round(time.monotonic() - started, 1)
     return graph
 
@@ -623,7 +761,28 @@ def _moss_label(name: str) -> str:
     return "character" if (name or "").strip().lower() in _PERSON_NAMES else "object"
 
 
-def to_moss(graph: dict, *, draft: bool = False, include_name: bool = False) -> dict:
+#: 人数标签 → MOSS `summary.canvas`（single|multi，手册 §3.11 交付形）。人物数量的唯一
+#: 真源＝Danbooru 人数词（1girl / 2girls / multiple_boys / 4+girls / 1other…）：
+#: 合计 ≥2 人判 multi；无人数字段或合计 1 ⇒ single（保守，不猜）。2026-11-18 用户实测：
+#: `1girl, 1boy` 的双人图被写死成 "single" —— compose 与 to_moss 两处都是硬编码。
+_PERSON_COUNT_RE = re.compile(
+    r"^(?:(\d+)\+?(girl|boy|other)s?|multiple_(girl|boy|other)s?)$")
+
+
+def canvas_from_tags(tags: object) -> str:
+    """人数标签 → `single` / `multi`。括号限定词（如 `1girl (cosplay)`）剥掉再判。"""
+    total = 0
+    if isinstance(tags, (list, tuple)):
+        for tag in tags:
+            name = re.sub(r"\(.*?\)$", "", str(tag).strip().lower()).strip()
+            m = _PERSON_COUNT_RE.match(name)
+            if m:
+                total += int(m.group(1)) if m.group(1) else 2
+    return "multi" if total >= 2 else "single"
+
+
+def to_moss(graph: dict, *, draft: bool = False, include_name: bool = False,
+            tags: object = None) -> dict:
     """GBC graph → MOSS-Image 布局 JSON（与 Penna `mossLayoutJson` 同形）。
 
     交付形：bbox=[top-h/2, left-w/2, bottom-h/2, right-w/2]（相对原图中心，y 在前）；
@@ -658,7 +817,8 @@ def to_moss(graph: dict, *, draft: bool = False, include_name: bool = False) -> 
                             round(bottom - half_h), round(right - half_w)]
         items.append(item)
     out: dict[str, object] = {
-        "summary": {"canvas": "single", "caption": graph.get("detail_caption") or ""},
+        "summary": {"canvas": canvas_from_tags(tags),
+                    "caption": graph.get("detail_caption") or ""},
         "items": items,
         "bbox_coord_space": "abs" if draft else "abs_centralized",
         "bbox_format": "xyxy" if draft else "yxyx",

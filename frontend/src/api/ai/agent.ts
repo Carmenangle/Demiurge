@@ -167,6 +167,8 @@ export function regenerateImage(
     outputDir: string;
     embed: { baseUrl: string; apiKey: string; modelName: string };
     embedProxyUrl?: string;
+    /** 第 134 刀：带槽位 ⇒ 后端原位回填已认领的媒体槽（不追加新消息）。 */
+    target?: { messageId: string; slotId: string };
   },
 ) {
   return apiPost<{
@@ -174,6 +176,7 @@ export function regenerateImage(
     id: string;
     url: string;
     regeneration: AiImageRegeneration;
+    slot_resolved?: boolean;
   }>("/ai/regenerate-image", {
     thread_id: persist.threadId,
     repo_id: persist.repoId,
@@ -191,7 +194,41 @@ export function regenerateImage(
     embed_api_key: persist.embed.apiKey,
     embed_model: persist.embed.modelName,
     embed_proxy_url: persist.embedProxyUrl || "",
+    target_message_id: persist.target?.messageId || "",
+    target_slot_id: persist.target?.slotId || "",
   }, 960000);
+}
+
+/** 云端视频生成（第 134 刀：视频槽被显式关闭 ComfyUI 模板时，逐镜提交本端点）。
+ *  与 `regenerateImage` 同形：收裸 prompt + 参考图 + 模型配置，不要求既有生成记录。 */
+export function generateVideo(
+  request: {
+    prompt: string;
+    images?: string[];
+    model: { baseUrl: string; apiKey: string; modelName: string };
+    proxyUrl?: string;
+    size?: string;
+  },
+  persist: {
+    threadId: string; repoId: string; outputDir: string;
+    target?: { messageId: string; slotId: string };
+  },
+) {
+  return apiPost<{ ok: boolean; id: string; url: string; slot_resolved?: boolean }>(
+    "/ai/generate-video", {
+      thread_id: persist.threadId,
+      repo_id: persist.repoId,
+      prompt: request.prompt,
+      images: request.images || [],
+      vid_base_url: request.model.baseUrl,
+      vid_api_key: request.model.apiKey,
+      vid_model: request.model.modelName,
+      vid_proxy_url: request.proxyUrl || "",
+      size: request.size || "1024x1024",
+      output_dir: persist.outputDir,
+      target_message_id: persist.target?.messageId || "",
+      target_slot_id: persist.target?.slotId || "",
+    }, 960000);
 }
 
 // 该仓库是否有后台生成任务在跑（切回/刷新时据此轮询快照等落盘）

@@ -112,23 +112,43 @@ mod tests {
         assert_eq!(describe(&url("about:blank")), "about:");
     }
 
-    /// 接线锁：explorer 只能出现在 open_in_system_browser 的唯一出口，且出口内必须再校验。
+    /// 接线锁：交浏览器必须走唯一出口，出口内必须再校验协议白名单。
+    ///
+    /// 🔴 这条原本写的是「`explorer` 只能出现在唯一出口」——它把**错误的实现**
+    /// 钉成了契约。`explorer.exe <url>` 并不会用默认浏览器打开网页：它把这个 URI
+    /// 当成文件系统路径去浏览，于是用户点「登录」得到一个"文档"文件夹窗口
+    /// （2026-12-01 用户实锤，Qoder 国际版）。现在锁的方向反过来：**禁止**用
+    /// explorer 交 URL，必须用 `rundll32 url.dll,FileProtocolHandler`。
     #[test]
     fn 接线锁_系统浏览器出口唯一且自校验() {
         let source = include_str!("main.rs");
-        assert_eq!(
-            source.matches("Command::new(\"explorer\")").count(),
-            1,
-            "explorer 只允许出现在 open_in_system_browser 的唯一出口"
+        assert!(
+            !source.contains("Command::new(\"explorer\")"),
+            "不得用 explorer 打开 URL：它会把 URI 当路径浏览，弹出文件夹窗口而不是浏览器"
         );
         let opener = source
             .split("fn open_in_system_browser")
             .nth(1)
-            .expect("main.rs 必须保留 open_in_system_browser 门面");
+            .expect("main.rs 必须保留 open_in_system_browser 门面")
+            .split("/// 托盘")
+            .next()
+            .expect("出口函数必须有明确边界");
         assert!(
             opener.contains("is_external_http"),
             "open_in_system_browser 内部必须再校验一次协议白名单"
         );
+        assert!(
+            opener.contains("FileProtocolHandler"),
+            "必须用 rundll32 url.dll,FileProtocolHandler 交系统浏览器（ShellExecute 的协议入口）"
+        );
+        // 只数**可执行的调用点**：注释与文档里提到这个字符串是允许的（本文件就在解释为什么）。
+        // 早先按子串总数断言会把自己的注释算进去，误报成"散开了"。
+        let calls = opener
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains("FileProtocolHandler"))
+            .count();
+        assert_eq!(calls, 1, "交浏览器的实现只允许有一处可执行调用点");
 
         let navigation = source
             .split(".on_navigation")

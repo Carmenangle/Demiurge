@@ -82,9 +82,11 @@ def test_判定文本决定能力面而非执行文本():
     # 消费方 _fabric_run_args 已迁 agent_fabric（方案 B 第二步之 C），spy 必须打在新属主上
     real = agent_fabric._fabric_capabilities
 
-    def spy(intent_text: str, configured: set[str]):
+    # force_delivery（2026-11-17 技能斜杠调用）是新增关键字参数，spy 必须透传，
+    # 否则 _fabric_run_args 的 force_delivery= 调用会 TypeError（本用例无标记＝False）。
+    def spy(intent_text: str, configured: set[str], *, force_delivery: bool = False):
         calls["intent_text"] = intent_text
-        return real(intent_text, configured)
+        return real(intent_text, configured, force_delivery=force_delivery)
 
     agent_fabric._fabric_capabilities = spy  # type: ignore[assignment]
     try:

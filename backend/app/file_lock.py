@@ -89,6 +89,35 @@ def _release_os_lock(fileobj: BinaryIO) -> None:
         _LOG.warning("释放文件锁失败 %s：%s", fileobj.name, exc)
 
 
+_OPEN_ATTEMPTS = 5
+_OPEN_RETRY_DELAY = 0.02
+
+
+def _open_lock_file(path: Path) -> BinaryIO:
+    """打开（首次会**创建**）锁文件；只对 `open` 自身的 `PermissionError` 重试。
+
+    第 161 刀：真机 traceback 是 `PermissionError: [Errno 13] … '*.lock'`
+    @ `path.open("a+b")` —— 两个子进程并发**首次创建**同一个锁文件时，失败方直接抛错。
+    而这一行 open **不在** `_acquire_os_lock` 的重试环内（那里重试的是 OS 锁本身），
+    所以跨进程测试会间歇红（`state.json.lock`／`app.db.init.lock` 都实证过）。
+
+    ⚠ 边界（用户定案，file_lock 是状态存储与建库的地基）：
+      · **只**重试 `open` 的 `PermissionError`；不重试整个 `_acquire_os_lock`
+        —— 那会掩盖真实锁冲突，还可能把「等锁超时」变成死等；
+      · 有上限 + 退避（5 × 20ms），仍失败就抛**原异常**（不换新异常类型，调用方语义不变）。
+    """
+    last_exc: PermissionError | None = None
+    for attempt in range(_OPEN_ATTEMPTS):
+        try:
+            return path.open("a+b")
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt < _OPEN_ATTEMPTS - 1:
+                time.sleep(_OPEN_RETRY_DELAY)
+    assert last_exc is not None
+    raise last_exc
+
+
 @contextmanager
 def exclusive_path_lock(path: Path, *, timeout: float | None = 30.0) -> Iterator[None]:
     """独占 `path` 对应的锁文件；`timeout=None` 表示无限等待。"""
@@ -109,7 +138,7 @@ def exclusive_path_lock(path: Path, *, timeout: float | None = 30.0) -> Iterator
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+b") as fileobj:
+        with _open_lock_file(path) as fileobj:
             fileobj.seek(0, os.SEEK_END)
             if fileobj.tell() == 0:
                 fileobj.write(b"0")

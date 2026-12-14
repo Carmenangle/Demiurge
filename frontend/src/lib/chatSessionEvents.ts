@@ -4,12 +4,57 @@ import type { ChatMessage, MsgPart, PromptApproval, RegenerationSnapshot, RouteC
 import { resolvePrevTailDesc } from "./chatGeneration";
 import { firstParagraphEnd, firstlastMainOffset } from "./illustrationMedia";
 
+const SLOT_STATUS_RANK: Record<string, number> = { pending: 0, failed: 1, ready: 2 };
+
+const slotRank = (part: MsgPart): number => SLOT_STATUS_RANK[part.status || "pending"] ?? 0;
+
+/**
+ * 快照覆盖合并（第 137 刀 (E)）：槽位状态单调不退、客户端已知的槽只增不删。
+ *
+ * 真机 2026-11-21 12:01 实锤：turn.completed 后 `startAgentRecovery` 的快照 GET 在
+ * failSlot 落地前取、响应在落地后到（浏览器 6 连接上限下排队数百 ms）⇒ 旧 parts 整条
+ * 替换把两个刚标记的 failed 打回 pending，而对端 server 同时刻已 17 槽全 failed。
+ * 旧实现还有同族风险：快照缺的槽会被整条替换并掉（「15 槽只剩 13」）。
+ *
+ * 逐槽（按 slotId）合并：快照状态更高阶时用快照（pending→failed→ready 可推进），
+ * 更低阶或同阶有本地字段时保留本地（重试快照/真实错误不丢）；快照没有的槽追加在尾部。
+ * 已知边界：本地正在重试的 pending 槽（resetMediaSlotForRetry）会被旧快照的 failed
+ * 打回 failed，属短暂显示态——重试链收尾的 resolve/failSlot 会再次落定，不丢数据。
+ */
+export function mergeSnapshotParts(localParts: MsgPart[], incomingParts: MsgPart[]): MsgPart[] {
+  const localBySlot = new Map<string, MsgPart>();
+  for (const part of localParts) {
+    if (part?.slotId) localBySlot.set(part.slotId, part);
+  }
+  const incomingSlots = new Set<string>();
+  const merged = incomingParts.map((part) => {
+    if (!part?.slotId) return part;
+    incomingSlots.add(part.slotId);
+    const local = localBySlot.get(part.slotId);
+    if (!local) return part;
+    const incomingRank = slotRank(part);
+    const localRank = slotRank(local);
+    if (incomingRank > localRank) return part;
+    if (incomingRank === localRank) return { ...local, ...part };
+    return local;
+  });
+  for (const part of localParts) {
+    if (part?.slotId && !incomingSlots.has(part.slotId)) merged.push(part);
+  }
+  return merged;
+}
+
 export function upsertMessages(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
   const next = [...current];
   for (const message of incoming) {
     const index = next.findIndex((item) => item.id === message.id);
-    if (index >= 0) next[index] = { ...next[index], ...message };
-    else next.push(message);
+    if (index >= 0) {
+      const merged = { ...next[index], ...message };
+      if (Array.isArray(message.parts)) {
+        merged.parts = mergeSnapshotParts(next[index].parts || [], message.parts);
+      }
+      next[index] = merged;
+    } else next.push(message);
   }
   return next;
 }
@@ -306,17 +351,52 @@ export function markMediaSlotFailed(
   return current.map((message) => {
     if (message.id !== messageId) return message;
     const parts = message.parts || (message.text ? [{ type: "text" as const, text: message.text }] : []);
-    const index = parts.findIndex((part) => part.slotId === slotId);
-    if (index === -1) return message;
+    const indexes = parts.reduce<number[]>((out, part, index) => {
+      if (part.slotId === slotId) out.push(index);
+      return out;
+    }, []);
+    // 同一 slotId 已有**成图/成片**：保留成品，不再用失败态覆盖它，也不追加重复槽。
+    // 真机实锤（2026-11-23）：试跑失败 part 与上一轮 ready image part 同 slotId 并存
+    // ⇒ 楼层出现「图片 + 同一锚点的试跑失败槽」两个连续槽，且失败槽没有 retryArgs，
+    // 「编辑提示词」消失、「重新生成」点了没反应。成品优先是唯一正确的合并方向。
+    const ready = indexes.find((index) => {
+      const part = parts[index];
+      return part.type === "image" || part.type === "video" || part.type === "audio"
+        || (part.type === "media-slot" && part.status === "ready");
+    });
+    if (ready !== undefined) {
+      // 已有成品：失败态不再覆盖/追加；若历史遗留里同槽还有重复 part，顺手清掉。
+      const deduped = parts.filter((part, index) => index === ready || part.slotId !== slotId);
+      return deduped.length === parts.length ? message : { ...message, parts: deduped };
+    }
+    // 第 137 刀：槽还没进布局时**补一条 failed 槽**，不再静默 return。插画链与流事件
+    // 并发（真机：claim 比 turn.completed 早 1.4 s），标记可能先于插槽落地；旧实现把
+    // 这次失败整个吞掉 ⇒ 楼层永久「插画生成中…」或什么都没有，且无从重试。
+    if (!indexes.length) {
+      return { ...message, parts: [...parts, {
+        type: "media-slot" as const, slotId, status: "failed" as const,
+        kind: "image" as const, error: `[${stage}] ${error}`,
+        ...(retryArgs != null ? { retryArgs } : {}),
+      }] };
+    }
+    const index = indexes[0];
     const next = [...parts];
+    const existingRetry = (next[index] as { retryArgs?: unknown }).retryArgs;
     next[index] = {
       ...next[index],
       status: "failed" as const,
       kind: (next[index].kind ?? "image") as "image" | "audio" | "video",
       error: `[${stage}] ${error}`,
-      ...(retryArgs != null ? { retryArgs } : {}),
+      // 没有新快照时保留已有快照（晚到的失败不得把「编辑/重新生成」的依据抹掉）。
+      ...(retryArgs != null
+        ? { retryArgs }
+        : existingRetry !== undefined ? { retryArgs: existingRetry } : {}),
     };
-    return { ...message, parts: next };
+    // 兼容已经产生的重复槽：只保留合并后的这一条，其余同 slotId 的重复项清掉。
+    const deduped = next.filter((part, partIndex) => (
+      partIndex === index || !indexes.includes(partIndex)
+    ));
+    return { ...message, parts: deduped };
   });
 }
 
@@ -573,16 +653,74 @@ export function failMediaSlot(
   });
 }
 
+/** 槽位是否已有成品（图片/视频/音频 part，或 ready 的 media-slot）。 */
+function isReadyMediaPart(part: MsgPart): boolean {
+  if (part.type === "image" || part.type === "video" || part.type === "audio") return true;
+  return part.type === "media-slot" && part.status === "ready";
+}
+
+/**
+ * 同一 slotId 只留一条槽（2026-11-23 用户实锤）。
+ *
+ * 真机：同一锚点的 ready 成图 part 与 prompt_only 失败槽并存 ⇒ 楼层连续两个图片槽，
+ * 且失败槽没有 retryArgs（「编辑提示词」消失、「重新生成」点了没反应）。
+ * 合并方向与后端 chat_snapshot._dedupe_slot_parts 一致：成品优先；都不是成品时
+ * 保留带 retryArgs/error 的那份。无重复时返回原数组（调用方按引用判是否有改动）。
+ */
+export function dedupeSlotParts(current: ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const next = current.map((message) => {
+    const parts = message.parts;
+    if (!parts || parts.length < 2) return message;
+    let touched = false;
+    const out: MsgPart[] = [];
+    const indexBySlot = new Map<string, number>();
+    for (const part of parts) {
+      const slotId = part.slotId;
+      if (!slotId) { out.push(part); continue; }
+      const at = indexBySlot.get(slotId);
+      if (at === undefined) {
+        indexBySlot.set(slotId, out.length);
+        out.push(part);
+        continue;
+      }
+      const previous = out[at];
+      const partReady = isReadyMediaPart(part);
+      const prevReady = isReadyMediaPart(previous);
+      if (partReady && !prevReady) {
+        out[at] = part;
+        touched = true;
+        continue;
+      }
+      if (partReady || prevReady) {
+        touched = true;   // 已有成品 ⇒ 同槽的失败/重复槽直接丢掉
+        continue;
+      }
+      out[at] = {
+        ...previous,
+        ...(part.retryArgs && !previous.retryArgs ? { retryArgs: part.retryArgs } : {}),
+        ...(part.error && !previous.error ? { error: part.error } : {}),
+      };
+      touched = true;
+    }
+    return touched ? { ...message, parts: out } : message;
+  });
+  if (next.some((message, index) => message !== current[index])) changed = true;
+  return changed ? next : current;
+}
+
 export function pruneUnsubmittedMediaSlots(current: ChatMessage[]): {
   messages: ChatMessage[];
   removed: { messageId: string; slotId: string }[];
 } {
-  const removed = current.flatMap((message) => (message.parts || [])
+  // 先去重（同槽成品优先），再清未提交 pending：重复的 pending 不该被当成孤儿上报。
+  const deduped = dedupeSlotParts(current);
+  const removed = deduped.flatMap((message) => (message.parts || [])
     .filter((part) => part.type === "media-slot" && part.status === "pending"
       && !part.promptId && !!part.slotId)
     .map((part) => ({ messageId: message.id, slotId: part.slotId! })));
   const messages = removed.reduce(
-    (items, item) => dropMediaSlot(items, item.messageId, item.slotId), current,
+    (items, item) => dropMediaSlot(items, item.messageId, item.slotId), deduped,
   );
   return { messages, removed };
 }

@@ -400,6 +400,18 @@ select option {
   color: var(--text-muted);
   padding: 4px 8px 6px;
 }
+/* 渠道分组标题（2026-12-01）：比条目标题轻，但要有分隔感，
+   否则下面一长串模型看起来还是同一坨。 */
+.model-switch-group {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 8px 10px 3px;
+  margin-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  text-transform: none;
+  letter-spacing: 0.02em;
+}
+.model-switch-group:first-of-type { border-top: none; margin-top: 0; }
 .model-switch-item {
   display: block;
   width: 100%;
@@ -1134,6 +1146,37 @@ textarea.text-tool-short-input { height: auto; min-height: 0; resize: none; over
   inset: 50% 6px auto;
   border-top: 2px solid var(--text-muted);
 }
+/* 拼图：方向键并排（.tool-pane .tool-row > .btn 的通栏规则只作用于直接子按钮） */
+.collage-dir { display: flex; gap: 8px; width: 100%; }
+.collage-dir .btn { flex: 1; }
+/* 拼图：缩略图兼排序控件（拖拽 + 左右移 + 删除），比纯展示的帧卡多一行操作 */
+.collage-frame {
+  width: 108px;
+  cursor: grab;
+}
+.collage-frame:active { cursor: grabbing; }
+.collage-frame.is-drag { border-color: var(--accent); opacity: 0.55; }
+.collage-frame > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.collage-frame-actions { display: flex; gap: 3px; margin-top: 4px; }
+.collage-frame-actions button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  cursor: pointer;
+}
+.collage-frame-actions button:hover:not(:disabled) { border-color: var(--accent); }
+.collage-frame-actions button:disabled { opacity: 0.3; cursor: default; }
+.collage-frame-actions button.danger:hover { border-color: #d9534f; color: #d9534f; }
 /* 棋盘格衬底：否则透明帧在深色背景上看不出边界 */
 .tool-frame img, .tool-anim, .tool-sheet {
   background-image:
@@ -1366,6 +1409,10 @@ textarea.text-tool-short-input { height: auto; min-height: 0; resize: none; over
 .market-card-foot { display: flex; justify-content: space-between; align-items: center; }
 .market-author { font-size: 12px; color: var(--text-muted); }
 
+/* 市场零命中时的联网仓库候选兜底 */
+.repo-fallback { margin: 8px 0 4px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: 10px; }
+.repo-url { display: block; font-size: 11px; color: var(--text-muted); word-break: break-all; line-height: 1.4; }
+
 /* GitHub 链接安装条 */
 .git-install-bar {
   display: flex;
@@ -1579,14 +1626,14 @@ textarea.text-tool-short-input { height: auto; min-height: 0; resize: none; over
 }
 .repo-card-meta span:last-child { grid-column: 1 / -1; }
 
-/* 创作平台首页：三张入口卡（角色卡 / 世界书 / 预设），取代旧「最近使用的作品」存档列表 */
+/* 创作平台首页：三张入口卡（角色卡 / 世界书 / 预设），首跑引导与继续创作区在其上下 */
 .home-launcher-tip { margin: 0 0 16px; }
 
 .home-launcher-cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 18px;
-  max-width: 960px;
+  max-width: 1100px;
 }
 
 .home-launcher-card {
@@ -1630,6 +1677,184 @@ textarea.text-tool-short-input { height: auto; min-height: 0; resize: none; over
   color: var(--text-muted);
   line-height: 1.5;
 }
+
+/* 首页未选中态：首跑三步引导 / 继续创作横滑条 / 资产管理摘要（2026-11-17 改版，仓库 chips 已撤） */
+.home-hero { margin: 4px 0 20px; }
+.home-hero h2 { margin: 0 0 6px; font-size: 22px; }
+.home-hero p { margin: 0; color: var(--text-muted); font-size: 13px; }
+
+.home-steps {
+  list-style: none; margin: 0 0 14px; padding: 0;
+  max-width: 1100px; display: flex; flex-direction: column; gap: 10px;
+}
+.home-step {
+  display: flex; align-items: center; gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface);
+}
+.home-step-badge {
+  flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 600;
+  background: var(--surface-2); color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.home-step.is-done .home-step-badge { background: #22c55e; border-color: #22c55e; color: #fff; }
+.home-step-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.home-step-title { font-size: 14px; font-weight: 600; }
+.home-step-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.home-step-actions { flex: 0 0 auto; display: flex; gap: 8px; }
+.home-step-actions .btn { display: inline-flex; align-items: center; gap: 5px; }
+
+.home-guide-link {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin: 0 0 22px; padding: 0; border: none; background: none;
+  color: var(--primary); font-size: 13px; cursor: pointer;
+}
+.home-guide-link:hover { text-decoration: underline; }
+
+.home-section { margin: 0 0 20px; max-width: 1100px; }
+.home-section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.home-section-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+/* 区头右侧工具组：横滑箭头 + 「全部作品/全部资产」链接 */
+.home-section-tools { display: inline-flex; align-items: center; gap: 10px; }
+.home-arrow-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0;
+  border: 1px solid var(--border); border-radius: 50%;
+  background: var(--surface); color: var(--text-muted);
+  cursor: pointer; transition: border-color 0.15s, color 0.15s;
+}
+.home-arrow-btn:hover { border-color: var(--primary); color: var(--primary); }
+.home-section-title { margin: 0 0 10px; max-width: 1100px; font-size: 14px; font-weight: 600; }
+.home-link-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 0; border: none; background: none;
+  color: var(--primary); font-size: 12px; cursor: pointer;
+}
+.home-link-btn:hover { text-decoration: underline; }
+
+.home-recent-row {
+  display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px;
+  scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+  scroll-snap-type: x proximity;
+  /* 鼠标拖动横滑（useDragScroll）：禁掉文本选择与封面 img 原生拖放 */
+  user-select: none;
+}
+.home-recent-row img, .home-recent-row video { -webkit-user-drag: none; }
+.home-recent-row::-webkit-scrollbar { height: 6px; }
+.home-recent-row::-webkit-scrollbar-track { background: transparent; }
+.home-recent-row::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.home-recent-row::-webkit-scrollbar-thumb:hover { background: var(--primary); }
+.home-recent-card {
+  flex: 0 0 auto; width: 168px;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text);
+  cursor: pointer; text-align: left;
+  transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+  scroll-snap-align: start;
+}
+.home-recent-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card);
+  border-color: var(--primary);
+}
+.home-recent-cover {
+  width: 100%; height: 84px; border-radius: 8px; overflow: hidden;
+  background: var(--surface-2);
+  display: flex; align-items: center; justify-content: center;
+}
+.home-recent-cover img, .home-recent-cover video { width: 100%; height: 100%; object-fit: cover; }
+.home-recent-cover .repo-cover-empty { font-size: 11px; gap: 4px; }
+.home-recent-cover .repo-cover-empty svg { width: 18px; height: 18px; }
+.home-recent-name {
+  font-size: 13px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.home-recent-meta {
+  font-size: 11px; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ── 资产管理 / 最近新增（2026-11-17 首页改版）──────────────────────────
+   摘要只做展示：桌面 5 列、平板 3 列、手机 2 列，合计最近 10 条；
+   详情/打标/删除等管理能力在资产库（#/assets/generations），卡片点击统一跳转。 */
+.home-asset-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+.home-asset-card {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text);
+  cursor: pointer; text-align: left;
+  transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+}
+.home-asset-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card);
+  border-color: var(--primary);
+}
+.home-asset-thumb {
+  position: relative;
+  width: 100%; aspect-ratio: 16 / 10;
+  border-radius: 8px; overflow: hidden;
+  background: var(--surface-2);
+  display: flex; align-items: center; justify-content: center;
+}
+.home-asset-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.home-asset-thumb.is-placeholder { color: var(--text-muted); }
+.home-asset-badge {
+  position: absolute; right: 6px; bottom: 6px;
+  width: 20px; height: 20px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.6); color: #fff;
+}
+.home-asset-source {
+  font-size: 12px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.home-asset-time {
+  font-size: 11px; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.home-assets-hint {
+  margin: 0; padding: 14px 0;
+  color: var(--text-muted); font-size: 13px;
+  display: flex; align-items: center; gap: 10px;
+}
+.home-assets-hint p { margin: 0; }
+
+/* 快捷管理：三入口紧凑按钮（老用户态；首跑态仍用大卡 .home-launcher-card） */
+.home-quick-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.home-quick-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 14px 8px 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text);
+  font-size: 13px; cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.home-quick-btn:hover { border-color: var(--primary); box-shadow: var(--shadow-card); }
+.home-quick-icon {
+  width: 26px; height: 26px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: #fff;
+}
+
+@media (max-width: 1024px) {
+  /* 平板 3 列；手机 2 列在下方 720px 移动端块覆盖 */
+  .home-asset-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+.home-footer-links { display: flex; gap: 18px; margin-top: 18px; }
+
+.empty-state-actions { display: flex; gap: 10px; margin-top: 12px; justify-content: center; flex-wrap: wrap; }
 
 .repo-tools {
   position: absolute;
@@ -2225,7 +2450,16 @@ html[data-theme="liquid-glass"] .repo-card-menu {
   width: 100%;
   height: auto;
   display: block;
+  /* 2026-11-29 用户实锤「生成内容首页全是裂图（扁条状）＋ 点清理裂图没反应」：
+     此前这里只有 height:auto，图片**加载完成前**没有内在尺寸 ⇒ 元素高度塌成 0，
+     整格被压成一条细线，alt「生成图」与破图图标就挤在这条缝里，看着像"整页裂图"。
+     给未加载的图一个兜底高度（与 lib/masonry「宽高比未知按 1 估」同口径）；
+     用 min-height 而非 aspect-ratio：图加载完就按自身真实比例撑开，不被锁成方形。
+     `onLoad` 时打上 is-loaded 撤掉兜底，超宽图不会被 120px 垫高。 */
+  min-height: 120px;
+  background: var(--surface-2, var(--surface));
 }
+.gallery-cell img.is-loaded { min-height: 0; }
 .gallery-cell:hover {
   border-color: var(--accent, #4a90d9);
 }
@@ -2348,6 +2582,7 @@ html[data-theme="liquid-glass"] .repo-card-menu {
 .tag-pill:hover,
 .tag-pill.open { color: var(--accent, #4a90d9); border-color: var(--accent, #4a90d9); }
 .tag-pill.open { border-style: solid; }
+.tag-pill:disabled { opacity: .55; cursor: default; pointer-events: none; }
 .tag-pill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag-pill-caret { flex: 0 0 auto; opacity: 0.7; }
 .tag-pill-pop {
@@ -2522,6 +2757,13 @@ html[data-theme="liquid-glass"] .repo-card-menu {
 .canvas-toast.success {
   border-color: var(--accent, #3b82f6);
   background: color-mix(in srgb, var(--accent, #3b82f6) 20%, var(--surface, #1e2126) 80%);
+}
+/* 多行明细提示（如「已更新参数 N/M 项」逐行列出每个输入口）：
+   居中排版会把多行读成乱码，改左对齐 + 保结构。
+   淡出时机由 ChatView 的 setToasts 定时器控制，这里统一的 1.6s 淡出对长文案太早。 */
+.canvas-toast.multi {
+  text-align: left; white-space: pre-wrap; font-variant-numeric: tabular-nums;
+  max-width: 560px; animation: canvas-toast-in 0.2s ease-out;
 }
 @keyframes canvas-toast-in {
   from { opacity: 0; transform: translateY(-10px); }
@@ -3377,6 +3619,10 @@ html[data-theme="liquid-glass"] .repo-card-menu {
 .workflow-plain .bot-content {
   max-width: 100%;
 }
+.bot-content:has(.workflow-node-viewports) {
+  width: min(100%, 1100px);
+  max-width: min(100%, 1100px);
+}
 
 .bot-text {
   white-space: pre-wrap;
@@ -3939,6 +4185,36 @@ textarea.state-value { min-height: 58px; }
   white-space: pre-wrap;
   word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace;
+}
+/* 2026-12-05：框内步骤标签（已读取文件 / 正在分析请求…）——与正文不同色、
+   进行中带从左到右流动的亮光（shimmer），像 DSH 对话流的实时过程感。 */
+.agent-trace-step-chip {
+  display: inline-block;
+  color: var(--accent, #7c5cff);
+  background: color-mix(in srgb, var(--accent, #7c5cff) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #7c5cff) 28%, transparent);
+  border-radius: 999px;
+  padding: 1px 10px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.agent-trace-line.is-live .agent-trace-step-chip {
+  position: relative;
+  overflow: hidden;
+}
+.agent-trace-line.is-live .agent-trace-step-chip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%,
+    color-mix(in srgb, var(--accent, #7c5cff) 35%, transparent) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: trace-shimmer 1.4s linear infinite;
+  pointer-events: none;
+}
+@keyframes trace-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
 }
 
 /* 思考内容并入执行过程面板（2026-10-20）：大幅限高 + 内部滚动，
@@ -4988,6 +5264,8 @@ textarea.state-value { min-height: 58px; }
 .rag-toast--wait { background: #5a6b8c; }
 .rag-toast--ok { background: #2f8f5b; }
 .rag-toast--fail { background: #b0473a; }
+/* T13-TEMP：云端视频单图能力边界提示（云端支持双帧后随组件一起删） */
+.rag-toast--warn { background: #b7791f; }
 @keyframes rag-toast-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
@@ -5364,6 +5642,12 @@ html[data-theme="eye-care"] .chat-new-message-btn {
   height: 100%;
   border: 0;
   display: block;
+}
+
+.workflow-node-viewports {
+  min-height: 0;
+  border: 0;
+  background: var(--surface-solid);
 }
 
 /* 模板编辑页：右下角固定保存按钮，避开 AI 客服悬浮球（right:24 + 56宽） */
@@ -7327,9 +7611,7 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
   }
 
   html[data-theme="bright"] .support-fab {
-    top: auto !important;
     right: 12px;
-    bottom: 10px !important;
   }
 
   html[data-theme="night"] body {
@@ -7418,9 +7700,7 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
   }
 
   html[data-theme="night"] .support-fab {
-    top: auto !important;
     right: 12px;
-    bottom: 10px !important;
   }
 
   html[data-theme="green"] body { overflow: hidden; }
@@ -7489,9 +7769,7 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
   html[data-theme="green"] .chat-input-bar { padding-inline: 10px; }
 
   html[data-theme="green"] .support-fab {
-    top: auto !important;
     right: 12px;
-    bottom: 10px !important;
   }
 
   html[data-theme="gray"] body { overflow: hidden; }
@@ -7560,9 +7838,7 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
   html[data-theme="gray"] .chat-input-bar { padding-inline: 10px; }
 
   html[data-theme="gray"] .support-fab {
-    top: auto !important;
     right: 12px;
-    bottom: 10px !important;
   }
 }
 
@@ -7643,11 +7919,6 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
 .repo-picker select:disabled { background: var(--surface-2); color: var(--text-muted); }
 
 .app-body { flex: 1; overflow: auto; min-height: 0; margin-right: 0; }
-.need-work {
-  height: 100%; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 8px; color: var(--text-muted);
-}
-.need-work p { font-size: 17px; margin: 0; color: var(--text); }
 
 /* ============================================================
    v2 侧栏与主区底色统一：消除功能栏/内容区接缝色差。
@@ -8093,10 +8364,6 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
     pointer-events: none;
   }
   .app-dock > * { pointer-events: auto; }
-  .app-dock .support-fab,
-  .app-dock .support-handle,
-  .app-dock .quick-tools-fab,
-  .app-dock .quick-tools-handle,
   .app-dock .lg-rope,
   .app-dock .lg-rope-mini {
     position: static !important;
@@ -8105,17 +8372,34 @@ html:is([data-theme="bright"], [data-theme="night"], [data-theme="green"], [data
     bottom: auto !important;
     left: auto !important;
   }
+  /* 快捷工具 / 后台活动恢复各自的固定浮标：用户要能上下拖动（2026-11-25 反馈：
+     之前被 Dock 的 static !important 锁死）。右侧留 8px，正好落在内容安全区外。 */
+  .app-dock .quick-tools-fab,
+  .app-dock .support-fab {
+    position: fixed;
+    right: 8px !important;
+  }
   /* 拉绳进竖列后四角都要圆（原来只圆左侧、贴边用） */
   .app-dock .lg-rope {
     transform: scale(var(--lg-rope-scale, 1));
     border-radius: 16px;
     border-right: 1px solid var(--lg-glass-border, rgba(255, 255, 255, 0.2));
   }
+  /* 吉祥物形态：不要玻璃底；位置由组件的 --lg-mascot-x/y 决定（可任意拖）。 */
+  .app-dock .lg-rope--mascot {
+    position: fixed !important;
+    top: var(--lg-mascot-y, -7px) !important;
+    left: var(--lg-mascot-x, 50%) !important;
+    right: auto !important;
+    bottom: auto !important;
+    transform: translateX(-50%) scale(var(--lg-rope-scale, 1));
+    transform-origin: top center;
+    border: 0;
+    border-radius: 0;
+    background: none;
+  }
   .app-dock .lg-rope-mini,
   .app-dock .support-handle { transform: none; }
-  /* 悬停位移在竖列里会撞到相邻浮钮 */
-  .app-dock .support-fab:hover,
-  .app-dock .quick-tools-fab:hover { transform: none; }
 
   /* —— 预留右侧安全区（任何视口下浮钮不压发送、分页、卡片主操作） —— */
   .page { padding-right: 68px; }
@@ -9225,6 +9509,42 @@ html[data-theme="liquid-glass"] .btn.primary:hover:not(:disabled) {
   line-height: 1;
   letter-spacing: 0.08em;
   opacity: 0.7;
+}
+
+/* 吉祥物形态：图片自带绳，不做绳段延长。两轴自由拖拽；下拉松手回顶，
+   达到 60px 打开控制台，横向和无下拉拖拽仍停在原处。 */
+.lg-rope--mascot {
+  position: fixed;
+  top: var(--lg-mascot-y, -7px) !important;
+  right: auto;
+  left: var(--lg-mascot-x, 50%);
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transform: translateX(-50%) scale(var(--lg-rope-scale, 1));
+  transform-origin: top center;
+  overflow: visible;
+}
+.lg-rope--mascot:hover,
+.lg-rope--mascot:focus-visible { box-shadow: none; }
+.lg-rope--mascot:active { cursor: grabbing; }
+.lg-rope--mascot.lg-rope--returning { transition: top 380ms cubic-bezier(.22, 1, .36, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .lg-rope--mascot.lg-rope--returning { transition-duration: 1ms; }
+}
+.lg-rope--mascot .lg-rope__art { width: auto; height: auto; }
+.lg-rope--mascot .lg-rope__art img {
+  width: auto;
+  height: 58px;
+  max-width: none;
+  object-fit: contain;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.35));
 }
 
 .lg-rope-mini {
@@ -10349,12 +10669,11 @@ html[data-theme="liquid-glass"] .btn.primary:hover:not(:disabled) {
   .comfy-monitor { display: none !important; }
   /* 贴底提示与浮动面板要让开底部标签栏 */
   .rag-toast { bottom: calc(72px + env(safe-area-inset-bottom, 0px)); right: 12px; max-width: calc(100vw - 24px); }
-  /* 各主题的旧规则用 !important 把浮标钉在 bottom:10px，会被底部栏压住 ⇒ 同特异性后置覆盖；
-     抬高到快捷工具浮标（bottom 76 + 56 高）之上，两个圆钮竖排不重叠。 */
+  /* 浮标纵向位置由组件 inline top 决定（可拖动），这里只保留手机右边距。
+     旧规则用 top:auto!important / bottom:...!important 把浮标钉死在底部，
+     用户第二次实锤「还是卡在右下角」就是它。 */
   html[data-theme] .support-fab {
-    top: auto !important;
     right: 12px;
-    bottom: calc(140px + env(safe-area-inset-bottom, 0px)) !important;
   }
 
   /* ---- 首页三张入口卡：单列，图标在左 ---- */
@@ -10373,6 +10692,20 @@ html[data-theme="liquid-glass"] .btn.primary:hover:not(:disabled) {
   .home-launcher-icon svg { width: 22px; height: 22px; }
   .home-launcher-name { font-size: 15px; }
   .home-launcher-desc { font-size: 12px; line-height: 1.45; }
+
+  /* 首页未选中态：步骤卡动作换行右对齐，最近作品条横滑 */
+  .home-hero h2 { font-size: 19px; }
+  .home-step { flex-wrap: wrap; padding: 12px 14px; gap: 10px; }
+  .home-step-text { flex: 1 1 calc(100% - 42px); }
+  .home-step-actions { flex: 1 1 100%; justify-content: flex-end; }
+  .home-recent-card { width: 148px; }
+  .home-recent-cover { height: 72px; }
+  .home-footer-links { margin-top: 14px; }
+
+  /* 资产摘要：手机 2 列；快捷管理按钮满宽换行 */
+  .home-asset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .home-quick-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .home-quick-btn { justify-content: center; padding: 8px 10px; }
 
   /* ---- 弹窗：全宽底部抽屉（固定 900px 的宽弹窗靠 !important 压过内联宽度）；
      底部标签栏在手机上被提到 fixed/z-index:900，遮罩要压过它才不会被导航条截穿 ---- */
@@ -10925,7 +11258,7 @@ html[data-theme="liquid-glass"] .asset-toolbar-sticky {
 .asset-seg .btn { border: 0; border-radius: 0; padding: 6px 12px; background: transparent; }
 .asset-seg .btn + .btn { border-left: 1px solid var(--border); }
 .asset-seg .btn.primary { background: var(--accent); color: var(--accent-text); }
-/* 维护下拉：同步体检 / 自动描述 / 视觉索引 / 缩略图 / 裂图 / 孤儿仓库 */
+/* 维护下拉：同步体检 / 自动描述 / 视觉索引 / 补语义索引 / 缩略图 / 裂图 / 孤儿仓库 */
 .asset-maint { position: relative; margin-left: auto; flex: 0 0 auto; }
 .asset-maint-menu {
   position: absolute;
@@ -11165,7 +11498,8 @@ html[data-theme="liquid-glass"] .asset-maint-menu {
   left: 0;
   top: calc(100% + 6px);
   z-index: 30;
-  min-width: 232px;
+  min-width: 300px;
+  max-width: min(420px, calc(100vw - 32px));
   max-height: 320px;
   overflow: auto;
   display: flex;
@@ -11193,18 +11527,19 @@ html[data-theme="liquid-glass"] .asset-maint-menu {
 }
 .asset-move-menu > button:hover:not(:disabled) { background: var(--surface-2); }
 .asset-move-menu > button:disabled { opacity: 0.55; cursor: not-allowed; }
-.asset-move-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.asset-move-name { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .asset-move-count { color: var(--text-muted); font-size: 11px; }
 .asset-move-hint { padding: 4px 9px 6px; color: var(--text-muted); font-size: 11.5px; }
 .asset-move-new {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
   margin-top: 4px;
   padding-top: 6px;
   border-top: 1px solid var(--border);
 }
+.asset-move-new > select,
 .asset-move-new > input {
-  flex: 1;
   min-width: 0;
   padding: 5px 8px;
   border: 1px solid var(--border);
@@ -11214,6 +11549,8 @@ html[data-theme="liquid-glass"] .asset-maint-menu {
   font: inherit;
   font-size: 12.5px;
 }
+.asset-move-new > select { grid-column: 1 / -1; }
+.asset-move-new > select:focus,
 .asset-move-new > input:focus { outline: none; border-color: var(--accent, #4a90d9); }
 
 

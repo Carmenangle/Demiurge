@@ -47,6 +47,21 @@ def test_过滤外貌已知名单之外的角色段不混入():
     assert "红绸束发" not in out
 
 
+def test_过滤外貌_条目名是判据名超集时保留完整角色条目():
+    # 第 138 刀实锤：世界书角色条目头是「腓特烈大帝」，判据/演员名是「腓特烈」；
+    # 旧实现只做全等匹配 ⇒ 整段详细条目被丢，只剩通用表里的 52 字摘要。
+    # 条目名超集必须保留，否则「从角色条目取外貌」永远拿不到条目的完整外貌段。
+    src = (
+        "腓特烈大帝：【外貌】身高近两米，暗黄色长发、温柔理性的眉眼；"
+        "木瓜般巨乳、蜂腰、安产肥臀。\n"
+        "腓特烈：【外貌】近两米身高、暗黄色眼睛、巨乳、黑色长发。"
+    )
+    out = ag._filter_illustration_appearance(src, ["腓特烈"], ["腓特烈"])
+    assert "腓特烈大帝" in out
+    assert "温柔理性的眉眼" in out
+    assert "安产肥臀" in out
+
+
 def test_正文额度只保留思考预留不再为同轮成稿追加预算():
     # 上下文合同·同轮成稿剥离：内联 profile_prompt 义务撤下后，
     # 输出预算不再为同轮成稿追加预留；正文额度 = 显式上限 + 思考/状态预留 4000。
@@ -797,6 +812,99 @@ def test_附件长文本不污染委派强命令判定():
         workspace_mode="edit", message=instruction)) == "plan"
     # 无附件/无 ctx.message 时回退 text，普通对话不受影响
     assert _route("你好", ctx=_ctx()) == "answer"
+
+
+# ── 技能斜杠调用路由矩阵（2026-11-17）──────────────────────────────────
+# 路由界限红线：对象＝技能（资产/作品态生产者）、规模＝多步固化流程、时点＝审批后台
+# 卡形式回复 ⇒ plan。误判方向＝命中是安全失败（不批准不执行、取消零成本），未命中/歧义
+# 放行原文交常规路由（模糊不改剧情默认、绝不吞路径样文本）。三外壳（story/edit/chat）
+# 命中都零 LLM 直达 plan；无斜杠/未命中/歧义/路径逐字节保持原分派。
+
+
+@pytest.fixture
+def _slash_lib(monkeypatch):
+    """受控技能库：两份固化文档（共享「固化」前缀＝歧义源）+ 一份启用扩展。"""
+    from app.services import agent_knowledge, skills_store
+    docs = [
+        {"name": "固化02-小说转合集卡规范", "skill": "curing-02", "tools": ["novel.survey"]},
+        {"name": "固化03-ST迁移规范", "skill": "curing-03", "tools": ["character.import_source"]},
+    ]
+    skills = [{"id": "ext-web", "name": "联网调研", "enabled": True,
+               "prompt_fragment": "调研正文", "tools": ["web.search_materials"]}]
+    monkeypatch.setattr(agent_knowledge, "list_docs", lambda: [dict(d) for d in docs])
+    monkeypatch.setattr(skills_store, "load_skills", lambda: [dict(s) for s in skills])
+
+
+def test_斜杠调用剧情模式强制plan零LLM(_slash_lib):
+    def should_not_call(*_a, **_k):
+        raise AssertionError("斜杠调用不应调用 Supervisor LLM")
+    ctx = _card_ctx(message="/联网调研 查资料", chat_fn=should_not_call)
+    assert _dispatch("/联网调研 查资料", ctx=ctx)["route"] == "plan"
+    assert ctx["_invoked_skill"]["name"] == "ext-web"
+    assert ctx["_invoked_skill"]["rest"] == "查资料"
+
+
+def test_斜杠调用编辑模式强制plan零LLM(_slash_lib):
+    # 斜杠路由在 edit 分支之前：edit 模式命中技能也直达 plan，不被只读编辑 Agent 拦截。
+    def should_not_call(*_a, **_k):
+        raise AssertionError("斜杠调用不应直达编辑 Agent")
+    ctx = _ctx(workspace_mode="edit", message="/联网调研 查资料", chat_fn=should_not_call)
+    assert _dispatch("/联网调研 查资料", ctx=ctx)["route"] == "plan"
+    assert ctx["_invoked_skill"]["name"] == "ext-web"
+
+
+def test_斜杠调用聊天模式强制plan零LLM(_slash_lib):
+    def should_not_call(*_a, **_k):
+        raise AssertionError("斜杠调用不应调用 Supervisor LLM")
+    ctx = _ctx(interaction_mode="chat", card_name="甲", character_dir="cards",
+               message="/联网调研 查资料", chat_fn=should_not_call)
+    assert _dispatch("/联网调研 查资料", ctx=ctx)["route"] == "plan"
+    assert ctx["_invoked_skill"]["name"] == "ext-web"
+
+
+def test_无斜杠剧情路由字节不变(_slash_lib):
+    def should_not_call(*_a, **_k):
+        raise AssertionError("无斜杠普通剧情文本不应调用 Supervisor LLM")
+    ctx = _card_ctx(message="继续", chat_fn=should_not_call)
+    assert _dispatch("继续", ctx=ctx)["route"] == "roleplay"
+    assert "_invoked_skill" not in ctx
+
+
+def test_斜杠未命中放行常规路由(_slash_lib):
+    ctx = _ctx(interaction_mode="chat", message="/不存在技能 查资料",
+               chat_fn=lambda *_a, **_k: _decision("answer"))
+    assert _dispatch("/不存在技能 查资料", ctx=ctx)["route"] == "answer"
+    assert "_invoked_skill" not in ctx
+
+
+def test_斜杠歧义放行常规路由(_slash_lib):
+    # 「固化」同时前缀匹配固化02/03 → 歧义 → 不猜，交常规路由（这里 chat 走 LLM）。
+    ctx = _ctx(interaction_mode="chat", message="/固化 任务",
+               chat_fn=lambda *_a, **_k: _decision("answer"))
+    assert _dispatch("/固化 任务", ctx=ctx)["route"] == "answer"
+    assert "_invoked_skill" not in ctx
+
+
+def test_斜杠路径样文本不触发调用(_slash_lib):
+    ctx = _ctx(interaction_mode="chat", message="/foo/bar 任务",
+               chat_fn=lambda *_a, **_k: _decision("answer"))
+    assert _dispatch("/foo/bar 任务", ctx=ctx)["route"] == "answer"
+    assert "_invoked_skill" not in ctx
+
+
+def test_斜杠调用不被固化询问拦截(_slash_lib):
+    # 即便同会话挂着待确认固化询问，斜杠文本不匹配询问短词正则 → 走斜杠路由（设标记），
+    # 而非询问答复路由（不设标记）。两条零 LLM 强制路由互不抢占。
+    from app.services import recipe_match, recipe_offer_store
+    msg = "/联网调研 查资料"
+    recipe_offer_store.save({"id": "offer-x", "fingerprint": recipe_match.fingerprint(msg),
+                             "intent": msg, "output_dir": "", "thread_id": ""})
+
+    def should_not_call(*_a, **_k):
+        raise AssertionError("斜杠调用不应调用 Supervisor LLM")
+    ctx = _ctx(message=msg, chat_fn=should_not_call)
+    assert _dispatch(msg, ctx=ctx)["route"] == "plan"
+    assert ctx["_invoked_skill"]["name"] == "ext-web"
 
 
 def test_编辑节点把当前输入和附件交给受限Agent(monkeypatch):
@@ -4707,7 +4815,7 @@ def test_自由循环成功固化出内联配方卡(monkeypatch, tmp_path):
             "user_text": task_text, "images": [],
             "_ctx": dict(ctx, message=task_text),
         })
-        assert "要不要为它固化成一条" in asked["result_text"]
+        assert "保存成一个新的 skill" in asked["result_text"]
         assert calls["n"] == 0
         assert store["recipe_offers"], "询问必须落库，否则用户没法回答"
 
@@ -6026,6 +6134,40 @@ def test_缺块路径判据命中时优先于词表(monkeypatch):
     out, keyword = _run_scene_target(monkeypatch, "浑身无力的清夏靠在公告栏上。")
     assert out["requested_anchor"] == "浑身无力的清夏靠在公告栏上。"
     assert out["requested_anchor"] != keyword  # 词表本来选的是别的段
+
+
+def test_第150刀_高潮单图接判据英文事实(monkeypatch):
+    """审计 §48：判据 `image_facts` 此前只有全局分镜消费，高潮点单图算出来却丢掉。
+    target 必须把它带出来（scene_spec 写入由 `_wb_comfy_scene_spec` 单点负责）。"""
+    anchor = "浑身无力的清夏靠在公告栏上。"
+    out, _ = _run_scene_target(
+        monkeypatch,
+        (anchor, {"subjects": ["清夏"],
+                  "image_facts": ["milk squirting from the breast"]}),
+    )
+
+    assert out["requested_anchor"] == anchor
+    assert out["image_facts"] == ["milk squirting from the breast"]
+
+
+def test_第150刀_分镜draft只取本镜段落(monkeypatch):
+    """审计 §48：shots 的 draft 由 `visible_story` 全文拼 ⇒ 每镜都带全篇动作。
+    现在必须取本镜锚点段落（scene_narrative），锚点外的段落不得进 draft。"""
+    anchor = "浑身无力的清夏靠在公告栏上。"
+    text = f"前文只在第一段。\n\n{anchor}\n\n后文只在第三段。"
+    monkeypatch.setattr(
+        asc, "_illustration_anchor_intent", lambda ctx, clean, sig: ("", {}),
+    )
+
+    out = aag._wb_comfy_scene_target(
+        {}, "", {}, text, _anchor_sig(visible_story=text), _anchor_pool(),
+        prompt_override="", motion=0, user_text="", anchor_override=anchor,
+    )
+
+    assert out["requested_anchor"] == anchor
+    assert "清夏" in out["request_prompt"]
+    assert "前文只在第一段" not in out["request_prompt"]
+    assert "后文只在第三段" not in out["request_prompt"]
 
 
 # 仲裁机（scene_illustration.resolve_illustration_anchor）用的夹具：第 3 段词表评分

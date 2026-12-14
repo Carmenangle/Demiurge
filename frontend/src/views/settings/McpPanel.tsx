@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Plus, Trash2, Plug, Save, Store } from "lucide-react";
 import { listMcpServers, saveMcpServers, testMcpServer, type McpServer } from "../../api/mcp";
 import { SmitheryBrowser } from "./SmitheryBrowser";
+import { TrustBadge } from "./TrustBadge";
 
 // MCP 服务器管理：独立于 settings 草稿（存后端 data/mcp_config.json）。
 // 编辑本地列表 → 点保存整体写回后端。测试按钮显示该服务器暴露的工具。
@@ -62,7 +63,8 @@ export function McpPanel() {
         </div>
       </div>
       <p className="field-hint" style={{ marginTop: 8 }}>
-        接入 MCP 服务器可给智能体挂载外部工具（文件系统、数据库、浏览器等）。stdio=本地命令，sse=远程 URL。改动需点「保存」生效。
+        接入 MCP 服务器可给智能体挂载外部工具（文件系统、数据库、浏览器等）。stdio=本地命令，sse/http=远程 URL。
+        启用后工具进智能编造受控能力面（默认逐项审批）。「外部 · 未审核」徽章的服务器请先审核再启用。改动需点「保存」生效。
         {saved && <span className="settings-saved" style={{ marginLeft: 8 }}>已保存</span>}
       </p>
       <div style={{ marginTop: 12 }}>
@@ -76,13 +78,15 @@ export function McpPanel() {
                   <input type="checkbox" checked={s.enabled} onChange={(e) => upd(s.id, { enabled: e.target.checked })} />
                   <input value={s.name} onChange={(e) => upd(s.id, { name: e.target.value })} placeholder="服务器名称" style={{ fontWeight: 600, flex: 1 }} />
                 </label>
+                <TrustBadge trust={s.trust} source={s.source} />
                 <button className="icon-btn" style={{ background: "#d23b3b" }} onClick={() => del(s.id)}><Trash2 size={14} /></button>
               </div>
               <div className="field">
                 <label>类型</label>
-                <select value={s.type} onChange={(e) => upd(s.id, { type: e.target.value as "stdio" | "sse" })} style={{ width: "100%" }}>
+                <select value={s.type} onChange={(e) => upd(s.id, { type: e.target.value as "stdio" | "sse" | "http" })} style={{ width: "100%" }}>
                   <option value="stdio">stdio（本地命令）</option>
                   <option value="sse">sse（远程 URL）</option>
+                  <option value="http">http（streamable 远程 · Smithery 托管）</option>
                 </select>
               </div>
               {s.type === "stdio" ? (

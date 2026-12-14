@@ -164,6 +164,8 @@ export interface ChatMessage {
     draftGraph: unknown | null;    // 可继续编辑的完整 ComfyUI UI workflow
     capturedGraph: unknown | null; // 原生 graphToPrompt 生成的 API prompt，仅供 /s
     done: boolean;
+    /** 已从该助手消息写入 capturedGraph 的上下文提示词；防止重复运行覆盖手工修改。 */
+    promptSourceMessageId?: string;
   };
   // 工作流输入口编排计划：AI 规划「各输入口放什么」，用户确认后写入画布
   portsPlan?: {

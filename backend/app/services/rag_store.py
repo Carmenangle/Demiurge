@@ -22,6 +22,7 @@ from langchain_core.documents import Document
 
 from app.services import (
     asset_store, comfyui_client, rag_backend, rag_retrieval, reranker, repo_meta, thumbnail_store,
+    view_urls,
 )
 from app.services.rag_backend import EmbedConfig
 
@@ -199,7 +200,7 @@ def _inherit_existing_fields(store, doc_id: str, prompt: str, tags: str,
     )
 
 
-def _generation_payload(repo_id: str, *, prompt: str, tags: str = "",
+def generation_payload(repo_id: str, *, prompt: str, tags: str = "",
                         image_url: str = "", created_at: int | None = None,
                         description: str = "", template_name: str = "",
                         model_name: str = "", lora_names: str = "",
@@ -250,7 +251,7 @@ def index_generation(repo_id: str, cfg: EmbedConfig,
                      lora_names: str = "", media_type: str = "image",
                      derived_from: list | None = None,
                      source: str = "", source_url: str = "",
-                     source_meta: str = "") -> None:
+                     source_meta: str = "", replace: bool = False) -> None:
     """生图完成后入库：提示词 + 标签合为一条文档，附图片URL元数据。写入本仓库库。
 
     只要有图片就入库——智能体出图常无提示词文本，此时用占位文本嵌入，
@@ -271,7 +272,7 @@ def index_generation(repo_id: str, cfg: EmbedConfig,
     # 两侧劈叉（真机 130 条提示词被清空）。写之前把缺省字段沿用既有值。
     prompt, tags, description = _inherit_existing_fields(
         store, doc_id, prompt, tags, description)
-    payload = _generation_payload(
+    payload = generation_payload(
         repo_id, prompt=prompt, tags=tags, image_url=image_url,
         created_at=created_at, description=description,
         template_name=template_name, model_name=model_name,
@@ -281,13 +282,21 @@ def index_generation(repo_id: str, cfg: EmbedConfig,
     if payload is None:
         return  # 既无文本也无图，无意义
     doc_id, embed_text, metadata = payload
+    if replace:
+        store.delete(ids=[doc_id])
     store.add_documents([
         Document(page_content=embed_text, metadata=metadata)
     ], ids=[doc_id])
     # P1-1 双写（2026-10-18）：元数据真相落 SQLite 主表。失败只留痕——
     # 向量已入库，主表可由 scripts/backfill_asset_db.py 幂等补齐。
     try:
+        # 带戳条件盖（2026-11-18）：戳在写主表前取——取戳→写主表的窗口内行被覆盖导入/
+        # 复活/改描述 ⇒ 戳已抬走、盖不上，indexed_at 保持 0，下一轮按主表新内容重嵌。
+        # 只在「向量确实写入」处标，不能放进 upsert_from_generation：repo_sync 先写
+        # 主表再可选写向量，在那里标会把嵌入失败的行永久钉成「已索引」。
+        stamp = asset_store.index_stamps([doc_id]).get(doc_id, 0)
         asset_store.upsert_from_generation(repo_id, metadata, doc_id)
+        asset_store.mark_indexed([(doc_id, stamp)])
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 主表双写失败不阻断入库
         _log.warning("资产主表双写失败 id=%s: %s", doc_id, exc)
 
@@ -306,7 +315,7 @@ def index_generations(repo_id: str, cfg: EmbedConfig, items: list[dict]) -> int:
     ids: list[str] = []
     replace_ids: list[str] = []
     for item in items:
-        payload = _generation_payload(
+        payload = generation_payload(
             repo_id,
             prompt=str(item.get("prompt") or ""),
             tags=str(item.get("tags") or ""),
@@ -739,33 +748,56 @@ def list_generations(repo_id: str, cfg: EmbedConfig, *, limit: int = 0,
     for d in _dump(_repo_collection(repo_id), cfg, where=where):
         if d["kind"] != "generation" or not d["image_url"]:
             continue
-        legacy = d["content"] if d["content"] != "生成图片" else ""
-        prompt = d.get("prompt", "") or legacy
-        tags = [t for t in (d.get("tags", "") or "").split(",") if t.strip()]
-        out.append({"id": d["id"], "repo_id": repo_id, "prompt": prompt,
-                    "description": d.get("description", ""),
-                    "image_url": d["image_url"], "tags": tags,
-                    "templateName": d.get("template_name", ""),
-                    "modelName": d.get("model_name", ""),
-                    # lora_names 在 metadata 存为逗号分隔字符串，读时拆为数组与前端 GenLike 类型一致
-                    "loraNames": [s for s in (d.get("lora_names", "") or "").split(",") if s.strip()],
-                    "mediaType": d.get("media_type", "image"),
-                    # P0-2：优先用入库时写入的 thumb_url；历史记录没有时读路径兜底发现
-                    # （`/rag/generate-thumbs` 补生成后不重嵌元数据也能生效）
-                    # 2026-10-18：元数据 thumb_url 可能**陈旧**（.thumbs 被清/迁移后文件
-                    # 已不在）⇒ 指向失效文件时必须丢弃，否则网格直接渲染破图（prune 只看
-                    # 原图，救不了这个场景）。
-                    "thumbUrl": _fresh_thumb_url(d.get("thumb_url", ""), d["image_url"]),
-                    "derivedFrom": _parse_derived_from(d.get("derived_from", "")),
-                    # P2-1：素材资产来源（generation 链为空串/{}，前端 `|| ""` 兼容历史记录）
-                    "source": d.get("source", ""),
-                    "sourceUrl": d.get("source_url", ""),
-                    "sourceMeta": _parse_source_meta(d.get("source_meta", "")),
-                    "created_at": d.get("created_at", 0)})
+        out.append(_generation_item(d, repo_id))
     if limit <= 0 and before_ts <= 0:
         return out  # 默认路径：原顺序原样返回
     out.sort(key=lambda d: d.get("created_at", 0), reverse=True)
     return out[:limit] if limit > 0 else out
+
+
+def _generation_item(d: dict, repo_id: str) -> dict:
+    """向量库文档 → 前端 GenLike（列表与单条读共用这一份映射，键名不许各写一套）。"""
+    legacy = d["content"] if d["content"] != "生成图片" else ""
+    prompt = d.get("prompt", "") or legacy
+    tags = [t for t in (d.get("tags", "") or "").split(",") if t.strip()]
+    return {"id": d["id"], "repo_id": repo_id, "prompt": prompt,
+            "description": d.get("description", ""),
+            "image_url": d["image_url"], "tags": tags,
+            "templateName": d.get("template_name", ""),
+            "modelName": d.get("model_name", ""),
+            # lora_names 在 metadata 存为逗号分隔字符串，读时拆为数组与前端 GenLike 类型一致
+            "loraNames": [s for s in (d.get("lora_names", "") or "").split(",") if s.strip()],
+            "mediaType": d.get("media_type", "image"),
+            # P0-2：优先用入库时写入的 thumb_url；历史记录没有时读路径兜底发现
+            # （`/rag/generate-thumbs` 补生成后不重嵌元数据也能生效）
+            # 2026-10-18：元数据 thumb_url 可能**陈旧**（.thumbs 被清/迁移后文件
+            # 已不在）⇒ 指向失效文件时必须丢弃，否则网格直接渲染破图（prune 只看
+            # 原图，救不了这个场景）。
+            "thumbUrl": _fresh_thumb_url(d.get("thumb_url", ""), d["image_url"]),
+            "derivedFrom": _parse_derived_from(d.get("derived_from", "")),
+            # P2-1：素材资产来源（generation 链为空串/{}，前端 `|| ""` 兼容历史记录）
+            "source": d.get("source", ""),
+            "sourceUrl": d.get("source_url", ""),
+            "sourceMeta": _parse_source_meta(d.get("source_meta", "")),
+            "created_at": d.get("created_at", 0)}
+
+
+def generation_row(doc_id: str, repo_id: str, cfg: EmbedConfig) -> dict | None:
+    """单条 generation 的 GenLike；不在向量库返回 None。
+
+    只 get 这一条、不 dump 整库：打标链在主表没有这条时回退到这里（未回填的旧库），
+    不该被仓库规模拖住。与 asset_store._row_to_item 同形状。
+    """
+    store, meta = _find_store(doc_id, repo_id, cfg)
+    if store is None or meta.get("kind") != "generation" or not meta.get("image_url"):
+        return None
+    try:
+        got = store.get(ids=[doc_id])
+        content = (got.get("documents") or [""])[0] or ""
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 正文读不到只影响 legacy prompt 回退
+        _log.debug("读单条文档正文失败 doc=%s: %s", doc_id, exc)
+        content = ""
+    return _generation_item({"id": doc_id, "content": content, **meta}, repo_id)
 
 
 def _generation_search_item(item: dict) -> dict:
@@ -856,13 +888,17 @@ def tag_stats(repo_ids: list[str], cfg: EmbedConfig) -> list[dict]:
 
 def set_doc_tags(doc_id: str, repo_id: str, cfg: EmbedConfig,
                  tags: list[str]) -> bool:
-    """覆盖某条目的结构化标签 metadata.tags。供手动增删 / AI 打标落库。
-    locked 系统条目拒绝；条目不存在返回 False。"""
+    """覆盖某条目的结构化标签。**主表是真源**（2026-11-17）：写进主表即成功，
+    向量侧只是投影；主表没有这条（未回填的旧库）才沿用 Chroma 旧路径。
+    locked 系统条目拒绝；两侧都没有返回 False。"""
+    clean = list(dict.fromkeys(t.strip() for t in tags if t and t.strip()))
+    if asset_store.sync_tags(doc_id, clean):
+        _project_tags(doc_id, repo_id, cfg, clean)
+        return True
     store, meta = _find_store(doc_id, repo_id, cfg)
     if store is None or meta.get("locked"):
         return False
-    clean = [t.strip() for t in tags if t and t.strip()]
-    meta["tags"] = ",".join(dict.fromkeys(clean))  # 去重保序
+    meta["tags"] = ",".join(clean)  # 去重保序
     got = store.get(ids=[doc_id])
     content = (got.get("documents") or [""])[0] or ""
     if meta.get("kind") == "generation":
@@ -871,13 +907,19 @@ def set_doc_tags(doc_id: str, repo_id: str, cfg: EmbedConfig,
             str(meta.get("description") or ""),
         ] if value) or "生成图片"
     store.update_document(doc_id, Document(page_content=content, metadata=meta))
-    # P1 主表对账：标签改动同步（asset_tags 精确过滤 + FTS 重建）
-    if meta.get("kind") == "generation":
-        try:
-            asset_store.sync_tags(doc_id, list(dict.fromkeys(clean)))
-        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 主表同步失败不阻断向量写
-            _log.warning("主表标签同步失败 id=%s: %s", doc_id, exc)
     return True
+
+
+def _project_tags(doc_id: str, repo_id: str, cfg: EmbedConfig, tags: list[str]) -> None:
+    """标签 → 向量元数据投影（尽力而为）。标签不进嵌入文本 ⇒ 只改元数据、不重嵌入。"""
+    try:
+        store, meta = _find_store(doc_id, repo_id, cfg)
+        if store is None or meta.get("locked"):
+            return
+        meta["tags"] = ",".join(tags)
+        _save_tags_meta(store, doc_id, meta)
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 投影失败不影响主表已落库的标签
+        _log.warning("标签向量投影失败 id=%s（主表已落库）: %s", doc_id, exc)
 
 
 # ===== 标签快照（版本化反推打标，2026-10-17 用户定案：不合并、按快照切换） =====
@@ -914,80 +956,180 @@ def _save_tags_meta(store, doc_id: str, meta: dict) -> None:
     store.update_document(doc_id, Document(page_content=_content_for(meta), metadata=meta))
 
 
+class _TagStore:
+    """标签版本状态存哪儿（2026-11-17 真源下沉）：主表有资产行 ⇒ SQLite 真源 + Chroma 尽力投影；
+    主表没有行（未回填的旧库）⇒ 沿用 Chroma 元数据旧路径。语义在 asset_store.snapshot_* 里只有一份。
+    """
+
+    def __init__(self, doc_id: str, repo_id: str, cfg: EmbedConfig):
+        self.doc_id, self.repo_id, self.cfg = doc_id, repo_id, cfg
+        self.db_state = asset_store.tag_state(doc_id)
+        self.store, self.meta = None, {}
+        if self.db_state is None:
+            store, meta = _find_store(doc_id, repo_id, cfg)
+            self.store = store
+            self.meta = dict(meta or {})
+
+    def read(self) -> dict | None:
+        if self.db_state is not None:
+            return self.db_state
+        if self.store is None:
+            return None
+        return {"snapshots": _parse_tag_snapshots(self.meta),
+                "active": str(self.meta.get("active_tag_snapshot") or "")}
+
+    def write(self, state: dict) -> bool:
+        tags = asset_store.active_tags(state)
+        if self.db_state is not None:
+            if not asset_store.write_tag_state(self.doc_id, state):
+                return False
+            self._project(state, tags)
+            return True
+        if self.store is None or self.meta.get("locked"):
+            return False
+        _save_tags_meta(self.store, self.doc_id, self._meta_with(state, tags))
+        _sync_asset_tags(self.doc_id, tags)
+        return True
+
+    def _meta_with(self, state: dict, tags: list[str]) -> dict:
+        return {**self.meta,
+                "tag_snapshots": json.dumps(state.get("snapshots") or [], ensure_ascii=False),
+                "active_tag_snapshot": str(state.get("active") or ""),
+                "tags": ",".join(tags)}
+
+    def _project(self, state: dict, tags: list[str]) -> None:
+        """主表已落库 ⇒ 向量侧只是投影：没有 doc（导入后还没嵌入）或嵌入不可用都不算失败。"""
+        try:
+            store, meta = _find_store(self.doc_id, self.repo_id, self.cfg)
+            if store is None or meta.get("locked"):
+                return
+            self.meta = meta
+            _save_tags_meta(store, self.doc_id, self._meta_with(state, tags))
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 投影失败不影响主表已落库的版本
+            _log.warning("标签版本向量投影失败 id=%s（主表已落库）: %s", self.doc_id, exc)
+
+
 def add_tag_snapshot(doc_id: str, repo_id: str, cfg: EmbedConfig,
-                     tags: list[str], *, model: str = "", label: str = "") -> dict | None:
-    """新增一版标签快照并设为当前（**不合并旧标签**，旧版保留可切回）。返回快照 dict。"""
-    store, meta = _find_store(doc_id, repo_id, cfg)
-    if store is None or meta.get("locked"):
+                     tags: list[str], *, model: str = "", label: str = "",
+                     keep_active: bool = False) -> dict | None:
+    """新增一版标签快照（**不合并旧标签**，旧版保留可切回）。返回快照 dict。
+
+    `keep_active=True` 且已有当前版 ⇒ 新版只并存、当前版保持生效（批量打标「新建快照
+    并存」）；首次打标（无当前版）时新版照常成为当前，否则 state 的标签会落空。
+    """
+    sink = _TagStore(doc_id, repo_id, cfg)
+    state = sink.read()
+    if state is None:
         return None
-    clean = list(dict.fromkeys(t.strip() for t in tags if t and t.strip()))
-    snaps = _parse_tag_snapshots(meta)
-    snap = {"id": uuid.uuid4().hex[:12], "tags": clean, "model": model,
-            "label": label or "", "at": int(time.time())}
-    snaps.append(snap)
-    meta["tag_snapshots"] = json.dumps(snaps, ensure_ascii=False)
-    meta["active_tag_snapshot"] = snap["id"]
-    meta["tags"] = ",".join(clean)
-    _save_tags_meta(store, doc_id, meta)  # 只改元数据、不重嵌入（图片没变）
-    # P1 主表对账（2026-10-18）：快照操作也必须同步 SQLite，否则列表/搜索读主表会看到旧标签
-    _sync_asset_tags(doc_id, clean)
-    return snap
+    new, snap = asset_store.snapshot_append(state, tags, model=model, label=label,
+                                            keep_active=keep_active)
+    return snap if sink.write(new) else None
 
 
 def list_tag_snapshots(doc_id: str, repo_id: str, cfg: EmbedConfig) -> dict:
-    store, meta = _find_store(doc_id, repo_id, cfg)
-    if store is None:
+    state = _TagStore(doc_id, repo_id, cfg).read()
+    if state is None:
         return {"snapshots": [], "active": ""}
-    return {"snapshots": _parse_tag_snapshots(meta),
-            "active": str(meta.get("active_tag_snapshot") or "")}
+    return {"snapshots": state["snapshots"], "active": state["active"]}
 
 
 def set_active_tag_snapshot(doc_id: str, repo_id: str, cfg: EmbedConfig,
                             snapshot_id: str) -> bool:
-    """切到某一版标签快照（把 metadata.tags 同步成该版）。不存在返回 False。"""
-    store, meta = _find_store(doc_id, repo_id, cfg)
-    if store is None or meta.get("locked"):
+    """切到某一版标签快照（当前版标签同步跟着换）。不存在返回 False。"""
+    sink = _TagStore(doc_id, repo_id, cfg)
+    state = sink.read()
+    if state is None:
         return False
-    snap = next((s for s in _parse_tag_snapshots(meta) if str(s.get("id")) == str(snapshot_id)), None)
-    if snap is None:
-        return False
-    meta["active_tag_snapshot"] = str(snapshot_id)
-    meta["tags"] = ",".join(snap.get("tags") or [])
-    _save_tags_meta(store, doc_id, meta)  # 只改元数据、不重嵌入（切快照图片没变，此前重嵌入 ~1.6s）
-    _sync_asset_tags(doc_id, list(snap.get("tags") or []))   # P1 主表对账
-    return True
+    new = asset_store.snapshot_activate(state, snapshot_id)
+    return bool(new is not None and sink.write(new))
 
 
 def delete_tag_snapshot(doc_id: str, repo_id: str, cfg: EmbedConfig,
                         snapshot_id: str) -> bool:
     """删一版快照；删的是当前版时回退到最后一版（全删则清空 tags）。"""
-    store, meta = _find_store(doc_id, repo_id, cfg)
-    if store is None or meta.get("locked"):
+    sink = _TagStore(doc_id, repo_id, cfg)
+    state = sink.read()
+    if state is None:
         return False
-    snaps = _parse_tag_snapshots(meta)
-    remaining = [s for s in snaps if str(s.get("id")) != str(snapshot_id)]
-    if len(remaining) == len(snaps):
+    new = asset_store.snapshot_remove(state, snapshot_id)
+    return bool(new is not None and sink.write(new))
+
+
+def sync_active_snapshot_tags(doc_id: str, repo_id: str, cfg: EmbedConfig,
+                              tags: list[str]) -> bool:
+    """手工编辑标签（加/删/清空）同步进**当前版快照**——否则切走版本再切回来，
+    编辑会被快照旧标签顶掉（2026-11-18 用户实测）。没有当前版快照时无操作返回 False；
+    sink.write 会把当前版标签重新同步进 tags_json / asset_tags（同一份真源）。"""
+    sink = _TagStore(doc_id, repo_id, cfg)
+    state = sink.read()
+    if state is None:
         return False
-    meta["tag_snapshots"] = json.dumps(remaining, ensure_ascii=False)
-    if str(meta.get("active_tag_snapshot") or "") == str(snapshot_id):
-        if remaining:
-            last = remaining[-1]
-            meta["active_tag_snapshot"] = str(last.get("id"))
-            meta["tags"] = ",".join(last.get("tags") or [])
-        else:
-            meta["active_tag_snapshot"] = ""
-            meta["tags"] = ""
-    _save_tags_meta(store, doc_id, meta)  # 只改元数据、不重嵌入（删快照图片没变）
-    _sync_asset_tags(doc_id, [t for t in (meta.get("tags") or "").split(",") if t.strip()])
-    return True
+    active = str(state.get("active") or "")
+    if not active:
+        return False
+    clean = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
+    snaps = state.get("snapshots") or []
+    hit = False
+    for s in snaps:
+        if isinstance(s, dict) and str(s.get("id")) == active:
+            s["tags"] = clean
+            hit = True
+    if not hit:
+        return False
+    return sink.write({"snapshots": snaps, "active": active})
+
+
+def migrate_tag_snapshots_to_db() -> int:
+    """存量迁移：把向量库元数据里的历史快照搬进主表（幂等，只在主表还没有版本行时写）。
+
+    不搬就会「修好的新图有版本、老图的版本下拉空掉」——快照此前只存在 Chroma。
+    只读 metadata、不碰嵌入（与 iter_export_rows 同理由）；向量库不可用 ⇒ 迁移 0 条，
+    不影响任何功能（主表本来就没有那些资产的行）。
+    """
+    import chromadb
+
+    from app.config import CHROMA_DIR
+    if not Path(CHROMA_DIR).is_dir():
+        return 0
+    moved = 0
+    try:
+        client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+        names = [c.name for c in client.list_collections() if c.name.startswith("repo_")]
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 向量库不可用：迁移跳过，不阻断启动
+        _log.warning("标签版本存量迁移跳过（向量库读不到）: %s", exc)
+        return 0
+    for name in names:
+        try:
+            got = client.get_collection(name).get(include=["metadatas"])
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 单库读失败不影响其余库迁移
+            _log.warning("标签版本存量迁移跳过集合 %s: %s", name, exc)
+            continue
+        for doc_id, meta in zip(got.get("ids") or [], got.get("metadatas") or []):
+            snaps = _parse_tag_snapshots(dict(meta or {}))
+            if not snaps:
+                continue
+            if asset_store.migrate_tag_state(
+                    str(doc_id), snaps, str((meta or {}).get("active_tag_snapshot") or "")):
+                moved += 1
+    return moved
 
 
 def set_generation_description(doc_id: str, repo_id: str, cfg: EmbedConfig,
-                               description: str) -> bool:
-    """保存 VLM 描述并重建该 generation 的文本向量；不写聊天历史。"""
+                               description: str, *, model: str = "") -> bool:
+    """保存 VLM 描述；不写聊天历史。**主表是真源**（2026-11-17）：写进主表即成功，
+    向量侧重建是投影（描述进语义文本 ⇒ 这里重嵌入是对的）；主表没有这条才走 Chroma 旧路径。
+
+    描述版本（2026-11-18）：写值前把旧值播种进 `asset_field_state`（无版本历史且旧值
+    非空时播种为 v1），新值成为当前版；与当前生效版**同值不重复建版**。所有描述写点
+    （两段式 / VLM 单图 / 批量任务 / GBC 兜底 / TIPO）都汇聚在这里 ⇒ 版本只在这一份。
+    """
     value = (description or "").strip()
     if not value:
         return False
+    stamp = _write_description_versioned(doc_id, value, model=model)
+    if stamp is not None:
+        project_description(doc_id, repo_id, cfg, value, stamp=stamp)
+        return True
     store, meta = _find_store(doc_id, repo_id, cfg)
     if store is None or meta.get("kind") != "generation":
         return False
@@ -998,14 +1140,56 @@ def set_generation_description(doc_id: str, repo_id: str, cfg: EmbedConfig,
         prompt = legacy
     meta["prompt"] = prompt
     meta["description"] = value
-    # 语义内容＝prompt + 描述（标签不进嵌入，见 _content_for）；描述本身是语义 ⇒ 这里重嵌入是对的
     store.update_document(doc_id, Document(page_content=_content_for(meta), metadata=meta))
-    # P1 主表对账：描述同步（FTS 索引由触发器重建）
-    try:
-        asset_store.sync_description(doc_id, value)
-    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 主表同步失败不阻断向量写
-        _log.warning("主表描述同步失败 id=%s: %s", doc_id, exc)
     return True
+
+
+def _write_description_versioned(doc_id: str, value: str, *, model: str = "") -> int | None:
+    """描述版本化写：播种旧值 + 追加新值为当前版，写 assets.description 同事务；
+    返回版本戳（供向量投影条件盖）。资产行不存在返回 None（调用方走 Chroma 旧路径）。
+
+    「同值不重复建版」对齐用户直觉：重跑产出同一段文段（例如 TIPO 对同一标签集）
+    时版本列表不该原地翻倍。
+    """
+    state = asset_store.field_state(doc_id, "description")
+    if state is None:
+        return None   # 资产行不存在 ⇒ 主表路径不适用（调用方走 Chroma 旧路径）
+    if not state["snapshots"]:
+        # 功能上线前的存量描述播种为 v1，否则它会被这次写入永久顶掉
+        legacy = str((asset_store.get_row(doc_id) or {}).get("description") or "")
+        if legacy and legacy != value:
+            state, _ = asset_store.field_snapshot_append(state, legacy, label="既有描述")
+    elif asset_store.field_active_value(state) == value:
+        return asset_store.sync_description(doc_id, value)   # 同值：只抬戳刷新投影
+    state, _ = asset_store.field_snapshot_append(state, value, model=model)
+    return asset_store.write_field_state(doc_id, "description", state, description=value)
+
+
+def project_description(doc_id: str, repo_id: str, cfg: EmbedConfig, value: str,
+                        *, stamp: int = 0) -> None:
+    """描述 → 向量重建（尽力而为；公开入口：描述版本切换后的值侧投影也走这里）。向量还没有这条 / 嵌入不可用 ⇒ 置 indexed_at=0
+    交语义索引队列补，绝不把「主表已保存」报成失败。
+
+    stamp＝sync_description 抬完戳的行版本：盖戳条件写——投影窗口内行再被覆盖导入/
+    复活 ⇒ 盖不上、留 0，下一轮按主表新内容重嵌（不把旧向量钉成「已索引」）。
+    """
+    try:
+        store, meta = _find_store(doc_id, repo_id, cfg)
+        if store is None or meta.get("kind") != "generation":
+            asset_store.mark_unindexed([doc_id])
+            return
+        got = store.get(ids=[doc_id])
+        legacy = (got.get("documents") or [""])[0] or ""
+        prompt = str(meta.get("prompt") or "")
+        if not prompt and legacy != "生成图片":
+            prompt = legacy
+        meta["prompt"] = prompt
+        meta["description"] = value
+        store.update_document(doc_id, Document(page_content=_content_for(meta), metadata=meta))
+        asset_store.mark_indexed([(doc_id, stamp)])
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 投影失败不影响主表已落库的描述
+        _log.warning("描述向量投影失败 id=%s（主表已落库，转索引队列补）: %s", doc_id, exc)
+        asset_store.mark_unindexed([doc_id])
 
 
 def _find_store(doc_id: str, repo_id: str, cfg: EmbedConfig):
@@ -1024,18 +1208,29 @@ def _find_store(doc_id: str, repo_id: str, cfg: EmbedConfig):
 
 
 def _remove_local_image(image_url: str) -> None:
-    """若 image_url 指向本机留存原图（local-view?path=...），删除该文件。其它地址忽略。"""
+    """若 image_url 指向本机留存原图（local-view?path=...），删除该文件。其它地址忽略。
+
+    2026-11-18 收口（审计 P2-1）：image_url 是客户端可控字段，旧版对任意绝对路径
+    直接 unlink（任意文件删除原语）。现在只删「配置作品根之下 + 媒体扩展名」的文件；
+    生成媒体本就落 `<作品根>/<repo>/pictures|videos|audios`，合法删除不受影响。
+    """
     if not image_url or "local-view" not in image_url:
         return
     try:
         from urllib.parse import urlparse, parse_qs, unquote
+
+        from app.services import repo_meta, url_guard
         q = parse_qs(urlparse(image_url).query)
         path = (q.get("path") or [""])[0]
         if not path:
             return
         p = Path(unquote(path))
-        if p.is_file():
-            p.unlink()
+        if not p.is_file():
+            return
+        if not repo_meta.within_works_root(str(p)) or not url_guard.is_media_file(str(p)):
+            _log.warning("拒绝删除作品根之外或非媒体的文件（条目照常删除）: %s", p)
+            return
+        p.unlink()
         thumbnail_store.remove_thumb(p)  # 顺手清派生缩略图（防 .thumbs/ 留孤儿）
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 删原图失败不阻断条目删除，但磁盘残留孤儿图
         _log.warning("删除本机留存原图失败（条目照常删除，但磁盘残留孤儿文件）: %s", exc)
@@ -1202,6 +1397,121 @@ def list_generations_multi(repo_ids: list[str], cfg: EmbedConfig, *, limit: int 
     return out[:limit] if limit > 0 else out
 
 
+def stale_media_path(image_url: str) -> Path | None:
+    """记录路径已失效、但真实文件在类型子目录里 ⇒ 返回真实路径，否则 None。
+
+    2026-11-29（用户报障「资产库导入的内容在生成内容首页都是裂图，但进入对应组正常，
+    点清理裂图没反应」）：历史记录的 `image_url` 少了一层媒体类型目录（写成
+    `<repo>/<作品>/<name>.png`，真实文件在 `<repo>/<作品>/pictures/<name>.png`）。
+    这类记录会**两头不一致**：
+    - `local_path_of()` 带回退 ⇒ 判定「文件还在」⇒ `prune_missing_generations` 一条不删
+      （用户看到的「清理没反应」）；
+    - `local-view` 端点按记录里的原路径直读 ⇒ 文件不存在 ⇒ 404 ⇒ 前端永远裂图。
+
+    本函数是「治本」判据：调用方据此把记录**就地校正到真实路径**，让两端重新对齐。
+    只认单层类型目录回退（pictures/videos/audios），不做模糊匹配、不跨目录搜索，
+    因此不会把「真丢了」误判成「路径写歪了」。
+    """
+    if not image_url or "local-view" not in image_url:
+        return None
+    try:
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        raw = (parse_qs(urlparse(image_url).query).get("path") or [""])[0]
+        if not raw:
+            return None
+        p = Path(unquote(raw))
+        if p.is_file():
+            return None          # 原路径就直接可用 ⇒ 无需校正
+        for sub in ("pictures", "videos", "audios"):
+            alt = p.parent / sub / p.name
+            if p.parent.is_dir() and alt.is_file():
+                return alt
+        return None
+    except Exception as exc:  # noqa: BLE001 - 解析失败只影响自愈机会，不影响读路径
+        _log.debug("陈旧媒体路径解析失败: %s", exc)
+        return None
+
+
+def repair_stale_media_paths(repo_ids: list[str] | None, cfg: EmbedConfig,
+                             *, dry_run: bool = False) -> dict:
+    """把「少一层 media 类型目录」的历史记录校正到真实文件路径（治本，2026-11-29）。
+
+    背景与判据见 `stale_media_path`。此前这类记录会两头不一致：清理判定「文件还在」
+    一条不删（用户看到「点清理裂图没反应」），而 `local-view` 按原路径直读 404
+    （用户看到「首页全是裂图」）。这里把记录改对，两端同时恢复。
+
+    只动主表路径字段 + 按新 URL 重嵌向量；**不删文件、不进回收站、不动提示词/标签**。
+    `dry_run=True` 只判定不落库，供前端先给用户看会改哪些。
+
+    返回 {scanned, repaired, skipped, items:[{id, old_path, new_path}]}；
+    `skipped` = 新路径已被另一条记录占用（不制造重复记录）。
+    """
+    from app.services import asset_store
+
+    rows = asset_store.iter_export_rows()
+    if repo_ids:
+        keep = set(repo_ids)
+        rows = [r for r in rows if str(r.get("repo_id") or "") in keep]
+    scanned = repaired = skipped = 0
+    items: list[dict] = []
+    for row in rows:
+        image_url = str(row.get("image_url") or "")
+        real = stale_media_path(image_url)
+        if real is None:
+            continue
+        scanned += 1
+        new_url = view_urls.local_view(str(real))
+        new_thumb = thumbnail_store.thumb_url_for(new_url) or ""
+        entry: dict = {
+            "id": str(row.get("id") or ""),
+            "old_path": image_url,
+            "new_path": new_url,
+        }
+        if dry_run:
+            items.append(entry)
+            repaired += 1
+            continue
+        repo_id = str(row.get("repo_id") or "")
+        new_id = asset_store.repair_media_path(str(row.get("id") or ""), new_url, new_thumb)
+        if not new_id:
+            skipped += 1
+            entry["skipped"] = True
+            items.append(entry)
+            continue
+        # 向量库：旧 doc 按旧 URL 定位删掉，再按新 URL 重嵌（保持检索不丢这张图）
+        old_doc = str(row.get("id") or "")
+        try:
+            store = _store(_repo_collection(repo_id), cfg)
+            if new_id != old_doc:
+                try:
+                    store.delete(ids=[old_doc])
+                except Exception as exc:  # noqa: BLE001 - 旧向量删不掉不阻断主表修正
+                    _log.debug("旧向量删除失败 id=%s: %s", old_doc, exc)
+            tags = ",".join(str(t) for t in (row.get("tags") or []) if str(t).strip())
+            index_generation(
+                repo_id, cfg,
+                prompt=str(row.get("prompt") or ""),
+                tags=tags,
+                image_url=new_url,
+                created_at=int(row.get("created_at") or 0),
+                description=str(row.get("description") or ""),
+                template_name=str(row.get("template_name") or ""),
+                model_name=str(row.get("model_name") or ""),
+                lora_names=str(row.get("lora_names") or ""),
+                media_type=str(row.get("media_type") or "image"),
+                source=str(row.get("source") or ""),
+                source_url=str(row.get("source_url") or ""),
+                source_meta=str(row.get("source_meta") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - 重嵌失败留痕；主表已修正，读图已恢复
+            _log.warning("路径修正后重嵌失败 repo=%s id=%s: %s", repo_id, new_id, exc)
+        repaired += 1
+        entry["new_id"] = new_id
+        items.append(entry)
+    return {"scanned": scanned, "repaired": repaired, "skipped": skipped, "items": items}
+
+
 def _local_image_confirmlably_gone(p: Path) -> bool:
     """本机留存图「确实没了」的**可判定**版本（防误删 ⑥，2026-11-05）。
 
@@ -1219,14 +1529,35 @@ def prune_missing_generations(repo_id: str, cfg: EmbedConfig) -> int:
     只删确实缺失的：local-view 条目按磁盘文件存在性判定，且**所在夹整体不可达时判不了⇒保留**
     （第 6 刀：离线盘不是僵尸盘）；legacy remote-view 直链
     向 ComfyUI 探测，仅在其明确 404 时删。外部 URL 图与 ComfyUI 未起/探测异常
-    （无法判定存在性）一律保留，防止误删真源。"""
+    （无法判定存在性）一律保留，防止误删真源。
+
+    2026-11-29 补：**无图记录**（`image_url` 为空串）一并清理。这类记录文件从未存在过
+    （出图失败/中断但记录已写），此前被「判不了⇒保留」兜住 ⇒ 列表永久裂图、清理永远报 0。
+    空地址不指向任何磁盘位置，无「离线盘误删」风险，故可直接删。
+    """
     store = _store(_repo_collection(repo_id), cfg)
     removed = 0
     unreachable = 0
+    no_url = 0
     for d in _dump(_repo_collection(repo_id), cfg):
         if d.get("kind") != "generation":
             continue
         image_url = (d.get("image_url") or "").strip()
+        # 2026-11-29（用户实锤「点清理裂图没反应，作品甲 SAVE04 满屏破图」）：
+        # **无图记录**——image_url 为空串。这类记录文件从未存在过（出图失败/中断但记录已写），
+        # 此前会一路走到 _probe_external_image("") ⇒ unreachable ⇒「判不了就保留」，
+        # 于是永久裂图、且清理永远报 0 条。它对用户毫无价值：没有地址就没有图，
+        # 只剩提示词占着列表、污染标签统计与语义搜索。
+        # 判定安全：空地址不可能「指向某个暂时离线的盘」，不存在误删真源的风险。
+        if not image_url:
+            no_url += 1
+            try:
+                store.delete(ids=[d["id"]])
+                _asset_db_delete([d["id"]])
+                removed += 1
+            except Exception as exc:  # noqa: BLE001 - 删不掉留痕，下一轮清理再试
+                _log.warning("无图记录清理失败 id=%s: %s", d.get("id"), exc)
+            continue
         missing = False
         p = local_path_of(image_url)
         if p is not None:
@@ -1255,6 +1586,8 @@ def prune_missing_generations(repo_id: str, cfg: EmbedConfig) -> int:
             removed += 1
         except Exception as exc:  # noqa: BLE001 - 失效清理失败留痕：幽灵条目会残留
             _log.warning("失效生成图清理失败 id=%s: %s", d.get("id"), exc)
+    if no_url:
+        _log.info("失效清理：repo=%s 清掉 %d 条无图记录（image_url 为空）", repo_id, no_url)
     if unreachable:
         _log.warning(
             "失效清理：repo=%s 有 %d 条本机留存图**所在目录整体不可达**"

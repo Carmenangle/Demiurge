@@ -7,8 +7,10 @@ import {
   resolveIllustrationActors, resolveVideoMode, resolveVideoTemplateChoice, resolveVideoDuration,
   resolveBaseImageSource, imagePixelSizeFromBlob, alignSizeForVideoNode,
   planFirstlastFrameTasks, firstlastFrameValues, firstlastSlotLayout, transitionVideoValues,
-  planFirstlastReferenceImages,
+  planFirstlastReferenceImages, planShotReferenceImages, planShotImageReferenceInputs,
+  trimShotRoleReferencePrompt,
   firstParagraphEnd, lastParagraphEnd, firstlastMainOffset,
+  resolveComfyGates,
 } from "./illustrationMedia";
 
 const legacyBindings = {
@@ -192,6 +194,47 @@ describe("illustration LoRA modes", () => {
     const media = illustrationWorkflowMedia(config, ["甲"], ["白露谷"]);
     expect(illustrationLoraConfigurationError(config, media)).toContain("默认风格 LoRA");
   });
+
+  it("多 LoRA 按顺序加载整组风格 LoRA（停用行跳过），再叠加角色", () => {
+    const config = {
+      ...preset,
+      loraMode: "multi" as const,
+      styleLoras: [
+        { name: "s1.safetensors", weight: 0.4 },
+        { name: "off.safetensors", weight: 0.5, enabled: false },
+        { name: "s3.safetensors", weight: 0.6 },
+      ],
+    };
+    expect(illustrationWorkflowMedia(config, ["甲"], ["甲"]).loras).toEqual([
+      { name: "s1.safetensors", weight: 0.4, character: false },
+      { name: "s3.safetensors", weight: 0.6, character: false },
+      { name: "a.safetensors", weight: 0.9, character: true },
+    ]);
+  });
+
+  it("单 LoRA 角色全部未命中时用整组风格 LoRA 兜底", () => {
+    const config = {
+      ...preset,
+      loraMode: "single" as const,
+      styleLoras: [
+        { name: "s1.safetensors", weight: 0.4 },
+        { name: "s2.safetensors", weight: 0.5 },
+      ],
+    };
+    expect(illustrationWorkflowMedia(config, ["丙"], ["丙"]).loras).toEqual([
+      { name: "s1.safetensors", weight: 0.4, character: false },
+      { name: "s2.safetensors", weight: 0.5, character: false },
+    ]);
+  });
+
+  it("显式清空的风格组不回落旧 styleLora（用户主动清空）", () => {
+    const config = {
+      ...preset, loraMode: "multi" as const, styleLoras: [],
+    };
+    const media = illustrationWorkflowMedia(config, ["甲"], ["甲"]);
+    expect(media.loras).toEqual([{ name: "a.safetensors", weight: 0.9, character: true }]);
+    expect(illustrationLoraConfigurationError(config, media)).toContain("默认风格 LoRA");
+  });
 });
 
 describe("生图方式（文生图 / 图生图，2026-11-08）", () => {
@@ -215,6 +258,15 @@ describe("生图方式（文生图 / 图生图，2026-11-08）", () => {
     expect(illustrationWorkflowMedia(text2img, ["甲"], ["甲"])).toMatchObject({
       loras: [{ name: "a.safetensors", weight: 0.9, character: true }],
       baseImage: "",
+    });
+  });
+
+  it("文生图请求可仅为 cloud 分镜视频保留角色身份底图", () => {
+    expect(illustrationRequestMedia(
+      { ...preset, imageMode: "text2img" as const }, ["甲"],
+      { includeCharacterIdentity: true },
+    )).toMatchObject({
+      characterBaseImages: { 甲: "a.png" }, styleBaseImage: "",
     });
   });
 
@@ -365,6 +417,88 @@ describe("planFirstlastReferenceImages（参考图顺序与缺图清单）", () 
     });
     expect(plan.refs).toEqual([{ name: "甲", source: "D:/out/甲.png" }]);
     expect(plan.missing).toEqual([]);
+  });
+});
+
+describe("planShotImageReferenceInputs（T175 图片阶段）", () => {
+  it("base_image 模板：场景图作底图，角色状态图作参考", () => {
+    expect(planShotImageReferenceInputs("scene.png", ["a.png", "b.png"], true)).toEqual({
+      baseImage: "scene.png", referenceImages: ["a.png", "b.png"],
+    });
+  });
+
+  it("reference-only 模板：场景图在前、角色状态图在后，不占 base_image", () => {
+    expect(planShotImageReferenceInputs("scene.png", ["a.png", "b.png"], false)).toEqual({
+      baseImage: "", referenceImages: ["scene.png", "a.png", "b.png"],
+    });
+  });
+});
+
+describe("planShotReferenceImages（T175 单图分镜视频）", () => {
+  it("图片1由本镜分镜图占用，角色底图从图片2连续编号", () => {
+    expect(planShotReferenceImages([
+      { name: "甲", image_index: 2, base_image: "a.png" },
+      { name: "乙", image_index: 3, base_image: "b.png" },
+    ])).toEqual({
+      refs: [
+        { name: "甲", image_index: 2, source: "a.png" },
+        { name: "乙", image_index: 3, source: "b.png" },
+      ],
+      missing: [],
+    });
+  });
+
+  it("共享底图复用同一编号，不挤占后续角色位", () => {
+    expect(planShotReferenceImages([
+      { name: "甲", image_index: 2, base_image: "shared.png", shared: true },
+      { name: "乙", image_index: 2, base_image: "shared.png", shared: true },
+      { name: "丙", image_index: 3, base_image: "c.png" },
+    ])).toEqual({
+      refs: [
+        { name: "甲", image_index: 2, source: "shared.png" },
+        { name: "丙", image_index: 3, source: "c.png" },
+      ],
+      missing: [],
+    });
+  });
+
+  it("编号断口或底图缺失时从失败处截断，后续图片不前移", () => {
+    expect(planShotReferenceImages([
+      { name: "甲", image_index: 2, base_image: "a.png" },
+      { name: "乙", image_index: 4, base_image: "b.png" },
+      { name: "丙", image_index: 3, base_image: "c.png" },
+    ])).toEqual({ refs: [{ name: "甲", image_index: 2, source: "a.png" }], missing: ["乙"] });
+    expect(planShotReferenceImages([
+      { name: "甲", image_index: 2, base_image: "a.png" },
+      { name: "乙", image_index: 3, base_image: "", has_base_image: false },
+      { name: "丙", image_index: 4, base_image: "c.png" },
+    ])).toEqual({ refs: [{ name: "甲", image_index: 2, source: "a.png" }], missing: ["乙"] });
+  });
+});
+
+describe("trimShotRoleReferencePrompt（T175 上传截断一致性）", () => {
+  const prompt = [
+    "镜头缓慢推进。",
+    "视频角色参考：图片2=甲 的角色参考图；图片3=乙 的角色参考图；图片4=丙 的角色参考图",
+    "只按角色参考图锁定外貌。",
+  ].join("\n");
+
+  it("全部角色上传成功时逐字节保留提示词", () => {
+    expect(trimShotRoleReferencePrompt(prompt, [2, 3, 4])).toBe(prompt);
+  });
+
+  it("中间上传失败时删除失败位及后续角色声明", () => {
+    const trimmed = trimShotRoleReferencePrompt(prompt, [2]);
+    expect(trimmed).toContain("图片2=甲");
+    expect(trimmed).not.toContain("图片3=乙");
+    expect(trimmed).not.toContain("图片4=丙");
+  });
+
+  it("当前镜图也上传失败时移除整段和空图外貌声明", () => {
+    const trimmed = trimShotRoleReferencePrompt(prompt, []);
+    expect(trimmed).not.toContain("视频角色参考：");
+    expect(trimmed).not.toContain("只按角色参考图锁定外貌");
+    expect(trimmed).toContain("镜头缓慢推进。");
   });
 });
 
@@ -732,5 +866,57 @@ describe("模板能力分组与逐镜自动选择（2026-11-12）", () => {
     expect(resolveVideoTemplateId({
       videoTemplateId: "v-legacy", firstlast: false,
     }, undefined)).toEqual({ id: "v-legacy", mode: "image2video", fallback: true });
+  });
+});
+
+// 第 134 刀：三条异步媒体链的编译闸从视图下沉到本模块（视图只消费，不自己拼布尔）。
+// 🔴 真实失败路径：把槽级开关 AND 进 comfyIllustrate/comfyVideo ⇒ 后端不编译分镜序列
+//    ⇒ 全局模式整条 37 镜序列消失、退化成聊天单图。只有 audio 能这样闸。
+describe("媒体链编译闸 resolveComfyGates（第 134 刀）", () => {
+  const preset = {
+    templateId: "t-img", enableAudio: true, audioTemplateId: "t-audio",
+    videoTemplateId: "t-vid",
+  };
+
+  it("缺省（无槽级开关）⇒ 三闸与旧口径逐字一致", () => {
+    expect(resolveComfyGates(true, preset)).toEqual({
+      comfyIllustrate: true, comfyAudio: true, comfyVideo: true, videoTemplateId: "t-vid",
+    });
+    expect(resolveComfyGates(true, { ...preset, slotTemplates: {} })).toEqual({
+      comfyIllustrate: true, comfyAudio: true, comfyVideo: true, videoTemplateId: "t-vid",
+    });
+  });
+
+  it("audio 槽关闭 ⇒ 只闸音频（后端零 LLM 跳过并留痕）", () => {
+    expect(resolveComfyGates(true, { ...preset, slotTemplates: { audio: false } })).toEqual({
+      comfyIllustrate: true, comfyAudio: false, comfyVideo: true, videoTemplateId: "t-vid",
+    });
+  });
+
+  it("图片/视频槽关闭 ⇒ 编译闸不动（通道由后端逐镜标记，前端提交出口分流）", () => {
+    for (const slot of ["text2img", "img2img", "inpaint", "reference", "video"]) {
+      expect(resolveComfyGates(true, { ...preset, slotTemplates: { [slot]: false } }), slot)
+        .toEqual({
+          comfyIllustrate: true, comfyAudio: true, comfyVideo: true, videoTemplateId: "t-vid",
+        });
+    }
+  });
+
+  it("剧情自动生成总开关关闭 ⇒ 三闸全灭（零 token）", () => {
+    expect(resolveComfyGates(false, preset)).toEqual({
+      comfyIllustrate: false, comfyAudio: false, comfyVideo: false, videoTemplateId: "t-vid",
+    });
+  });
+
+  it("未配模板 ⇒ 对应闸灭；只有图片模板时视频闸也灭", () => {
+    expect(resolveComfyGates(true, undefined)).toEqual({
+      comfyIllustrate: false, comfyAudio: false, comfyVideo: false, videoTemplateId: "",
+    });
+    expect(resolveComfyGates(true, { templateId: "t-img" })).toEqual({
+      comfyIllustrate: true, comfyAudio: false, comfyVideo: false, videoTemplateId: "",
+    });
+    // 旧预设只有 imageTemplates 分槽也算已配图（2026-11-12 口径不变）
+    expect(resolveComfyGates(true, { templateId: "", imageTemplates: { img2img: "t-i2i" } })
+      .comfyIllustrate).toBe(true);
   });
 });

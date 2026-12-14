@@ -15,6 +15,11 @@ class WorkflowPortPlanResponseError(RuntimeError):
     pass
 
 
+# force 模式下「模型返回空 ops」的重试次数。
+# 实测空结果约 1/3 概率（模型偶发判成"不是编排"），重试 2 次后失败率降到约 1/27。
+_EMPTY_PLAN_RETRIES = 2
+
+
 _PORTS_SYSTEM = (
     "你是 ComfyUI 工作流输入/输出口编排助手。用户选定了若干节点，下面给出这些节点的结构：\n"
     "- inputs：左侧输入口（含 name/type/是否已连线 connected/连线来源 source_type/上游源节点 id source_node_id）\n"
@@ -59,8 +64,15 @@ _PORTS_SYSTEM = (
     "- 用户没提到的口不要乱填。提示词风格按下面的模型提示。\n"
     "★意图判定：先判断用户这句话到底是不是想【编排/修改这个工作流的输入输出口】。\n"
     "  是编排（如「把提示词改成…」「用图1替换输入图」「seed 改成 5」「这个口接我的图」）→ is_orchestration=true，正常出 ops。\n"
-    "  不是编排、只是普通绘画问答/让你润色或翻译提示词文本/闲聊（如「帮我把这串提示词精练成中文」「这画风怎么形容」）\n"
-    "  → is_orchestration=false，ops 留空，summary 留空。这类交给对话模型处理，不要硬编排。\n"
+    "  ★关键分界：看结果【要不要写进节点】，而不是看话语里有没有「翻译/润色/编写」这类词。\n"
+    "    · 用户描述画面内容/风格，并要求「写进提示词」「改成…」「提交」「写成 XX 结构」、\n"
+    "      或只是丢一段中文场景描述过来（上下文明显在改这张工作流的提示词）\n"
+    "      ⇒ 这是编排：翻译/扩写只是你产出 value 的手段，最终**必须出 set_widget op**，"
+    "把英文提示词写进对应节点。\n"
+    "    · 用户只是问句/要一段文本本身（「帮我把这串提示词精练成中文」「这画风怎么形容」），"
+    "没有表达要改这张工作流的意图\n"
+    "      ⇒ is_orchestration=false，ops 留空，summary 留空，交给对话模型处理。\n"
+    "  多口一起改也要一次出全（如同时改提示词 + 分辨率 → 同一轮输出多条 op）。\n"
     "只输出一个 JSON 对象，不要解释、不要代码块标记，格式：\n"
     '{"is_orchestration":true,"summary":"一句话说明你做了什么（中文，逐口说明）","ops":['
     '{"node_id":"节点id","input":"输入口或widget名","output":"输出口名(replace_output时)",'
@@ -88,10 +100,49 @@ def plan(
         f"本轮用户提供的图片数量：{image_count}（按顺序记为图1、图2…）\n"
         f"选中节点的输入口结构（JSON）：\n{json.dumps(node_schema, ensure_ascii=False)}"
     )
-    raw = chat_fn(base_url, api_key, model, system, user, temperature=0.3, proxy=proxy)
-    result = parse_plan_json(raw)
+
+    # 🔴 空计划必须重试（2026-11-30 实锤）。
+    #
+    # 真机复现：同一份需求连跑 3 次，2 次得到正确 op、1 次得到
+    # `{"is_orchestration":false,"summary":"","ops":[]}` —— 模型**偶发误判**
+    # 「这句不是编排」。而 force 分支会把 is_orchestration 强改成 true，
+    # 空 ops 就原样传到前端，变成那句误导的「规划没有生成可应用的节点参数」。
+    #
+    # 用户点了「AI 编排」/发了 /a 就是明确要编排，此时空结果属于**不确定**，
+    # 应当重试而不是直接失败。非 force（意图判定）不重试：那次就是要拿模型判断，
+    # 判成「不是编排」是有效结论，重试反而会把它掰成编排。
+    attempts = _EMPTY_PLAN_RETRIES + 1 if force else 1
+    result: dict[str, object] | None = None
+    last_raw = ""
+    for attempt in range(attempts):
+        # 重试时略微提高温度，避免同一条贪心路径反复给同一个空结果。
+        temperature = 0.3 if attempt == 0 else 0.5
+        raw = chat_fn(
+            base_url, api_key, model, system, user,
+            temperature=temperature, proxy=proxy,
+        )
+        last_raw = raw
+        parsed = parse_plan_json(raw)
+        if parsed is None:
+            # 解析失败（截断/非 JSON）也值得再试一次；最后一次才抛可读错误。
+            if attempt == attempts - 1:
+                raise WorkflowPortPlanResponseError(
+                    f"AI 未返回可解析的计划：{raw[:200]}")
+            continue
+        result = parsed
+        if not force:
+            break
+        # force 下只接受「有实际 ops」的结果；空计划继续重试。
+        if (result.get("ops") or []):
+            break
+        logger.info(
+            "编排返回空 ops（第 %d/%d 次），重试：is_orchestration=%s summary=%r",
+            attempt + 1, attempts,
+            result.get("is_orchestration"), str(result.get("summary") or "")[:80],
+        )
+
     if result is None:
-        raise WorkflowPortPlanResponseError(f"AI 未返回可解析的计划：{raw[:200]}")
+        raise WorkflowPortPlanResponseError(f"AI 未返回可解析的计划：{last_raw[:200]}")
     if force:
         result["is_orchestration"] = True
     _validate_models(result, node_schema)

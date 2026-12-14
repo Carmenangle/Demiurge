@@ -28,11 +28,15 @@ describe("ComfyUI node selection exposure", () => {
     ]);
   });
 
-  it("replaces saved semantic aliases with the original node field defaults", () => {
+  it("重选节点刷新 label/control/default，但保留用户语义与绑定（第 139 刀）", () => {
     const result = replaceWorkflowNodeExposure([
       {
         node_id: "40", field: "strength_model", label: "LoRA 权重", control: "number",
-        semantic: "lora_weight", default: 1,
+        semantic: "lora_weight", binding: "lora_weight", default: 1,
+      },
+      {
+        node_id: "40", field: "lora_name", label: "风格 LoRA", control: "text",
+        semantic: "prompt", binding: "prompt", default: "style.safetensors",
       },
       {
         node_id: "39", field: "text", label: "提示词", control: "textarea",
@@ -49,12 +53,41 @@ describe("ComfyUI node selection exposure", () => {
       ],
     });
 
-    expect(result).toContainEqual({
-      node_id: "40", field: "strength_model", label: "strength_model", control: "number",
-      semantic: "strength_model", binding: "lora_weight", default: 0.7,
-    });
-    expect(result).not.toContainEqual(expect.objectContaining({ semantic: "lora_weight" }));
+    // 语义/绑定是用户决定 ⇒ 保留（第 139 刀：画布重载不再静默重置提示词绑定）
+    expect(result).toContainEqual(expect.objectContaining({
+      node_id: "40", field: "lora_name", semantic: "prompt", binding: "prompt",
+    }));
+    expect(result).toContainEqual(expect.objectContaining({
+      node_id: "40", field: "strength_model", semantic: "lora_weight", binding: "lora_weight",
+      label: "LoRA 权重",
+    }));
+    // default（节点定义侧）照常刷新为原节点现值
+    expect(result).toContainEqual(expect.objectContaining({
+      node_id: "40", field: "strength_model", default: 0.7,
+    }));
+    // 未重选的节点不受影响
     expect(result).toContainEqual(expect.objectContaining({ node_id: "39", semantic: "prompt" }));
+  });
+
+  it("节点定义里消失的字段不复活，新字段按推断默认（第 139 刀）", () => {
+    const result = replaceWorkflowNodeExposure([
+      {
+        node_id: "41", field: "old_widget", label: "旧字段", control: "text",
+        semantic: "prompt", binding: "prompt", default: "x",
+      },
+    ], {
+      id: "41",
+      class_type: "PrimitiveStringMultiline",
+      title: "文本",
+      bypassed: false,
+      fields: [
+        { name: "value", value: "hello", linked: false, required: true },
+      ],
+    });
+    expect(result.some((f) => f.field === "old_widget")).toBe(false);
+    expect(result).toContainEqual(expect.objectContaining({
+      node_id: "41", field: "value", semantic: "value",
+    }));
   });
 
   it("LoadAudio 节点暴露识别参考音轨绑定（voice_reference）", () => {

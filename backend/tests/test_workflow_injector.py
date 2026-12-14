@@ -403,6 +403,29 @@ def test_没有标注时锚点落到模型链末端的rgthree节点():
     assert workflow_injector.pick_lora_anchor(api, []) == "1446"
 
 
+def test_替换只动锚点组节点_其余组节点原样保留():
+    """多个动态槽组节点串联时，只替换链末端那一个；上游组节点是模板能力，不删不关。"""
+    upstream_slot = {"on": True, "lora": "up.safetensors", "strength": 1, "strengthTwo": None}
+    api = {
+        "1504": {"class_type": "Power Lora Loader (rgthree)", "inputs": {
+            "model": ["1", 0], "lora_1": dict(upstream_slot),
+        }},
+        "1446": {"class_type": "Power Lora Loader (rgthree)", "inputs": {"model": ["1504", 0]}},
+        "30": {"class_type": "KSampler", "inputs": {"model": ["1446", 0]}},
+    }
+
+    anchor = workflow_injector.pick_lora_anchor(api, [])
+    assert anchor == "1446"
+    assert workflow_injector.inject_lora_stack(
+        api, anchor, [{"name": "role.safetensors", "weight": 0.9}],
+    ) is True
+
+    assert api["1446"]["inputs"]["lora_1"]["lora"] == "role.safetensors"
+    assert api["1504"]["inputs"]["lora_1"] == upstream_slot
+    # 组节点分支不重接下游：锚点本来就是链尾
+    assert api["30"]["inputs"]["model"] == ["1446", 0]
+
+
 def test_模板标注的锚点优先于自动发现():
     api = {
         "20": {"class_type": "LoraLoaderModelOnly", "inputs": {}},

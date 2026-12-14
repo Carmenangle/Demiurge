@@ -585,11 +585,13 @@ describe("useSessionPersist 源码形态锁", () => {
       "    const tid = threadId;",
       "    const original = messages;",
       "    snapTimer.current = setTimeout(async () => {",
-      "      if (bgRunningRef.current || streamingId || regeneratingIds.size > 0) return;",
+      // 2026-11-30：两道闸都改成「图变更时放行」（AI 编排写入不能被后台出图挡掉）。
+      "      const graphDirty = workflowsGraphChanged(original, persistedGraphRef.current);",
+      "      if (!graphDirty && (bgRunningRef.current || streamingId || regeneratingIds.size > 0)) return;",
       "      if (!canCommitSnapshot(",
       "      // 流式正文或重生成尚未终态时不能创建世界状态快照，否则会把半截正文与未完成写回固化。",
       "      const full = await slimSnapshot(original);",
-      "      if (agentBusyRef.current || bgRunningRef.current || !canCommitSnapshot(",
+      "      if (agentBusyRef.current || (!graphDirty && bgRunningRef.current) || !canCommitSnapshot(",
       "        localStorage.setItem(chatKey, JSON.stringify(slim));",
       "      saveSnapshot(tid, full).then(() => {",
       "        if (settings.outputDir && repo?.id && turn > scenarioSnapshotTurnRef.current) {",
@@ -650,4 +652,72 @@ afterEach(async () => {
   await teardownAll();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+// ---------------------------------------------------------------------------
+// 图变更不被「后台任务在跑」挡掉（2026-11-30 用户实锤 Bug A）
+//
+// 现场：生成的图还在跑（bgRunningRef=true），此时点「应用到画布」改了 168.value，
+// 快照被整条跳过 ⇒ 新图只活在内存里，刷新/替换后从快照读回**旧图**，
+// 表现就是「明明写进去了，出图还是原提示词」。
+// ---------------------------------------------------------------------------
+
+describe("工作流图变更必须落库", () => {
+  it("★ 后台有任务在跑时，改了 capturedGraph 仍然要存快照", async () => {
+    const { deps, ...rest } = makeDeps();
+    const host = await mount(deps);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+    H.saved = [];                    // 清掉挂载时那次
+    // 后台出图中
+    const running = { ...deps, bgRunningRef: { current: true } as MutableRefObject<boolean> };
+    const before = rest.messages;
+    const next = before.map((m) => m.id === "w1" ? m : m);
+    // 追加一张工作流卡并改图
+    const card = workflowMsg("w1");
+    const withCard = [...before, card];
+    running.messagesRef.current = withCard;
+    await host.rerender({
+      ...running,
+      messages: withCard,
+      messagesRef: { current: withCard } as MutableRefObject<ChatMessage[]>,
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+
+    // 首次落库（建立基线）
+    const baseline = H.saved.length;
+
+    // 改图：168.value 换成新值（模拟 AI 编排写入）
+    const edited = withCard.map((m) => m.id === "w1"
+      ? ({ ...m, workflow: { ...m.workflow!, capturedGraph: { "168": { inputs: { value: "NEW" } } } } } as ChatMessage)
+      : m);
+    await host.rerender({
+      ...running,
+      messages: edited,
+      messagesRef: { current: edited } as MutableRefObject<ChatMessage[]>,
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+
+    expect(H.saved.length).toBeGreaterThan(baseline);
+    const last = H.saved[H.saved.length - 1] as ChatMessage[];
+    const saved = last.find((m) => m.id === "w1");
+    expect((saved?.workflow?.capturedGraph as any)?.["168"]?.inputs?.value).toBe("NEW");
+  });
+
+  it("★ 对照：没改图时，后台在跑仍然跳过快照（护栏没被拆掉）", async () => {
+    const { deps } = makeDeps();
+    const host = await mount(deps);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+    H.saved = [];
+
+    const running = { ...deps, bgRunningRef: { current: true } as MutableRefObject<boolean> };
+    const withBot = [...deps.messages, botMsg("b9", "more")];
+    await host.rerender({
+      ...running,
+      messages: withBot,
+      messagesRef: { current: withBot } as MutableRefObject<ChatMessage[]>,
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+
+    expect(H.saved).toHaveLength(0);
+  });
 });

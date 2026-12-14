@@ -7,6 +7,8 @@ import {
   DEFAULT_QUICK_TEXT_OPTIONS, runQuickTextTool,
   type QuickTextTool, type QuickTextToolOptions,
 } from "../lib/quickTextTools";
+import type { Settings } from "../stores/settings";
+import { TranslationTool } from "./TranslationTool";
 
 const TOOLS: { key: QuickTextTool; label: string; icon: typeof Wrench }[] = [
   { key: "clean", label: "清理", icon: Eraser },
@@ -17,10 +19,13 @@ const TOOLS: { key: QuickTextTool; label: string; icon: typeof Wrench }[] = [
   { key: "convert", label: "简繁", icon: TextQuote },
 ];
 
-export function QuickToolsPanel({ onClose, onOpenFull }: {
+export function QuickToolsPanel({ onClose, onOpenFull, settings, update }: {
   onClose: () => void;
   onOpenFull: () => void;
+  settings?: Settings;
+  update?: (patch: Partial<Settings>) => void;
 }) {
+  const [mode, setMode] = useState<"text" | "translate">("text");
   const [tool, setTool] = useState<QuickTextTool>("clean");
   const [input, setInput] = useState("");
   const [options, setOptions] = useState<QuickTextToolOptions>(DEFAULT_QUICK_TEXT_OPTIONS);
@@ -49,6 +54,19 @@ export function QuickToolsPanel({ onClose, onOpenFull }: {
           <button className="icon-btn" title="关闭" onClick={onClose}><X size={18} /></button>
         </div>
       </header>
+      <div className="quick-tools-mode" role="tablist" aria-label="工具类别">
+        <button
+          type="button" role="tab" aria-selected={mode === "text"}
+          className={mode === "text" ? "active" : ""} onClick={() => setMode("text")}
+        >文本处理</button>
+        <button
+          type="button" role="tab" aria-selected={mode === "translate"}
+          className={mode === "translate" ? "active" : ""} onClick={() => setMode("translate")}
+        >翻译</button>
+      </div>
+      {mode === "translate" ? (
+        <TranslationTool settings={settings} update={update} compact />
+      ) : (<>
       <div className="quick-tools-tabs" role="tablist" aria-label="选择文本工具">
         {TOOLS.map((item) => (
           <button key={item.key} role="tab" aria-selected={tool === item.key}
@@ -75,6 +93,7 @@ export function QuickToolsPanel({ onClose, onOpenFull }: {
           <Clipboard size={14} />{copied ? "已复制" : "复制结果"}
         </button>
       </footer>
+      </>)}
     </section>
   );
 }

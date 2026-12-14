@@ -24,6 +24,40 @@ const MANUAL_THEMES: readonly ManualTheme[] = [
   "liquid-glass",
 ];
 
+// 界面语言（2026-11-29 用户定案）：简体中文为默认与文案真源，en/ja/ko 走 lib/i18n 字典，
+// 未翻译条目自动回退中文原文（中文即键）。清单单一属主在此，面板与 lib/i18n 只引用。
+export type UiLang = "zh" | "en" | "ja" | "ko";
+
+export const UI_LANGS: readonly { value: UiLang; label: string; htmlLang: string }[] = [
+  { value: "zh", label: "简体中文", htmlLang: "zh-CN" },
+  { value: "en", label: "English", htmlLang: "en" },
+  { value: "ja", label: "日本語", htmlLang: "ja" },
+  { value: "ko", label: "한국어", htmlLang: "ko" },
+];
+
+export function normalizeUiLang(value: unknown): UiLang {
+  return UI_LANGS.some((l) => l.value === value) ? (value as UiLang) : "zh";
+}
+
+// 生成语言（2026-11-29 用户定案）：生成工件（视频提示词/分镜/剧情正文指令/智能体回答）的
+// 输出语言。"follow" = 跟随界面语言；显式选择则独立。图像成稿固定英文交付（T172 合同），
+// 剧情对白引语与角色卡专名保留原文。语言码与 backend/services/translation.py 同步。
+export type GenLang = "follow" | UiLang;
+
+export const GEN_LANGS: readonly { value: GenLang; label: string }[] = [
+  { value: "follow", label: "跟随界面语言" },
+  { value: "zh", label: "简体中文" },
+  { value: "en", label: "English" },
+  { value: "ja", label: "日本語" },
+  { value: "ko", label: "한국어" },
+];
+
+export function normalizeGenLang(value: unknown): GenLang {
+  return value === "follow" || UI_LANGS.some((l) => l.value === value)
+    ? (value as GenLang)
+    : "follow";
+}
+
 // 模型来源三分（2026-10-30 用户定案）：云端 API / 本机 Ollama / 本地模型文件，三者互不混称。
 // 对话的 local = 本机 GGUF 导入 Ollama（与视觉大模型同款链路，不新增推理运行时）。
 export type ChatModelSource = "api" | "ollama" | "local";
@@ -53,6 +87,72 @@ export interface ChatModel {
   mmprojPath?: string;
   /** 导入 Ollama 后使用的模型名（source=local 时用于重导入/展示）。 */
   ollamaName?: string;
+  /**
+   * **模型目录**（2026-11-29 用户定案 A 方案）：一张卡 = 一个渠道（key+url），卡内可挂多个模型。
+   *
+   * 为什么必须有：XD Pool 这类池子同一个 `api_key`/`url` 下有十几个模型，一模型一卡会产生
+   * 一堆看不出同源关系的散卡。有了目录，卡就是「渠道」，模型是渠道内的选项。
+   *
+   * 🔴 **`modelName` 仍是"当前选中的那个"**，不是历史字段：对话链只读 `modelName`
+   * （`ChatView` 组件的三件套），所以两处必须始终一致——`normalizeChatModelCatalog()`
+   * 负责这个不变量，任何写目录的地方都要先过它。
+   */
+  models?: ChatModelEntry[];
+}
+
+/** 卡内模型目录的一项。`id` 是真实的模型名（发给上游的就是它）。 */
+export interface ChatModelEntry {
+  id: string;
+  /** 可选显示名；不填就用 id。 */
+  label?: string;
+  /**
+   * 渠道归属（M3 第二段）：同一个网关下不同渠道的模型能分组显示。
+   *
+   * 来源＝插件声明的 `channels_url` 由核心代读后摊出的「渠道 → 模型」。
+   * **仅用于展示分组**：发给上游的永远只有 `id`，不带渠道名（上游不认识它）。
+   */
+  channel?: string;
+  /**
+   * 模型类别（2026-12-01）：号池/插件下发的类别提示。
+   *
+   * 有这个字段时选择器直接标出类别，不必靠名字猜；
+   * 没有就按 `lib/modelKind` 的名字推断兜底。
+   */
+  kind?: string;
+}
+
+/**
+ * 让一张卡的「目录」与「当前选中模型」保持一致（幂等，纯函数）。
+ *
+ * 三条规则，各有真实来源：
+ * 1. 旧卡（无 `models`）⇒ 把现有 `modelName` 收成单项目录（单模型卡等价于一模型目录）；
+ * 2. 目录里没有 `modelName` 但 `modelName` 非空 ⇒ **补进目录而不是丢弃**——用户正在用的模型
+ *    不能在"拉一次模型列表"之后就凭空消失；
+ * 3. `modelName` 为空而目录非空 ⇒ 选第一个（否则卡上"有模型却不能用"）。
+ */
+export function normalizeChatModelCatalog(model: ChatModel): ChatModel {
+  const current = (model.modelName || "").trim();
+  const raw = Array.isArray(model.models) ? model.models : [];
+  const entries: ChatModelEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const id = (typeof item === "string" ? item : item?.id || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === "string" ? "" : (item?.label || "").trim();
+    // 渠道归属只用于分组展示，规范化时**保留**它（丢了就分不出组）。
+    const channel = typeof item === "string" ? "" : (item?.channel || "").trim();
+    const entry: ChatModelEntry = { id };
+    if (label) entry.label = label;
+    if (channel) entry.channel = channel;
+    entries.push(entry);
+  }
+  if (current && !seen.has(current)) {
+    entries.push({ id: current });
+    seen.add(current);
+  }
+  const modelName = current || entries[0]?.id || "";
+  return { ...model, modelName, models: entries };
 }
 
 /** 对话模型的有效来源：显式 source > ggufPath ⇒ local > Ollama 地址 ⇒ ollama > api。 */
@@ -165,6 +265,26 @@ export interface VideoModel {
   proxyMode?: ProxyMode;
 }
 
+/**
+ * 音频/音乐生成模型（2026-12-01）。
+ *
+ * 与 `VideoModel` 同构 —— 它们都是"给一段文字、产出一个媒体文件"，
+ * 配置项完全一致。单独一个类型是为了让后续给音频加专有参数
+ * （时长/音色/格式）时不必污染视频配置。
+ */
+export interface AudioModel {
+  id: string;
+  displayName?: string;
+  apiKey: string;
+  baseUrl: string;
+  modelName: string;
+  proxyMode?: ProxyMode;
+  /** 音色（部分上游支持，如 `alloy` / `nova`）。留空由上游决定。 */
+  voice?: string;
+  /** 时长上限（秒）。留空由上游决定。 */
+  maxSeconds?: number;
+}
+
 // 用户自定义的提示词风格存档：content 是整段风格模板（画风/结构/负面词，自由粘贴），
 // AI 参照其组织形态来写提示词。切换器选中时 imageStyle = "preset:<id>"。
 export interface StylePreset {
@@ -188,11 +308,35 @@ export interface CharacterLoraBinding {
   loraName?: string;    // 该角色的 LoRA 文件名（空=无角色 LoRA，回退风格 LoRA + 底图）
   loraWeight?: number;  // LoRA 权重（默认 0.8）
   baseImage?: string;   // 该角色底图（本地文件路径，走 local-view）；可选的一致性参考
+  /** 服装键 → 该服装**完整态**底图（本地路径）。2026-11-20 用户定案：
+   *  键由剧情自动归并（婚纱/常服/兔女郎…，同套只存一张），底图只存完整态，
+   *  半褪/破损由视频提示词约束；可在角色配置里改名或重生成。 */
+  wardrobeImages?: Record<string, string>;
 }
 
 // ⑦ 单角色的音色绑定：参考音轨（IndexTTS 系语音克隆，作品专属）
 export interface CharacterVoiceBinding {
   voiceRef?: string;    // 参考音轨本地文件路径（<repo>/voices/<角色名>.wav，走 local-view）
+}
+
+/** 风格 LoRA 栈的一枚：name＝ComfyUI `models/loras` 下的相对文件名；enabled 缺省 true。 */
+export interface LoraStackEntry {
+  name: string;
+  weight: number;
+  enabled?: boolean;
+}
+
+/** 已保存的风格 LoRA 组（全局库，跨作品复用）：组只存组合，不绑定任何作品预设。 */
+export interface StyleLoraGroup {
+  id: string;
+  name: string;
+  loras: LoraStackEntry[];
+}
+
+/** 本地翻译字符统计（按服务累计；不是百度/Google 账户余额）。 */
+export interface TranslateUsage {
+  baidu: number;
+  google: number;
 }
 
 // 2026-11-12 用户定案：按「生成能力」预配工作流模板，不再让用户每次切换单一模板。
@@ -233,13 +377,22 @@ export interface MediaInsertPreset {
   loraName?: string;        // [兼容旧数据] 单角色 LoRA 文件名；已被 characterLoras 取代
   loraWeight?: number;      // [兼容旧数据] LoRA 权重（默认 0.8）
   characterLoras?: Record<string, CharacterLoraBinding>; // ⑥ 角色名→LoRA+底图；出图按在场角色取
-  styleLora?: string;       // ⑥ 兜底风格 LoRA（角色无自己的 LoRA 时用）
-  styleLoraWeight?: number; // ⑥ 风格 LoRA 权重（默认 0.8）
+  styleLora?: string;       // [兼容旧数据] 单枚兜底风格 LoRA；新预设写 styleLoras，仍镜像首枚
+  styleLoraWeight?: number; // [兼容旧数据] 风格 LoRA 权重（默认 0.8）
+  /** ⑥ 风格 LoRA 栈（2026-11-25）：风格 LoRA 通常成组使用；关掉的行不出标签、不参与出图。
+   *  缺省时回退旧 styleLora/styleLoraWeight；空数组＝用户明确清空，不回落旧字段。 */
+  styleLoras?: LoraStackEntry[];
   styleBaseImage?: string;  // ⑥ 兜底风格底图（在场角色都无底图时，gpt-image 系用）
   videoTemplateId?: string; // 视频工作流模板 id（空=不出视频，恒用图片模板）
   /** 按能力分组的视频模板；未填时回落 `videoTemplateId`。 */
   videoTemplates?: Partial<Record<VideoTemplateMode, string>>;
   smartVideo?: boolean;     // 智能模态：开=后端编排出视频分镜的画多出图后再挂视频槽，其余只出图
+  /** 全局模式·参考形态：auto＝按槽级通道自动判；local＝纯 ComfyUI（视频仅图片1）；
+   *  cloud＝图片阶段用场景图+角色状态图，视频图片1=本镜分镜图、图片2+=角色身份底图。 */
+  referenceForm?: "auto" | "local" | "cloud";
+  /** 槽级「启用 ComfyUI 模板」开关（2026-11-20）：键＝text2img/img2img/inpaint/reference/video/audio；
+   *  缺省 true（沿用模板）；false ⇒ 该槽走设置里的云端模型（图片 imageModels／视频 videoModels）。 */
+  slotTemplates?: Record<string, boolean>;
   // 首尾帧生成（用户定稿 2026-08-28）：图片按剧情首尾帧（首帧+尾帧）生成，视频模式随之
   // 变为 firstlast 剧情影片；关闭时视频为 climax 高潮点动作代入。旧预设按 videoMode 回填。
   firstlast?: boolean;
@@ -262,7 +415,7 @@ export interface MediaInsertPreset {
 // 液态玻璃主题（独立主题）的完整控制台配置。语义对齐 dsh-plugin-wallpaper-engine：
 // glassAlpha / sidebarAlpha / contentAlpha 越大越透明；其余滑杆为直观百分比。
 export type LiquidGlassWallpaperKind = "image" | "video";
-export type LiquidGlassRopeForm = "icon" | "orb";
+export type LiquidGlassRopeForm = "mascot" | "orb";
 export type LiquidGlassFit = "cover" | "contain" | "center" | "fill";
 
 export interface LiquidGlassWallpaper {
@@ -357,13 +510,13 @@ export const DEFAULT_LIQUID_GLASS: LiquidGlassSettings = {
   rotationEnabled: false,
   rotationInterval: 30,
   ropeShown: true,
-  ropeForm: "icon",
+  ropeForm: "mascot",
   ropeScale: 1,
 };
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const LIQUID_GLASS_FITS: readonly LiquidGlassFit[] = ["cover", "contain", "center", "fill"];
-const LIQUID_GLASS_ROPE_FORMS: readonly LiquidGlassRopeForm[] = ["icon", "orb"];
+const LIQUID_GLASS_ROPE_FORMS: readonly LiquidGlassRopeForm[] = ["mascot", "orb"];
 
 function normalizeHexColor(value: unknown, fallback: string): string {
   return typeof value === "string" && HEX_COLOR_RE.test(value) ? value : fallback;
@@ -517,6 +670,8 @@ export interface ComfyRoute {
 
 export interface Settings {
   theme: Theme;
+  uiLang?: UiLang; // 界面语言（zh 缺省=中文原文直出；en/ja/ko 走 lib/i18n 字典，缺失回退中文）
+  genLang?: GenLang; // 生成语言（follow=跟随界面语言；控制视频提示词/分镜/正文指令/智能体回答的输出语言）
   liquidGlass: LiquidGlassSettings; // 液态玻璃独立主题的全套外观配置（其他主题忽略）
   chatModels: ChatModel[];          // 对话模型（可多个供应商）
   activeChatModelId?: string;       // 当前选中的对话模型 id
@@ -532,6 +687,15 @@ export interface Settings {
   activeImageModelId?: string;
   videoModels: VideoModel[];
   activeVideoModelId?: string;
+  /**
+   * 音频/音乐生成模型（2026-12-01 用户要求「又新加了个 music 的选项」）。
+   *
+   * 与 `videoModels` 同构：对话框在「生图」与「视频」之间给它一个专用选择器。
+   * 为什么单独一套而不复用：生图/视频/音频的调用协议不同
+   * （音频多为 `/v1/audio/speech`），混在一个列表里没法发请求。
+   */
+  audioModels: AudioModel[];
+  activeAudioModelId?: string;
   imageStyle?: string;  // [旧·兼容] 生图提示词风格：""(自动)/sd/gpt/banana，或 "preset:<id>" 指向自定义存档；2026-10-25 起由「提示词模版」接管（见 promptTemplateId），旧数据一次性迁移后不再写
   stylePresets?: StylePreset[];  // [旧·兼容] 用户自定义风格存档；已迁移进提示词模版（promptTemplatesMigrated 后清空）
   // 2026-10-25 提示词模版：全局选中的生图提示词模版（builtin:<kind> / custom:<hex> / 空=不启用）。
@@ -551,6 +715,8 @@ export interface Settings {
   illustrate: boolean; // 剧情插画开关：开=高潮点自动配图（复用生图模型，能动性 D 阶段）
   promptOnlyGeneration: boolean; // 试跑：只生成提示词，**不提交 ComfyUI**（图片/视频都不出图），成稿照常上报 trace 供审查
   mediaInsert?: Record<string, MediaInsertPreset>; // 多元数据插入预设，按作品(repoId)绑定 ComfyUI 模板+LoRA
+  /** 风格 LoRA 组全局库（2026-11-25）：多元数据面板保存/套用，跨作品共用。 */
+  styleLoraGroups: StyleLoraGroup[];
   comfyuiPath: string; // ComfyUI 本体目录（含 main.py），用于后端启动
   comfyuiPython: string; // ComfyUI 自己的 Python；禁止使用本工具 Runtime 代替
   comfyuiUrl: string; // ComfyUI 访问地址，iframe 嵌入与 API 调用
@@ -569,6 +735,17 @@ export interface Settings {
   systemProxySource?: "system" | "env" | "manual" | "none"; // 生效来源，供界面说明
   searchProvider?: SearchProvider; // 联网搜索源（默认 auto=后端按 bing-cn→ddg 回落）
   smitheryKey?: string; // Smithery MCP 市场 API Key（浏览/连接托管 MCP 服务器用）
+  // 翻译工具（多功能工具 / 快捷工具共用）：百度/Google 二选一；密钥只落后端设置档，
+  // localStorage 由 stripSecrets 清空。语言码与 backend/services/translation.py 同步。
+  translateProvider: "baidu" | "google";
+  baiduTranslateAppId: string;
+  baiduTranslateKey: string;
+  googleTranslateKey: string;
+  translateSource: string; // auto/zh/en/ja/ko/fr/de/ru/es/pt
+  translateTarget: string; // zh/en/ja/ko/fr/de/ru/es/pt
+  translateDomain: string; // 百度开放平台垂直领域；空=通用
+  /** 本应用内的字符用量（百度没有公开的剩余额度 API，只做本地统计 + 控制台入口）。 */
+  translateUsage: TranslateUsage;
   pixivRefreshToken?: string; // pixiv refresh token（「上网素材 → pixiv 市场」搜索/下载用；OAuth 令牌已含账号身份）
   danbooruLogin?: string; // danbooru 用户名（与 API Key 配对做 Basic 鉴权；单独 key 不生效）
   danbooruApiKey?: string; // danbooru API key（可选：与用户名配对可提额；都不填=匿名搜索）
@@ -706,6 +883,52 @@ export function normalizeContextBudgets(reminder: unknown, max: unknown) {
   return { reminder: safeReminder, max: safeMax };
 }
 
+/** 风格 LoRA 权重唯一清洗口径：0~2、保留两位小数，非法值回落 0.8。 */
+export function normalizeLoraWeight(value: unknown, fallback = 0.8): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.round(Math.min(2, Math.max(0, parsed)) * 100) / 100;
+}
+
+/** LoRA 栈清洗：空名丢弃、同名去重（保序）、权重收敛；enabled 缺省视为启用。 */
+export function normalizeLoraStack(raw: unknown): LoraStackEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LoraStackEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Partial<LoraStackEntry>;
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      weight: normalizeLoraWeight(entry.weight),
+      ...(entry.enabled === false ? { enabled: false } : {}),
+    });
+  }
+  return out;
+}
+
+/** 风格 LoRA 组库清洗：组名/成员都为空的不保留；id 冲突或缺失时补 UUID。 */
+export function normalizeStyleLoraGroups(raw: unknown): StyleLoraGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const out: StyleLoraGroup[] = [];
+  const ids = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Partial<StyleLoraGroup>;
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    const loras = normalizeLoraStack(entry.loras);
+    if (!name || loras.length === 0) continue;
+    let id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!id || ids.has(id)) id = crypto.randomUUID();
+    ids.add(id);
+    out.push({ id, name, loras });
+  }
+  return out;
+}
+
 // Demiurge 专用 key：与源项目 ComfyUI-Wrapping-paper（同为 127.0.0.1:5173 同源、旧 key laf_settings）
 // 隔离 localStorage，避免两项目串数据（源项目模型配置/密钥漏进 Demiurge）。不迁移旧 key，干净起步。
 const KEY = "demiurge_settings";
@@ -719,6 +942,8 @@ const MOBILE_DEFAULT_EMBED: EmbedModel = {
 
 const DEFAULT: Settings = {
   theme: "system",
+  uiLang: "zh",
+  genLang: "follow",
   liquidGlass: DEFAULT_LIQUID_GLASS,
   chatModels: [],
   embedModel: MOBILE_PROFILE
@@ -728,6 +953,7 @@ const DEFAULT: Settings = {
   gbc: DEFAULT_GBC,
   imageModels: [],
   videoModels: [],
+  audioModels: [],
   imageStyle: "",
   stylePresets: [],
   promptTemplateId: "",
@@ -744,6 +970,7 @@ const DEFAULT: Settings = {
   illustrate: false,
   promptOnlyGeneration: false,
   mediaInsert: {},
+  styleLoraGroups: [],
   comfyuiPath: "",
   comfyuiPython: "",
   comfyuiUrl: "http://127.0.0.1:8188",
@@ -758,6 +985,14 @@ const DEFAULT: Settings = {
   systemProxySource: "none",
   searchProvider: "auto",
   smitheryKey: "",
+  translateProvider: "baidu",
+  baiduTranslateAppId: "",
+  baiduTranslateKey: "",
+  googleTranslateKey: "",
+  translateSource: "auto",
+  translateTarget: "zh",
+  translateDomain: "",
+  translateUsage: { baidu: 0, google: 0 },
   pixivRefreshToken: "",
   danbooruLogin: "",
   danbooruApiKey: "",
@@ -918,11 +1153,39 @@ function normalizeEmbedPresets(
 
 function migrate(s: Record<string, unknown>): Settings {
   const merged = { ...DEFAULT, ...s } as Settings & { chatModel?: ChatModel };
+  const legacyCloud = merged as Settings & {
+    baiduCloudApiKey?: string;
+    baiduCloudSecretKey?: string;
+  };
+  delete legacyCloud.baiduCloudApiKey;
+  delete legacyCloud.baiduCloudSecretKey;
   merged.theme = normalizeTheme(s.theme);
+  merged.uiLang = normalizeUiLang(s.uiLang);
+  merged.genLang = normalizeGenLang(s.genLang);
   merged.liquidGlass = normalizeLiquidGlass(s.liquidGlass);
+  merged.styleLoraGroups = normalizeStyleLoraGroups(s.styleLoraGroups);
   merged.streamOutput = s.streamOutput === true;
   merged.agentAccessMode = s.agentAccessMode === "full" ? "full" : "approval";
   merged.searchProvider = normalizeSearchProvider(s.searchProvider);
+  merged.translateProvider = s.translateProvider === "google" ? "google" : "baidu";
+  merged.baiduTranslateAppId = typeof s.baiduTranslateAppId === "string" ? s.baiduTranslateAppId : "";
+  merged.baiduTranslateKey = typeof s.baiduTranslateKey === "string" ? s.baiduTranslateKey : "";
+  merged.googleTranslateKey = typeof s.googleTranslateKey === "string" ? s.googleTranslateKey : "";
+  merged.translateSource = typeof s.translateSource === "string" && s.translateSource
+    ? s.translateSource : "auto";
+  merged.translateTarget = typeof s.translateTarget === "string" && s.translateTarget
+    ? s.translateTarget : "zh";
+  merged.translateDomain = typeof s.translateDomain === "string" ? s.translateDomain : "";
+  const savedUsage = (s.translateUsage && typeof s.translateUsage === "object")
+    ? s.translateUsage as Partial<TranslateUsage> : {};
+  const usageNumber = (value: unknown) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  };
+  merged.translateUsage = {
+    baidu: usageNumber(savedUsage.baidu),
+    google: usageNumber(savedUsage.google),
+  };
   const savedEmbed = (s.embedModel || {}) as Partial<EmbedModel>;
   // mode/source/proxyMode 显式置回旧值：缺省要走推断（modelDir⇒local、地址⇒API/Ollama、
   // 无 proxyMode⇒继承全局），不能被 DEFAULT 里的具体值冒充「用户显式选择」。
@@ -1035,7 +1298,7 @@ function migrate(s: Record<string, unknown>): Settings {
   }
   const preserveProviderProfile = Number(s.providerProfileSemanticsVersion) >= 2;
   // 给缺 id 的对话模型补 id；旧版曾按模型名自动写 profile，v2 一次性迁回 OpenAI wire。
-  merged.chatModels = (merged.chatModels || []).map((m) => ({
+  merged.chatModels = (merged.chatModels || []).map((m) => normalizeChatModelCatalog({
     ...m, id: m.id || crypto.randomUUID(), proxyMode: normalizeProxyMode(m.proxyMode),
     providerProfile: normalizeProviderProfile(m.providerProfile, preserveProviderProfile),
     source: chatModelSource(m),
@@ -1046,6 +1309,11 @@ function migrate(s: Record<string, unknown>): Settings {
   }));
   merged.videoModels = (merged.videoModels || []).map((m) => ({
     ...m, proxyMode: normalizeProxyMode(m.proxyMode),
+  }));
+  // 音频模型（2026-12-01 新增）：老数据没有这个字段，`|| []` 兜住。
+  merged.audioModels = (merged.audioModels || []).map((m) => ({
+    ...m, id: m.id || crypto.randomUUID(),
+    proxyMode: normalizeProxyMode(m.proxyMode),
   }));
   delete merged.chatModel;
   // 用户人设：旧单值(userName/userPersona) → 迁进 userPersonas[0] 并设为选中
@@ -1077,6 +1345,7 @@ export function stripSecrets(s: Settings): Settings {
   out.chatModels = (out.chatModels || []).map((m) => ({ ...m, apiKey: "" }));
   out.imageModels = (out.imageModels || []).map((m) => ({ ...m, apiKey: "" }));
   out.videoModels = (out.videoModels || []).map((m) => ({ ...m, apiKey: "" }));
+  out.audioModels = (out.audioModels || []).map((m) => ({ ...m, apiKey: "" }));
   out.embedModel = { ...out.embedModel, apiKey: "" };
   out.vlmModel = { ...out.vlmModel, apiKey: "" };
   out.embedPresets = (out.embedPresets || []).map((p) => ({ ...p, apiKey: "" }));
@@ -1084,6 +1353,8 @@ export function stripSecrets(s: Settings): Settings {
   out.hfToken = "";
   out.civitaiToken = "";
   out.smitheryKey = "";
+  out.baiduTranslateKey = "";
+  out.googleTranslateKey = "";
   out.pixivRefreshToken = "";
   out.danbooruLogin = "";
   out.danbooruApiKey = "";
@@ -1115,7 +1386,7 @@ export function activeChatModel(s: Settings): ChatModel {
   const model = (
     s.chatModels.find((m) => m.id === s.activeChatModelId) ||
     s.chatModels[0] ||
-    { apiKey: "", baseUrl: "", modelName: "", proxyMode: "on" }
+    { apiKey: "", baseUrl: "", modelName: "", proxyMode: "inherit" }
   );
   // 本地/Ollama 卡兜底到本机 Ollama：旧卡可能只存了模型名，没存地址。
   const isLocalServer = model.source === "ollama" || model.source === "local";
@@ -1439,7 +1710,7 @@ export function useSettings() {
       ...p,
       imageModels: [
         ...p.imageModels,
-        { id: crypto.randomUUID(), apiKey: "", baseUrl: "", modelName: "新模型", proxyMode: "on" },
+        { id: crypto.randomUUID(), apiKey: "", baseUrl: "", modelName: "新模型", proxyMode: "inherit" },
       ],
     }));
 
@@ -1508,4 +1779,22 @@ export function activeStyleTemplate(s: Settings): string {
   if (!v.startsWith("preset:")) return "";
   const id = v.slice("preset:".length);
   return (s.stylePresets || []).find((p) => p.id === id)?.content || "";
+}
+
+/** 全局模式参考形态 → 请求字段值：只有显式选 local/cloud 才透传；
+ *  auto/未设 ⇒ 空串，由后端按槽级通道判定并在回执里报 form + source。 */
+export function referenceFormOverrideOf(
+  preset?: { referenceForm?: "auto" | "local" | "cloud" } | null,
+): "" | "local" | "cloud" {
+  const form = preset?.referenceForm;
+  return form === "local" || form === "cloud" ? form : "";
+}
+
+/** 槽级「启用模板」→ 请求用的**禁用槽列表**（2026-11-20）：只列显式关闭的槽，
+ *  缺省（未出现）＝启用模板；后端据此决定该槽走 ComfyUI 还是云端模型。 */
+export function templateDisabledSlotsOf(
+  preset?: { slotTemplates?: Record<string, boolean> } | null,
+): string[] {
+  const map = preset?.slotTemplates || {};
+  return Object.keys(map).filter((key) => map[key] === false);
 }

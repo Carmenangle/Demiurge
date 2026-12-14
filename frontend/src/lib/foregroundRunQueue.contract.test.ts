@@ -105,11 +105,15 @@ describe("P12 · 各终态的尾巴是刻意差异（收口只收队列，不得
     }
   });
 
-  it("released：空闲只停进度 + 派发（**不清**慢守望——随后反而要把它置为本任务）", () => {
+  it("released：空闲只派发 workflowDone 收回 lifecycle（**不停进度**、不清慢守望）", () => {
+    // 2026-11-30 用户实锤：旧实现 released 里顺手 stopProgress() ⇒ 关掉进度 WS ⇒
+    // 长任务（实测 595s/882s）第 5 分钟之后二采及后续节点全部看不到进度。
+    // 「不再阻塞输入」与「不再显示进度」必须拆开：这里只收 lifecycle，不收进度条。
     const released = callbackBody("released: (");
     expect(released).toMatch(
-      /if \(left\.idle\) \{\s*stopProgress\(\);\s*dispatch\(\{ t: "workflowDone", promptId: pending\.prompt_id \}\);\s*\}/,
+      /if \(left\.idle\) \{[\s\S]*?dispatch\(\{ t: "workflowDone", promptId: pending\.prompt_id \}\);[\s\S]*?\}/,
     );
+    expect(released).not.toContain("stopProgress()");
     expect(released).not.toContain("setSlowWatchPromptId(null)");
     expect(released).toContain("setSlowWatchPromptId(pending.prompt_id);");
   });

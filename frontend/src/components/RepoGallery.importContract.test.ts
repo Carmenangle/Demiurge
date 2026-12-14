@@ -36,8 +36,9 @@ describe("资产库导入（拖拽 + 选择）", () => {
     // 2026-11-16 用户定案：「将文件夹拖进去＝创建个组，组下放那么多内容」
     // 组视图＝当前组的子组，根目录＝顶层组；文件仍落真实仓库，导完归入该组。
     expect(src).toContain('const parentId = groupId || "";');
-    expect(src).toContain("findSiblingGroup(assetGroups, parentId, name)");
-    expect(src).toContain("target = await onCreateGroup(name, parentId)");
+    // 2026-11-25：顶层同名复用按归属仓库分区；新建时把当前仓库带下去（挂在 anima 下）
+    expect(src).toContain("findSiblingGroup(assetGroups, parentId, name, newGroupRepoId)");
+    expect(src).toContain("target = await onCreateGroup(name, parentId, newGroupRepoId || undefined)");
     expect(src).toContain("await runImportCore(repo, files, { groupId: target.id, groupName: target.name });");
     expect(src).toContain("for (const dir of dirs) await importFolderAsGroup(dir);");
     // 归组目标可覆盖：文件夹=组时归入新组，而不是当前组；散文件仍归当前组
@@ -101,8 +102,8 @@ describe("资产库导入（拖拽 + 选择）", () => {
     expect(src).toContain('{importing ? "导入中…" : "导入"}');
   });
 
-  it("单仓库直达；组视图唯一仓库直达；拖拽按默认仓库直达并归组", () => {
-    expect(src).toContain("if (repoIds.length === 1) { void runImport(repoIds[0], batch); return; }");
+  it("单仓库无组直达；有组时按钮路径弹选择器；组视图唯一仓库直达；拖拽按默认仓库直达并归组", () => {
+    expect(src).toContain('if (repoIds.length === 1 && (viaDrop || !importChoices.some((c) => c.kind === "group"))) {');
     expect(src).toContain('const groupRepo = memberRepos.length === 1 ? memberRepos[0] : "";');
     expect(src).toContain("if (viaDrop) { void runImport(fallback, batch); return; }");
     expect(src).toContain("const fallback = defaultImportRepo(importChoices, memberRepos);");
@@ -113,9 +114,30 @@ describe("资产库导入（拖拽 + 选择）", () => {
     expect(src).toContain("setPickExpanded((prev) => {");
     expect(src).toContain("if (next.has(node.id)) next.delete(node.id); else next.add(node.id);");
     expect(src).toContain('aria-expanded={node.children.length > 0 ? expanded : undefined}');
-    expect(src).toContain('{importing ? "导入中…" : groupId ? "导入当前组" : "导入"}');
-    expect(src).toContain("{pickTargetLabel ? ` · 存入 ${pickTargetLabel}` : \"\"}");
-    expect(src).toContain("导入到哪个作品？");
+    expect(src).toContain('{importing ? "导入中…" : pickGroup ? "导入并归组" : groupId ? "导入当前组" : "导入"}');
+    expect(src).toContain(': pickTargetLabel ? ` · 存入 ${pickTargetLabel}` : ""}');
+    expect(src).toContain("导入到哪个作品/组？");
+  });
+
+  it("选择树含自建组：选组解析物理仓库并导完归组，底栏披露存放与归组", () => {
+    // 2026-11-18 用户报障：拖文件夹建的组（炼丹素材/厚涂精致）不在导入选项里。
+    // 组与仓库混排进树；组是虚拟文件夹，物理存放按最近使用仓库解析（同拖拽进组口径）。
+    expect(src).toContain("groupChoicesFromGroups(assetGroups)");
+    expect(src).toContain('c.id === pickTarget && c.kind === "group"');
+    expect(src).toContain("void runImport(pickGroupRepo, files, { groupId: pickGroup.id, groupName: pickGroup.name });");
+    expect(src).toContain('→ 归入「${pickTargetLabel}」');
+    expect(src).toContain("没有可用的作品仓库：请先创建一个作品再导入。");
+  });
+
+  it("选组/拖文件夹导入优先存回组已有图所在仓库，不认最近使用仓库堆跨仓库副本", () => {
+    // 2026-11-20 用户报障：厚涂精致的 600 张在「原创」，重拖想覆盖 txt 却存进最近使用的
+    // 「另一仓库」；去重只扫目标文件夹 ⇒ 扫不到原创那份 ⇒ 组内同名两份（600→824）。
+    // 修法：组摘要带成员仓库 repo_ids，选组/拖拽/父组视图拖文件夹四个解析点都优先认它。
+    expect(src).toContain("const groupRepoIds = (gid: string): string[] =>");
+    expect(src).toContain("defaultImportRepo(importChoices, pickGroup.repoIds ?? [])");
+    expect(src).toContain("...groupRepoIds(groupId),");
+    expect(src).toContain("const targetRepos = (target.repo_ids ?? []).filter((id) => repoIds.includes(id));");
+    expect(src).toContain("const repo = targetRepos.length ? defaultImportRepo(importChoices, targetRepos) : baseRepo;");
   });
 
   it("详情面板展示提取出的生成参数与负面提示词，来源标本地导入", () => {
@@ -125,5 +147,16 @@ describe("资产库导入（拖拽 + 选择）", () => {
     expect(src).toContain("负面提示词（从文件元信息提取）");
     expect(src).toContain('active.source === "import" ? "本地导入"');
     expect(src).toContain("active.sourceMeta?.originalName");
+  });
+
+  it("库内图片拖回资产库自己：不亮投放遮罩、不触发导入（自己导入自己修复）", () => {
+    // 2026-11-18 用户截图报障：详情大图长按拖动（原生拖拽，拖到资源管理器＝复制的
+    // 保留功能），WebView2 为图片拖拽合成 File，types 含 Files → 整页遮罩亮起，
+    // 松手走导入链多出一份资产（异名绕过同名同字节去重）。
+    // 修法：dragstart 已给 local-view 图盖内部标记（lib/internalAssetDrag.ts），
+    // hasFiles 门禁排除自家拖拽 → 不 preventDefault，浏览器默认「不可投放」，
+    // 松手回弹零导入；外部文件拖入照常导入。
+    expect(src).toContain('import { isInternalAssetDrag } from "../lib/internalAssetDrag";');
+    expect(src).toContain('includes("Files") && !isInternalAssetDrag(e)');
   });
 });

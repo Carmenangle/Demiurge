@@ -6,6 +6,8 @@ import io
 
 from fastapi import APIRouter, HTTPException
 from PIL import Image
+
+from app.services import image_guard  # noqa: F401 — 解码像素上限属主，import 即生效
 from pydantic import BaseModel
 
 from app.services import gif_sprite

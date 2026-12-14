@@ -219,6 +219,72 @@ def test_插画事件透传结构化视频参数_v1_5():
     assert vp["warnings"] == ["缺高潮参考图"]
 
 
+def test_插画事件透传全局分镜序列与槽级字段():
+    event = protocol.encode_event({
+        "illustrate_request": {
+            "prompt": "p", "motion": 0, "actors": [],
+            "shot_sequence_id": "seq-1",
+            "shot_index": 0,
+            "shot_total": 3,
+            "shot_type": "establish",
+            "shot_duration_s": 8,
+            "image_key": "anchor-0",
+            "incoming_shot_index": 2,
+            "incoming_shot_type": "move",
+            "image_channel": "cloud",
+            "video_channel": "comfyui",
+            "bridge_prev_slot": "illo-2:video",
+            "batch_index": 1,
+        },
+    })
+    data = event["data"]
+    assert data["shot_sequence_id"] == "seq-1"
+    assert data["shot_index"] == 0
+    assert data["shot_total"] == 3
+    assert data["shot_type"] == "establish"
+    assert data["shot_duration_s"] == 8
+    assert data["image_key"] == "anchor-0"
+    assert data["incoming_shot_index"] == 2
+    assert data["incoming_shot_type"] == "move"
+    assert data["image_channel"] == "cloud"
+    assert data["video_channel"] == "comfyui"
+    assert data["bridge_prev_slot"] == "illo-2:video"
+    assert data["batch_index"] == 1
+
+
+@pytest.mark.parametrize("field", [
+    "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type",
+    "image_channel", "video_channel", "bridge_prev_slot",
+])
+def test_插画事件丢弃空字符串或非字符串分镜字段(field):
+    for value in ("", None, 1):
+        event = protocol.encode_event({
+            "illustrate_request": {"prompt": "p", "motion": 0, "actors": [], field: value},
+        })
+        assert field not in event["data"]
+
+
+@pytest.mark.parametrize("field", [
+    "shot_index", "shot_total", "shot_duration_s", "incoming_shot_index", "batch_index",
+])
+def test_插画事件丢弃非数字分镜字段(field):
+    for value in (None, "1", []):
+        event = protocol.encode_event({
+            "illustrate_request": {"prompt": "p", "motion": 0, "actors": [], field: value},
+        })
+        assert field not in event["data"]
+
+
+@pytest.mark.parametrize("field", [
+    "shot_index", "shot_total", "shot_duration_s", "incoming_shot_index", "batch_index",
+])
+def test_插画事件保留浮点数字分镜字段(field):
+    event = protocol.encode_event({
+        "illustrate_request": {"prompt": "p", "motion": 0, "actors": [], field: 2.0},
+    })
+    assert event["data"][field] == 2.0
+
+
 def test_音频事件编码台词与情感向量():
     event = protocol.encode_event({
         "audio_request": {
@@ -322,3 +388,88 @@ def test_聊天室自发媒体请求非法时静默丢弃():
     assert protocol.encode_event({"media_request": {"kind": "audio", "prompt": "x"}}) is None
     assert protocol.encode_event({"media_request": {"kind": "image", "prompt": "  "}}) is None
     assert protocol.encode_event({"media_request": "不是映射"}) is None
+
+
+# ── T15：分镜序列字段的 SSE 契约锁 ─────────────────────────────────────────
+# 漏这些字段的根因不是「忘了写」，而是**前端有契约断言、后端没有**。
+# 这里按前端 `chatStreamProtocol.ts` 的 12 个分镜字段逐项锁，故意带 `establish`
+# （非 cut/move 的那一档，最容易在解码/派发里被漏）。
+
+_SHOT_STR_FIELDS = {
+    "shot_sequence_id": "shotseq-repo-t15",
+    "shot_type": "establish",
+    "image_key": "shot-00-establish",
+    "incoming_shot_type": "move",
+    "image_channel": "cloud",
+    "video_channel": "cloud",
+    "bridge_prev_slot": "slot-0",
+}
+_SHOT_NUM_FIELDS = {
+    "shot_index": 0,
+    "shot_total": 5,
+    "shot_duration_s": 6,
+    "incoming_shot_index": 1,
+    "batch_index": 2,
+}
+
+
+def test_插画事件透传全部分镜序列字段_t15():
+    req = {"prompt": "p", "motion": 1, "actors": ["甲"], **_SHOT_STR_FIELDS, **_SHOT_NUM_FIELDS}
+
+    data = protocol.encode_event({"illustrate_request": req, "id": "slot-1"})["data"]
+
+    for key, value in {**_SHOT_STR_FIELDS, **_SHOT_NUM_FIELDS}.items():
+        assert data.get(key) == value, f"SSE 丢了分镜字段 {key}"
+    assert data["shot_type"] == "establish", "establish 必须原样透传（不许只放行 cut/move）"
+
+
+def test_分镜字段空串或非法类型时不携带_t15():
+    """白名单语义是「**非空**字符串才带 / 数字才带」：空串或错类型一律不出现。
+
+    ⚠ 两个既有语义（本卡不改，只记录）：纯空白 `"  "` 会被当有效字符串带出去；
+    布尔值是 `int` 子类，`True` 会通过数字检查。值都来自我们自己代码（不是用户输入），
+    要收紧得单独一刀。
+    """
+    req = {
+        "prompt": "p", "motion": 1, "actors": [],
+        "shot_sequence_id": "", "shot_type": "", "image_key": "",
+        "incoming_shot_type": "", "image_channel": "", "video_channel": "",
+        "bridge_prev_slot": "",
+        "shot_index": "0", "shot_total": None, "shot_duration_s": "6",
+        "incoming_shot_index": [], "batch_index": {},
+    }
+
+    data = protocol.encode_event({"illustrate_request": req, "id": "slot-1"})["data"]
+
+    for key in (*_SHOT_STR_FIELDS, *_SHOT_NUM_FIELDS):
+        assert key not in data, f"非法值不该被带出去：{key}={data.get(key)!r}"
+
+
+def test_三层白名单一致_t15():
+    """⚠ 本次真断点：`encode_event` 支持 ≠ 链路能到。
+
+    上游还有**两层**同名透传列表（`agent_stream._ordered_illustration_events` /
+    `agent_agency._streamed_illustration_events`）。任何一层漏键，`encode_event`
+    里 `req.get(...)` 就永远拿不到，前端以为后端没实现。这条锁三层同键。
+    """
+    from app.services import agent_agency, agent_stream
+
+    rec = {
+        "id": "slot-1", "prompt": "p", "motion": 1, "actors": ["甲"],
+        "anchor_offset": 3, "scene_spec": {"narrative": "n"},
+        **_SHOT_STR_FIELDS, **_SHOT_NUM_FIELDS,
+    }
+    expected = set(_SHOT_STR_FIELDS) | set(_SHOT_NUM_FIELDS)
+
+    streamed = agent_agency._streamed_illustration_events([rec])
+    ordered = agent_stream._ordered_illustration_events("零一二三四五", [rec])
+    streamed_req = streamed[0]["illustrate_request"]
+    ordered_req = [ev["illustrate_request"] for ev in ordered if "illustrate_request" in ev][0]
+
+    for label, req in (("streamed", streamed_req), ("ordered", ordered_req)):
+        missing = expected - set(req)
+        assert not missing, f"{label} 层漏透传分镜字段：{sorted(missing)}"
+
+    # 第三层：encode_event 必须把上游给的键全部带出去
+    data = protocol.encode_event({"illustrate_request": streamed_req, "id": "slot-1"})["data"]
+    assert expected <= set(data)

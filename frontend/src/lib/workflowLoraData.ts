@@ -56,6 +56,34 @@ function linkedNodeId(value: unknown): string | null {
   return typeof id === "string" || typeof id === "number" ? String(id) : null;
 }
 
+// 动态槽加载器（rgthree Power Lora Loader 一类）：API 图里是 inputs.lora_1 = {on,lora,strength}
+const DYNAMIC_SLOT = /^lora_(\d+)$/;
+
+interface DynamicSlot {
+  on?: boolean;
+  lora?: unknown;
+}
+
+/** 该节点生效的 LoRA 文件名：标准加载器一条（lora_name），组节点多条（lora_1..N）。 */
+function loraSlotNames(node: ApiNode): string[] {
+  const inputs = node.inputs || {};
+  const names: string[] = [];
+  const standard = typeof inputs.lora_name === "string" ? inputs.lora_name.trim() : "";
+  if (standard) names.push(standard);
+  const slots: Array<[number, string]> = [];
+  for (const [key, value] of Object.entries(inputs)) {
+    const match = DYNAMIC_SLOT.exec(key);
+    if (!match || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const slot = value as DynamicSlot;
+    // 关掉的槽没加载；on 缺省按启用（ComfyUI 槽默认打开）
+    if (slot.on === false) continue;
+    if (typeof slot.lora !== "string" || !slot.lora.trim()) continue;
+    slots.push([Number(match[1]), slot.lora.trim()]);
+  }
+  slots.sort((a, b) => a[0] - b[0]);
+  return names.concat(slots.map(([, name]) => name));
+}
+
 function positiveTextNodeIds(graph: ApiGraph): string[] {
   const roots: string[] = [];
   for (const node of Object.values(graph)) {
@@ -92,11 +120,9 @@ export interface WorkflowLoraProposal {
 export function workflowLoraNames(graphValue: unknown): string[] {
   if (!graphValue || typeof graphValue !== "object" || Array.isArray(graphValue)) return [];
   const graph = graphValue as ApiGraph;
-  return uniqueTags(Object.values(graph).flatMap((node) => {
-    if (!/lora/i.test(node.class_type || "")) return [];
-    const name = typeof node.inputs?.lora_name === "string" ? node.inputs.lora_name.trim() : "";
-    return name ? [name] : [];
-  }));
+  return uniqueTags(Object.values(graph).flatMap((node) => (
+    /lora/i.test(node.class_type || "") ? loraSlotNames(node) : []
+  )));
 }
 
 export function buildWorkflowLoraProposal(
@@ -107,11 +133,17 @@ export function buildWorkflowLoraProposal(
   const graph = graphValue as ApiGraph;
   const byName = new Map(records.filter((item) => !item.missing).map((item) => [item.lora_name, item]));
   const selected: Array<{ id: string; node: ApiNode; record: LoraTriggerItem }> = [];
+  const seen = new Set<string>();
   for (const [id, node] of Object.entries(graph)) {
     if (!/lora/i.test(node.class_type || "")) continue;
-    const name = typeof node.inputs?.lora_name === "string" ? node.inputs.lora_name.trim() : "";
-    const record = byName.get(name);
-    if (record) selected.push({ id, node, record });
+    // 组节点一个节点可挂多条：逐个槽查记录，同节点同文件只算一次
+    for (const name of loraSlotNames(node)) {
+      const record = byName.get(name);
+      const key = `${id}\u0000${name}`;
+      if (!record || seen.has(key)) continue;
+      seen.add(key);
+      selected.push({ id, node, record });
+    }
   }
   if (selected.length === 0) return null;
 

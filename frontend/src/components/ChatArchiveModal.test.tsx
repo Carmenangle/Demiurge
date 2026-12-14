@@ -4,7 +4,7 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { ChatArchiveModal } from "./ChatArchiveModal";
-import { fetchChatArchives, restoreChatArchive } from "../api/ai";
+import { deleteChatArchive, fetchChatArchives, restoreChatArchive } from "../api/ai";
 
 // 「恢复对话」弹窗的回归网（2026-11-05 防误删 ①）。钉四件事：
 // ① 列表按后端给的 时间/原因/条数 渲染，**没点确认之前一个恢复请求都不发**——界面上这一刀
@@ -16,7 +16,12 @@ import { fetchChatArchives, restoreChatArchive } from "../api/ai";
 
 vi.mock("../api/ai", async () => {
   const actual = await vi.importActual<Record<string, unknown>>("../api/ai");
-  return { ...actual, fetchChatArchives: vi.fn(), restoreChatArchive: vi.fn() };
+  return {
+    ...actual,
+    fetchChatArchives: vi.fn(),
+    restoreChatArchive: vi.fn(),
+    deleteChatArchive: vi.fn(),
+  };
 });
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -129,5 +134,71 @@ describe("ChatArchiveModal", () => {
   it("还没有归档时说清什么时候才会有", async () => {
     await open([]);
     expect(text()).toContain("这个会话还没有归档");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 删除归档（2026-11-30 用户需求：「恢复对话除了恢复还有清除功能」）
+// ---------------------------------------------------------------------------
+
+/** 取第 n 个删除按钮（按 aria-label，避免和「恢复」文案混淆）。 */
+function deleteButton(index = 0): HTMLButtonElement {
+  const all = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label="删除这份归档"]'));
+  const found = all[index];
+  if (!found) throw new Error(`delete button #${index} not found`);
+  return found;
+}
+
+describe("ChatArchiveModal · 删除归档", () => {
+  it("★ 每条归档都有删除入口", async () => {
+    await open();
+    expect(container.querySelectorAll('button[aria-label="删除这份归档"]').length).toBe(2);
+  });
+
+  it("★ 点删除只弹二次确认，没确认前不发请求", async () => {
+    vi.mocked(deleteChatArchive).mockResolvedValue({ ok: true, removed: true });
+    await open();
+
+    await act(async () => { deleteButton(0).click(); });
+
+    expect(deleteChatArchive).not.toHaveBeenCalled();
+    expect(text()).toContain("删除后无法恢复");
+  });
+
+  it("★ 确认后才真的删，并从列表里移除该条（另一条留着）", async () => {
+    vi.mocked(deleteChatArchive).mockResolvedValue({ ok: true, removed: true });
+    const props = await open();
+
+    await act(async () => { deleteButton(0).click(); });
+    await act(async () => { button("删除").click(); });
+
+    expect(deleteChatArchive).toHaveBeenCalledWith("会话甲", ARCHIVES[0].name);
+    // 被删的那条从界面消失，另一条还在
+    expect(text()).not.toContain("2026-11-05 10:15:00");
+    expect(text()).toContain("2026-11-05 09:00:00");
+    expect(props.onNotify).toHaveBeenCalledWith(expect.stringContaining("已删除归档"), "success");
+  });
+
+  it("★ 删除失败时原因可见、列表不变（不假装成功）", async () => {
+    vi.mocked(deleteChatArchive).mockRejectedValue(new Error("磁盘只读"));
+    await open();
+
+    await act(async () => { deleteButton(0).click(); });
+    await act(async () => { button("删除").click(); });
+
+    expect(text()).toContain("删除失败：磁盘只读");
+    // 两条都还在，用户可重试
+    expect(container.querySelectorAll('button[aria-label="删除这份归档"]').length).toBe(2);
+  });
+
+  it("取消删除 ⇒ 不发请求、列表不变", async () => {
+    vi.mocked(deleteChatArchive).mockResolvedValue({ ok: true, removed: true });
+    await open();
+
+    await act(async () => { deleteButton(0).click(); });
+    await act(async () => { button("取消").click(); });
+
+    expect(deleteChatArchive).not.toHaveBeenCalled();
+    expect(container.querySelectorAll('button[aria-label="删除这份归档"]').length).toBe(2);
   });
 });

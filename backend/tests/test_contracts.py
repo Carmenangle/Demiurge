@@ -233,3 +233,61 @@ def test_源文件不含UTF8BOM():
     ]
     assert offenders == []
 
+
+
+# ---------------------------------------------------------------------------
+# 资产真源合同（2026-11-17）：打标链不读向量库全量、取条目收口单一缝
+# ---------------------------------------------------------------------------
+
+_TAGGING_CONTRACT_FILE = "services/asset_library.py"
+_TAGGING_FUNCTIONS = ("wd14_tag_asset", "tag_asset_with", "describe_from_tags",
+                      "gbc_tag_asset", "_save_fallback_description", "_tag_target")
+_BANNED_DUMP_CALLS = {"list_generations", "list_generations_multi", "search_generations"}
+
+
+def _tagging_function_sources() -> dict:
+    """asset_library 里打标链函数的 AST 节点（找不到＝改名/删除，护栏必须报）。"""
+    path = _APP_DIR / _TAGGING_CONTRACT_FILE
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return {node.name: node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name in _TAGGING_FUNCTIONS}
+
+
+def _call_names(fn) -> set[str]:
+    """函数体内所有调用的裸名/属性名（含嵌套 def；只认名字，不做别名解析——
+    asset_library 对 rag_store 一律模块属性访问，不会 `from rag_store import x`）。"""
+    names = set()
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            names.add(func.attr)
+        elif isinstance(func, ast.Name):
+            names.add(func.id)
+    return names
+
+
+def test_打标链不走向量库全量dump():
+    """反推 404 的根因合同（2026-11-17 用户实锤「资产不存在」）。
+
+    打标链此前五处 `rag_store.list_generations` 全量 dump 向量库再找 id；导入图的
+    向量由后台队列补（可能没补上/嵌入掉线/重启丢批）⇒ 明明在列表里却 404。
+    真源下沉后取条目只走 `_tag_target`（主表优先、向量库**单条**读回退），
+    全量 dump 类调用在这些函数里一票禁止。
+    """
+    fns = _tagging_function_sources()
+    missing = [name for name in _TAGGING_FUNCTIONS if name not in fns]
+    assert not missing, f"合同失效：打标链函数被改名/删除，护栏扫不到 {missing}"
+    bad = {name: sorted(_call_names(fn) & _BANNED_DUMP_CALLS)
+           for name, fn in fns.items() if _call_names(fn) & _BANNED_DUMP_CALLS}
+    assert not bad, f"打标链出现向量库全量读（真源在主表，只许单条回退）：{bad}"
+
+
+def test_打标链取条目收口在_tag_target():
+    """五条链必须经 `_tag_target` 单一取数缝；不许各找各的（否则回退口径漂移）。"""
+    fns = _tagging_function_sources()
+    chains = ("wd14_tag_asset", "tag_asset_with", "describe_from_tags",
+              "gbc_tag_asset", "_save_fallback_description")
+    without = [name for name in chains if "_tag_target" not in _call_names(fns[name])]
+    assert not without, f"打标链绕过 _tag_target 直读取条目：{without}"

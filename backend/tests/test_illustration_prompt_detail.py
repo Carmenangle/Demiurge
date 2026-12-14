@@ -85,6 +85,13 @@ def test_旁观角色不退化成仅在场():
 def test_四档兜底都写出体态与旁观描述(profile):
     prompt = profiles.deterministic_fallback(profile, _场景(_情况一, _情况一角色))
 
+    if profile == "moss_caption":
+        # T172（2026-11-24）：moss 兜底＝英文布局 JSON（与主路径同语言同结构）⇒ 体态与
+        # 旁观事实以**英文短语**保留；「is present in frame」这类退化写法照旧禁止。
+        assert "bending forward with her buttocks raised" in prompt
+        assert "watching from the sidelines" in prompt
+        assert "is present in frame" not in prompt
+        return
     assert "bending forward with her buttocks raised" in prompt
     assert "is present in frame" not in prompt
     assert "watching from the sidelines" in prompt

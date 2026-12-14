@@ -36,11 +36,11 @@ def test_build_plan_keeps_cut_move_cut_in_text_order():
     assert plan.total_shots == 3
     assert [item.shot_type for item in plan.items] == ["cut", "move", "cut"]
     move = plan.items[1]
-    assert move.video_mode == "shot_move"
+    assert move.video_mode == "shot_move_single"
     assert move.start_anchor == "她走到沙发前坐下。"
     assert move.end_anchor == "她把茶杯放在桌上。"
     assert move.image_key == "seq:1"
-    assert move.end_image_key == "seq:2"
+    assert move.end_image_key == ""
     assert all(item.duration_s >= 3 for item in plan.items)
     assert sum(item.duration_s for item in plan.items) == 12
     assert not [w for w in plan.warnings if "降级" in w]
@@ -140,7 +140,7 @@ def test_duration_budget_is_clamped_and_warned():
 
 
 def test_duration_limits_follow_shot_type():
-    # cut＝单图延伸（3–6s）；move_single＝单图运镜（4–10s）；move＝双图运镜（5–15s）。
+    # cut＝单图延伸（3–6s）；move_single＝单图运镜（4–10s）；move＝单图运镜（5–15s）。
     assert shot_plan.shot_limits("cut") == (3, 6)
     assert shot_plan.shot_limits("move_single") == (4, 10)
     assert shot_plan.shot_limits("move") == (5, 15)
@@ -434,6 +434,55 @@ def test_prepare_storyboard_keeps_environment_establish_with_mascots():
     assert prepared[1]["anchor"] == "腓特烈从侧门走进来。"
 
 
+def test_prepare_storyboard_demotes_non_first_person_led_establish():
+    """第 131 刀：伪 establish 降级不止首镜。
+
+    婚纱回真机实锤：入场拍（首分句点名主要角色）与「裙撑太占地方，她干脆…」
+    （主体是人物代词）都被判据标成 establish ⇒ 下游环境清空把人物与当前婚纱
+    一起抹掉。两处都必须降回 cut。
+    """
+    text = (
+        "旧仓库的木门被拆掉一半。\n\n"
+        "腓特烈从侧门走进来的时候，仓库里的蛮啾全都停了手里的活。\n\n"
+        "裙撑太占地方，她干脆自己把裙撑解下来丢到墙角。"
+    )
+    anchors = [
+        {"anchor": "旧仓库的木门被拆掉一半。", "shot_type": "establish",
+         "composition": "环境空镜", "subjects": ["蛮啾"], "original_index": 0},
+        {"anchor": "腓特烈从侧门走进来的时候，仓库里的蛮啾全都停了手里的活。",
+         "shot_type": "establish", "subjects": ["腓特烈", "蛮啾"], "original_index": 1},
+        {"anchor": "裙撑太占地方，她干脆自己把裙撑解下来丢到墙角。",
+         "shot_type": "establish", "subjects": ["她"], "original_index": 2},
+    ]
+    prepared = shot_plan.prepare_storyboard_anchors(anchors, text, ["腓特烈"])
+
+    types = {item["anchor"]: item["shot_type"] for item in prepared}
+    assert types["旧仓库的木门被拆掉一半。"] == "establish", "纯环境镜不得被降级"
+    assert types["腓特烈从侧门走进来的时候，仓库里的蛮啾全都停了手里的活。"] == "cut"
+    assert types["裙撑太占地方，她干脆自己把裙撑解下来丢到墙角。"] == "cut"
+
+
+def test_prepare_storyboard_keeps_non_first_environment_establish():
+    """全量降级闸只认人物：后续纯环境镜（群像/无人物）仍是 establish。"""
+    text = (
+        "旧仓库的木门被拆掉一半。\n\n"
+        "腓特烈从侧门走进来。\n\n"
+        "窗外的雪落在仓库顶上。"
+    )
+    anchors = [
+        {"anchor": "旧仓库的木门被拆掉一半。", "shot_type": "establish",
+         "composition": "环境空镜", "subjects": ["蛮啾"], "original_index": 0},
+        {"anchor": "腓特烈从侧门走进来。", "shot_type": "cut",
+         "subjects": ["腓特烈"], "original_index": 1},
+        {"anchor": "窗外的雪落在仓库顶上。", "shot_type": "establish",
+         "composition": "远景", "subjects": ["蛮啾"], "original_index": 2},
+    ]
+    prepared = shot_plan.prepare_storyboard_anchors(anchors, text, ["腓特烈", "蛮啾"])
+
+    types = {item["anchor"]: item["shot_type"] for item in prepared}
+    assert types["窗外的雪落在仓库顶上。"] == "establish"
+
+
 def test_prepare_storyboard_skips_establish_when_opening_mentions_main_actor():
     """开场句里已有主要角色 ⇒ 不是环境镜，补开场会把人物清空（2026-11-09 实锤）。"""
     text = "角色甲的手停在半空。\n\n她站直身子。\n\n她走到槐树下。"
@@ -699,16 +748,92 @@ def test_resolve_image_position_skips_environment_beat_for_person_anchor():
     assert shot_plan.resolve_image_position(item) == (3, "at")
 
 
-def test_resolve_image_position_move_stays_first_frame():
+def test_resolve_image_position_move_uses_single_image_beats():
     item = shot_plan.ShotPlanItem(
         shot_index=0, shot_type="move",
         start_anchor="她推门进来。", end_anchor="她坐下。",
         transition_desc="镜头推进", duration_s=8,
-        video_mode="shot_move", image_key="s:0", end_image_key="s:1",
+        video_mode="shot_move_single", image_key="s:0", end_image_key="",
         video_beats=[{"duration_s": 3, "description": "她推门进来。"}],
     )
 
     assert shot_plan.resolve_image_position(item) == (0, "start")
+
+
+def _image_beat_item(*, shot_type: str = "cut", timing: str = "start",
+                     anchor: str = "她望着院门，像是自言自语。") -> "shot_plan.ShotPlanItem":
+    """图片落在第 2 拍（3s 起）的标准夹具：两拍景别不同，便于锁「构图跟拍」。"""
+    return shot_plan.ShotPlanItem(
+        shot_index=0, shot_type=shot_type,
+        start_anchor=anchor, end_anchor="", transition_desc="", duration_s=6,
+        video_mode=f"shot_{shot_type}", image_key="s:0", end_image_key="",
+        image_timing=timing,
+        video_beats=[
+            {"duration_s": 3, "framing": "远景", "description": "暮色里的院门与半枯老槐"},
+            {"duration_s": 3, "framing": "胸部俯拍", "description": "枯槐下她侧身而立"},
+        ],
+    )
+
+
+def test_image_beat_returns_the_beat_the_image_is_locked_to():
+    """第 131 刀：图片锁在第 2 拍 ⇒ 该拍景别/画面细节就是本帧构图依据。"""
+    item = _image_beat_item()
+
+    assert shot_plan.resolve_image_position(item) == (3, "at")
+    beat = shot_plan.image_beat(item)
+    assert beat is not None
+    assert beat["framing"] == "胸部俯拍"
+    assert "枯槐下" in beat["description"]
+
+
+def test_image_beat_follows_end_and_mid_timing():
+    """end ⇒ 末拍；mid ⇒ 包含中点秒数的那一拍（与秒数同源，不各算一遍）。"""
+    end_item = _image_beat_item(timing="end")
+    assert shot_plan.resolve_image_position(end_item) == (6, "end")
+    assert shot_plan.image_beat(end_item)["framing"] == "胸部俯拍"
+
+    mid_item = _image_beat_item(timing="mid")
+    second, timing = shot_plan.resolve_image_position(mid_item)
+    assert (second, timing) == (3, "mid")
+    assert shot_plan.image_beat(mid_item)["framing"] == "胸部俯拍"
+
+
+def test_image_beat_uses_beats_for_move_and_is_empty_without_beats():
+    """move 与 move_single 同为单图；有 beats 按拍选图，无 beats 才为空。"""
+    move_item = _image_beat_item(shot_type="move")
+    assert shot_plan.resolve_image_position(move_item) == (3, "at")
+    assert shot_plan.image_beat(move_item)["framing"] == "胸部俯拍"
+
+    plain = shot_plan.ShotPlanItem(
+        shot_index=0, shot_type="cut", start_anchor="她推门进来。",
+        end_anchor="", transition_desc="", duration_s=6,
+        video_mode="shot_cut", image_key="s:0", end_image_key="",
+        image_timing="start", video_beats=[],
+    )
+    assert shot_plan.image_beat(plain) is None
+
+
+def test_image_beat_note_carries_framing_only_not_camera_or_motion():
+    """「本拍画面」只补景别：机位/运镜是时间维度语言，不得进图片提示词。"""
+    beat = {
+        "framing": "胸部俯拍", "camera_motion": "镜头快速推近",
+        "subject_motion": "她抬头看向院门", "description": "她侧身而立",
+    }
+
+    note = shot_plan.image_beat_note(beat, 3)
+
+    assert "【本拍画面】" in note
+    assert "第 3 秒" in note
+    assert "胸部俯拍" in note
+    assert "镜头快速推近" not in note
+    assert "她抬头看向院门" not in note
+
+
+def test_image_beat_note_empty_without_framing():
+    """该拍没写景别 ⇒ 不产注（退回锚点整镜 framing，旧稿零变化）。"""
+    assert shot_plan.image_beat_note({}, 3) == ""
+    assert shot_plan.image_beat_note(None, 0) == ""
+    assert shot_plan.image_beat_note({"framing": "  "}, 3) == ""
 
 
 def test_bind_character_images_orders_and_reports_missing():
@@ -753,14 +878,29 @@ def test_bind_character_images_shares_same_source_and_dedupes_names():
 
 
 def test_shot_cast_names_ignores_roles_only_in_neighbouring_paragraph():
-    """出场名单只认本镜分镜/锚点句：相邻段落里提名的角色不得提前绑定底图。"""
+    """出场名单只认本镜分镜/锚点句：相邻段落里提名的角色不得提前绑定底图。
+
+    第 115 刀前夹具用蛮啾；蛮啾按用户 2026-11-14 口径改判非人物（不占出场名单）
+    ⇒ 夹具换人物名，锁的仍是「本镜点名才绑定」这条性质。
+    """
     cast = shot_plan.shot_cast_names(
-        ["蛮啾"], ["蛮啾"], [], ["腓特烈", "蛮啾"],
-        anchor_text="旧仓库的木门被拆掉了一半，几只蛮啾踩在梯子上挂花。",
-        beats=[{"description": "白纱鼓动，蛮啾在梯子上挂花", "subject_motion": "白纱鼓动"}],
+        ["腓特烈"], ["腓特烈"], [], ["腓特烈", "蛮啾"],
+        anchor_text="旧仓库的木门被拆掉了一半，腓特烈踩在梯子上挂花。",
+        beats=[{"description": "白纱鼓动，腓特烈在梯子上挂花", "subject_motion": "白纱鼓动"}],
     )
 
-    assert cast == ["蛮啾"]
+    assert cast == ["腓特烈"]
+
+
+def test_shot_cast_names_excludes_non_person_subjects():
+    """第 115 刀（用户实锤「戒指/蛮啾被视为人物」）：物件与群像不占出场名单。"""
+    cast = shot_plan.shot_cast_names(
+        ["蛮啾", "腓特烈", "戒指"], ["粉戒", "腓特烈"], ["蛮啾"], ["腓特烈", "蛮啾"],
+        anchor_text="蛮啾跳下梯子。腓特烈低头看着手上的粉戒。",
+        beats=[{"description": "粉戒的钻面转过来盯着银戒", "subject_motion": ""}],
+    )
+
+    assert cast == ["腓特烈"]
 
 
 def test_shot_cast_names_keeps_anchor_named_role_even_when_beats_clear():
@@ -775,13 +915,16 @@ def test_shot_cast_names_keeps_anchor_named_role_even_when_beats_clear():
 
 
 def test_shot_cast_names_keeps_prompt_actors_and_filters_unknown_subjects():
-    """提示词 actors 原样保留（含群演）；锚点/帧主体只收配置角色；顺序去重。"""
+    """提示词 actors 原样保留（含群演）；锚点/帧主体只收配置角色；顺序去重。
+
+    第 115 刀：蛮啾改判非人物 ⇒ 提示词 actors 里的蛮啾同样被剔（人物槽只收人物）。
+    """
     cast = shot_plan.shot_cast_names(
-        ["蛮啾"], ["蛮啾", "腓特烈"], ["腓特烈"], ["腓特烈"],
+        ["蛮啾", "腓特烈"], ["蛮啾", "腓特烈"], ["腓特烈"], ["腓特烈"],
         anchor_text="蛮啾跳下梯子。", beats=[],
     )
 
-    assert cast == ["蛮啾", "腓特烈"]
+    assert cast == ["腓特烈"]
 
 
 def test_ownership_errors_flags_bare_body_part_and_passive():
@@ -826,7 +969,11 @@ def test_with_frame_focus_keeps_paragraph_and_appends_anchor():
     paragraph = "她推门进来。她把剑搁在门后。她走到石案边坐下。"
     out = shot_plan.with_frame_focus(paragraph, "她把剑搁在门后。")
 
-    assert out.startswith(paragraph)
+    # T171：载荷先给「本帧入画 / 同段上下文」两块带标题的窗口，再给落点说明。
+    assert out.startswith("【本帧入画（只画这一块）】她把剑搁在门后。")
+    assert "【锚点之后的同段补充（" in out
+    # 一个字都没删：段落里锚点前后的动作仍在（只降级为「仅推断」）。
+    assert "她推门进来" in out and "她走到石案边坐下" in out
     focus = out.split("【本帧落点】", 1)[1]
     assert "她把剑搁在门后。" in focus
     # 只画锚点这一瞬间：段落里前后的动作只作静态事实，不能画进本帧。
@@ -836,6 +983,129 @@ def test_with_frame_focus_keeps_paragraph_and_appends_anchor():
     assert empty.startswith("【本帧落点】首帧的定格画面")
     assert "不写过程、不写后续动作" in empty
     assert empty.endswith("锚点：她站着。")
+
+
+def test_with_frame_focus_收敛到锚点结果瞬间():
+    """①（2026-11-17 用户定案「图片仅针对视频第几秒的定格分镜」）：锚点本身是连续动作时，
+    本帧落点把焦点收敛到锚点的**最终结果瞬间**（尾句），指示模型定格既成静止结果，不得把
+    「先…然后…」的过程画成动作序列。追加式：现有 marker 子串逐字保留（只取锚点这一句／
+    不得画进本帧／不写过程／锚点结尾）；对 beats 漂移鲁棒（不依赖 beats，只按锚点尾句）。"""
+    paragraph = "午后的光斜切进仓库。她把电文折起来，塞进暗袋里，转头对着那只传令鸟。"
+    anchor = "她把电文折起来，塞进暗袋里，转头对着那只传令鸟。"
+    out = shot_plan.with_frame_focus(paragraph, anchor, 3)
+
+    assert out.startswith("【本帧入画（只画这一块）】")
+    assert "午后的光斜切进仓库" in out  # 上下文保留
+    focus = out.split("【本帧落点】", 1)[1]
+    assert "只取锚点这一句" in focus
+    assert "不得画进本帧" in focus
+    assert "不写过程、不写后续动作" in focus
+    assert out.endswith("锚点：" + anchor)
+    assert "第 3 秒" in focus
+    # 新增：结果瞬间收敛（尾句＝本帧定格焦点）
+    assert "最终结果瞬间" in focus
+    assert "转头对着那只传令鸟" in focus
+    assert "动作序列" in focus
+
+
+def test_with_frame_focus_结果瞬间剥先后连接词():
+    """尾句以「然后／接着」等先后连接词开头时，结果瞬间剥掉连接词、只留既成状态子句。"""
+    anchor = "我把银戒推到她中指上。粉光顺着指节爬过去，然后睁开一只玻璃似的眼。"
+    out = shot_plan.with_frame_focus("", anchor)
+    focus = out.split("【本帧落点】", 1)[1]
+    assert "（睁开一只玻璃似的眼" in focus
+    assert out.endswith("锚点：" + anchor)
+
+
+def test_with_frame_focus_姿态合成承接与无出处禁令():
+    """2026-11-21 用户三案例定案：
+    ① 姿势要素（跪/趴/翘/撕/露）是同一静止姿态的组成项，必须逐项入画（镜02 姿势链坍缩事故）；
+    ② 承接：锚点之前仍成立的姿势继承为本帧体位并推断视角（镜03 后入位）；
+    ③ 无出处接触细节禁令（镜01「面颊紧贴木凳」自造事故）。"""
+    paragraph = (
+        "她跪在地上，整个人趴下去，翘起屁股，双手撕开丝袜，露出被撕开的口子。"
+        "他从她身后挺腰进入。"
+    )
+    anchor = "他从她身后挺腰进入。"
+    out = shot_plan.with_frame_focus(paragraph, anchor, 5)
+    focus = out.split("【本帧落点】", 1)[1]
+
+    # ① 按落点秒切片条款在位（2026-11-21 用户定案：撕袜+露出属于下一拍 ⇒ 首帧图不画
+    #    撕袜**不是缺陷**；同秒并发的体态要素才逐项写全）
+    assert "按落点秒取用" in focus
+    assert "同一秒并发的姿势要素" in focus
+    assert "逐项写全、一项不丢" in focus
+    assert "不画不写——按秒取舍后的提示词没有缺陷" in focus
+    # ② 承接继承条款在位（段落非空 ⇒ 承接子句必须出现）
+    assert "仍然成立的姿势" in focus
+    # 2026-11-22 用户定案：示例一律**中性化**（原先的 NSFW 桥段示例已删），
+    # 且必须交代「第一人称的视角在提示词里到底怎么写」——机位是推出来的，不是指定的。
+    assert "视角写法·第一人称" in focus
+    assert "主体朝向" in focus
+    assert "叙事者视线·" in focus
+    assert "旁观机位英文词" in focus
+    assert "后入位" not in focus
+    assert "示例（中性场景）" in focus
+    # ③ 无出处接触细节禁令在位
+    assert "不得自造" in focus
+    # 既有 marker 逐字保留（追加式合同）
+    assert "只取锚点这一句" in focus
+    assert "不得画进本帧" in focus
+    assert out.endswith("锚点：" + anchor)
+
+
+def test_with_frame_focus_承接上一拍体位():
+    """第 146 刀（2026-11-22）：分镜锚点段常只有动作结果句，体位在上一拍——
+    `carry` 把上一拍已解析的体位接进落点块，供模型判定身体与支撑面；不传 ⇒ 零回归。"""
+    paragraph = "“唔咿❤”她把额头抵在木板上，声音陡然拔高。"
+    anchor = "她把额头抵在木板上，声音陡然拔高。"
+    carry = "从长椅滑跪落地→双膝磕在木板上→上身伏低，臀朝门方向抬起"
+    out = shot_plan.with_frame_focus(paragraph, anchor, carry=carry)
+    focus = out.split("【本帧落点】", 1)[1]
+
+    assert "【承接上一拍】" in focus
+    assert carry in focus
+    assert "身体与支撑面的关系" in focus
+    assert "不得换成另一个平面" in focus
+    # 既有锚点/定格合同逐字保留
+    assert "只取锚点这一句" in focus
+    assert out.endswith("锚点：" + anchor)
+    # 不传 carry ⇒ 逐字旧路径（该帧没有承接条款）
+    assert "【承接上一拍】" not in shot_plan.with_frame_focus(paragraph, anchor)
+
+
+def test_第146刀_趴跪臀呈现必须双手在臀上():
+    """2026-11-22 用户定案：趴/跪/伏 + 臀呈现 ⇒ 双手放在臀部上，不得撑地/枕臂；
+    手被占住下一拍接不上。明确写双手被绑 ⇒ 不覆盖。"""
+    contract = shot_plan.presenting_pose_contract(
+        "她愣了一下，随即膝盖挪动，把腰塌下去，臀肉翘起来。"
+    )
+    assert "双手放在臀部上" in contract
+    assert "不得撑地" in contract
+    # 不是呈现姿势 ⇒ 空串（零回归）
+    assert shot_plan.presenting_pose_contract("她坐在椅子上喝茶。") == ""
+    # 手确实被绑住 ⇒ 不覆盖
+    assert shot_plan.presenting_pose_contract("她跪在地上，臀肉翘起，双手被绑在背后。") == ""
+    # 落点块带姿势合同
+    out = shot_plan.with_frame_focus(
+        "她把腰塌下去，臀肉翘起来。", "她把腰塌下去，臀肉翘起来。",
+        pose_contract=contract,
+    )
+    focus = out.split("【本帧落点】", 1)[1]
+    assert "【姿势可用性】" in focus
+    assert "双手放在臀部上" in focus
+    assert "不得改写成撑地" in focus
+    # 不传 ⇒ 不出现该条款
+    assert "【姿势可用性】" not in shot_plan.with_frame_focus("她坐着。", "她坐着。")
+
+
+def test_with_frame_focus_单句静态锚点零回归():
+    """单句静态锚点：现有 marker 子串与锚点结尾逐字保留，结果瞬间＝该句本身（无副作用）。"""
+    out = shot_plan.with_frame_focus("", "她站着。")
+    assert out.startswith("【本帧落点】首帧的定格画面")
+    assert "只取锚点这一句" in out
+    assert "不写过程、不写后续动作" in out
+    assert out.endswith("锚点：她站着。")
 
 
 def test_plan_sets_image_time_s():
@@ -962,3 +1232,543 @@ def test_scene_group_splits_on_locale_change_without_explicit_cue():
     plan = shot_plan.build_shot_plan(anchors, text, total_s=10)
 
     assert plan.items[0].scene_key != plan.items[1].scene_key
+
+
+def test_第115刀_叙事者别名剔除_第一人称收元语言名():
+    """判据把叙事者写成「叙事者/镜头角色」时也要剔出主体（旧按名剔除剔不掉）。"""
+    names = ["叙事者", "镜头角色", "腓特烈"]
+    assert shot_plan.filter_narrator_subjects(
+        names, narrator="", viewpoint="first_person") == ["腓特烈"]
+    # 本名＋别名一起剔。
+    assert shot_plan.filter_narrator_subjects(
+        ["洛渊", "腓特烈"], narrator="洛渊", viewpoint="first_person") == ["腓特烈"]
+    # 第三人称不动（零回归）。
+    assert shot_plan.filter_narrator_subjects(
+        names, viewpoint="third_person") == names
+    # 未指明人称不动（零回归锁）。
+    assert shot_plan.filter_narrator_subjects(names) == names
+
+
+def test_第115刀_人物性判定_物件群像不是人物():
+    assert shot_plan.is_person_subject("蛮啾") is False
+    assert shot_plan.is_person_subject("戒指") is False
+    assert shot_plan.is_person_subject("魔戒") is False
+    assert shot_plan.is_person_subject("粉戒") is False
+    assert shot_plan.is_person_subject("牵引绳") is False
+    assert shot_plan.is_person_subject("项圈") is False
+    assert shot_plan.is_person_subject("腓特烈") is True
+    assert shot_plan.is_person_subject("红发的女人") is True
+    assert shot_plan.is_person_subject("") is False
+
+
+def test_framing_core_longest_match_first():
+    """景别核心词最长优先：中近景不能读成中景/近景，大特写不能读成特写。"""
+    assert shot_plan.framing_core("中近景，主体占画面三分之二") == "中近景"
+    assert shot_plan.framing_core("大特写") == "大特写"
+    assert shot_plan.framing_core("远景低位仰拍") == "远景"
+    assert shot_plan.framing_core("全身 / 低机位仰角") == "全身"
+    assert shot_plan.framing_core("两人交叠姿势") == ""
+
+
+def test_image_beat_framing_skips_wording_only_difference():
+    """同景别的措辞/姿态细化不覆盖锚点构图（否则「两人交叠姿势」会进构图槽）。"""
+    item = _image_beat_item(anchor="她侧身站着，像在等谁。")
+    item.framing = "中景，侧身偏头"
+    item.video_beats[1]["framing"] = "中景，侧身"
+    assert shot_plan.image_beat_framing(item) == ""
+
+    item2 = _image_beat_item(anchor="她侧身站着，像在等谁。")
+    item2.framing = "中景"
+    item2.video_beats[1]["framing"] = "中景，两人交叠姿势"
+    assert shot_plan.image_beat_framing(item2) == ""
+
+
+def test_image_beat_framing_applies_when_core_size_differs():
+    item = _image_beat_item(anchor="她侧身站着，像在等谁。")
+    item.framing = "近景"
+    item.video_beats[1]["framing"] = "特写"
+    assert shot_plan.image_beat_framing(item) == "特写"
+
+
+def test_image_beat_framing_applies_when_anchor_has_no_size_word():
+    """锚点整镜没有景别词（只有姿态）⇒ 照常采用该拍景别。"""
+    item = _image_beat_item(anchor="她侧身站着，像在等谁。")
+    item.framing = "侧身偏头"
+    item.video_beats[1]["framing"] = "胸特写"
+    assert shot_plan.image_beat_framing(item) == "胸特写"
+
+
+def test_image_beat_note_prefers_effective_framing():
+    """note 以生效值为准：调用方传空则回落 beat 自身的 framing（向后兼容）。"""
+    beat = {"framing": "中景，两人交叠姿势"}
+    assert "景别 中景，两人交叠姿势" in shot_plan.image_beat_note(beat, 3)
+    assert "景别 特写" in shot_plan.image_beat_note(beat, 3, framing="特写")
+
+
+def test_merge_beats_to_limit_keeps_all_text():
+    """第 131b 刀：超 4 段**等比合并**，不再丢尾部（堕落全文覆盖实测丢过 12 段画面）。"""
+    beats = [
+        {"duration_s": 2, "framing": "远景", "description": "门口空着", "cut": False},
+        {"duration_s": 2, "description": "她推门进来", "cut": True},
+        {"duration_s": 2, "description": "她走到台前", "cut": False},
+        {"duration_s": 2, "description": "她抬起手", "cut": True, "viewpoint": "pov"},
+        {"duration_s": 2, "description": "她把戒指放在台上", "cut": False},
+        {"duration_s": 2, "description": "她退后一步", "cut": True},
+    ]
+    merged = shot_plan.scene_illustration.merge_beats_to_limit(beats, 4)
+
+    assert len(merged) == 4
+    text = "；".join(str(beat.get("description") or "") for beat in merged)
+    for needle in ("门口空着", "她推门进来", "她走到台前", "她抬起手",
+                   "她把戒指放在台上", "她退后一步"):
+        assert needle in text, f"合并丢了内容：{needle}"
+    assert sum(int(beat.get("duration_s") or 0) for beat in merged) == 12
+    assert any(beat.get("viewpoint") == "pov" for beat in merged)
+
+
+def test_merge_beats_to_limit_is_noop_at_or_below_limit():
+    beats = [{"duration_s": 2, "description": f"第{i}段"} for i in range(4)]
+    merged = shot_plan.scene_illustration.merge_beats_to_limit(beats, 4)
+    assert merged == beats
+
+
+def test_fit_video_beats_five_segments_keep_tail():
+    """`fit_video_beats` 对 5 段输入：末段内容必须还在（改前直接 break 丢弃）。"""
+    fitted = shot_plan.fit_video_beats([
+        {"duration_s": 2, "description": "一"},
+        {"duration_s": 2, "description": "二"},
+        {"duration_s": 2, "description": "三"},
+        {"duration_s": 2, "description": "四"},
+        {"duration_s": 2, "description": "五（原本被丢）"},
+    ])
+    assert len(fitted) <= 4
+    joined = "；".join(beat["description"] for beat in fitted)
+    assert "五（原本被丢）" in joined
+    assert sum(beat["duration_s"] for beat in fitted) == 10
+
+
+def test_同一锚点不因_locale_差异切场():
+    """同一句锚点（正文偏移相同）不可能换场：判据给同一句两次、locale 各猜一个时，
+    必须留在同一 scene_key，否则「一图多拍」被拆成两支视频（2026-11-20 堕落实测）。"""
+    text = "她侧过头含住。\n\n我抓住牵引绳往上提。"
+    anchors = [
+        {"anchor": "她侧过头含住。", "shot_type": "cut", "locale": "畜栏",
+         "composition": "特写", "video_beats": [{"duration_s": 3, "description": "特写画面"}]},
+        {"anchor": "她侧过头含住。", "shot_type": "cut", "locale": "室内",
+         "composition": "中近景", "video_beats": [{"duration_s": 3, "description": "中近景画面"}]},
+    ]
+    items = shot_plan.assign_scene_anchors(anchors, text)
+    assert len({str(item.get("scene_key")) for item in items}) == 1
+
+
+def test_合并超四拍时保留全部文本():
+    """`_merge_anchor_into` 超 4 拍走合并，不截断（此前 `beats[:4]` 会丢尾部）。"""
+    previous = {
+        "video_beats": [
+            {"duration_s": 2, "description": "主1"},
+            {"duration_s": 2, "description": "主2"},
+        ],
+        "subjects": [], "paragraphs": [1], "score": 10,
+    }
+    current = {
+        "video_beats": [
+            {"duration_s": 2, "description": f"近{i}"} for i in range(1, 5)
+        ],
+        "subjects": [], "paragraphs": [2], "score": 5, "original_index": 9,
+    }
+
+    shot_plan._merge_anchor_into(previous, current)
+
+    assert len(previous["video_beats"]) == 4
+    joined = "；".join(str(beat["description"]) for beat in previous["video_beats"])
+    for needle in ("主1", "主2", "近1", "近2", "近3", "近4"):
+        assert needle in joined, f"合并丢了内容：{needle}"
+    assert previous["paragraphs"] == [1, 2]
+
+
+def test_fit_video_beats_merges_identical_adjacent_beats():
+    """同一格被写两条（画面+动作都同）⇒ 不新增一拍，时长并入上一拍。"""
+    fitted = shot_plan.fit_video_beats([
+        {"duration_s": 3, "description": "甲", "subject_motion": "站"},
+        {"duration_s": 3, "description": "乙", "subject_motion": "腰弓起"},
+        {"duration_s": 3, "description": "乙", "subject_motion": "腰弓起"},
+        {"duration_s": 3, "description": "丙", "subject_motion": "垂头"},
+    ])
+    assert len(fitted) == 3
+    assert [beat["description"] for beat in fitted] == ["甲", "乙", "丙"]
+    assert fitted[1]["duration_s"] == 6
+
+
+def test_merge_beats_to_limit_keeps_first_framing():
+    """景别/机位在一拍内部不换：合并取组内首个非空，不拼成「特写；中近景」。"""
+    merged = shot_plan.scene_illustration.merge_beats_to_limit([
+        {"duration_s": 2, "framing": "特写", "camera_position": "平视", "description": "一"},
+        {"duration_s": 2, "framing": "中近景", "camera_position": "俯视", "description": "二"},
+        {"duration_s": 2, "description": "三"},
+    ], 2)
+    assert merged[0]["framing"] == "特写"
+    assert merged[0]["camera_position"] == "平视"
+    assert "；" not in merged[0]["framing"]
+    assert "一" in merged[0]["description"] and "二" in merged[0]["description"]
+
+
+def test_merge_fragmented_anchors_refuses_new_subject():
+    """引入新主体（蛮啾/旁人）不许并：一张图锁在第一格，后面几拍会画别的人。"""
+    base = {
+        "shot_type": "cut", "scene_key": "scene-0", "composition": "中景",
+        "video_beats": [{"duration_s": 3, "description": "主画面"}],
+    }
+    anchors = [
+        {**base, "anchor": "她站在台前。", "subjects": ["腓特烈"]},
+        {**base, "anchor": "蛮啾跳上桌子。", "subjects": ["蛮啾"]},
+    ]
+    merged = shot_plan.merge_fragmented_anchors(anchors, max_seconds=15)
+    assert len(merged) == 2, "引入新主体必须保持两镜"
+
+    ok = [
+        {**base, "anchor": "她站在台前。", "subjects": ["腓特烈"]},
+        {**base, "anchor": "她的胸口起伏。", "subjects": ["腓特烈"], "composition": "胸口特写"},
+    ]
+    assert len(shot_plan.merge_fragmented_anchors(ok, max_seconds=15)) == 1
+
+
+def test_carry_entities_collects_people_and_props():
+    """承载实体＝人物 + 道具/服装（扫 ``anchor``/framing/subject_motion/beats 的中文文本）。"""
+    anchor = {
+        "anchor": "她把项圈扣好，手指按在锁扣上。",
+        "framing": "中近景", "subjects": ["腓特烈"],
+        "image_facts": ["a leather collar around her neck"],
+    }
+    got = shot_plan.carry_entities(anchor)
+    assert "腓特烈" in got
+    assert "项圈" in got
+    # 英文 image_facts 与中文词表不同空间：不单独进集合（只参与文本扫描）。
+    assert "collar" not in got
+
+
+def test_can_carry_rejects_new_prop_and_allows_same_entities():
+    """后续拍出现这张图里没有的道具 ⇒ 承载不了；实体全在 ⇒ 能承载（动作可以不同）。"""
+    previous = {
+        "anchor": "她站在台前，婚纱的裙撑撑得很开。",
+        "subjects": ["腓特烈"],
+        "image_facts": ["the wedding gown bunched up"],
+    }
+    same = {"anchor": "她低头看自己的裙摆。", "subjects": ["腓特烈"]}
+    new_prop = {"anchor": "我拿起项圈绕到她颈后。", "subjects": ["腓特烈"]}
+    new_actor = {"anchor": "蛮啾跳上桌子。", "subjects": ["蛮啾"]}
+
+    assert shot_plan.can_carry(previous, same) is True
+    assert shot_plan.can_carry(previous, new_prop) is False
+    assert shot_plan.can_carry(previous, new_actor) is False
+
+
+def test_merge_fragmented_anchors_uses_carry_capacity():
+    """承载度作为合并依据：同实体（不同动作）可并；引入项圈/蛮啾必须独立成镜。"""
+    base = {
+        "shot_type": "cut", "scene_key": "scene-0", "composition": "中景",
+        "video_beats": [{"duration_s": 3, "description": "主画面"}],
+    }
+    anchors = [
+        {**base, "anchor": "她站在台前，婚纱的裙撑撑得很开。", "subjects": ["腓特烈"],
+         "image_facts": ["the wedding gown bunched up"]},
+        {**base, "anchor": "她低头看自己的裙摆。", "subjects": ["腓特烈"]},
+        {**base, "anchor": "我拿起项圈绕到她颈后。", "subjects": ["腓特烈"]},
+    ]
+    merged = shot_plan.merge_fragmented_anchors(anchors, max_seconds=15)
+    assert len(merged) == 2, "第二条能承载、第三条引入项圈必须断开"
+    assert merged[0]["merged_from"]
+
+
+# ── 第 167 刀（C）：锚点三级定位 ─────────────────────────────────────────
+
+def test_C三级定位_精确命中偏移与旧实现逐字节一致():
+    text = "她站在门口。\n\n她走到沙发前坐下。"
+    for anchor in ("她站在门口。", "她走到沙发前坐下。", text):
+        location = shot_plan.locate_shot_anchor(text, anchor)
+        assert location["tier"] == "exact"
+        assert location["offset"] == scene_illustration.illustration_anchor_offset(text, anchor)
+        assert location["similarity"] == 1.0
+
+
+def test_C三级定位_差两字走模糊且不丢():
+    paragraph = ("旧仓库的木门被拆掉了一半，剩下的门框上缠着白纱，海风从缺口灌进来，"
+                 "把纱吹得鼓成一团又一团。")
+    text = f"{paragraph}\n\n她走进来。"
+    near = paragraph.replace("鼓成", "")
+
+    location = shot_plan.locate_shot_anchor(text, near)
+
+    exact = scene_illustration.illustration_anchor_offset(text, paragraph)
+
+    assert location["tier"] == "fuzzy"
+    assert location["offset"] is not None
+    assert abs(location["offset"] - exact) <= 8, "模糊命中应落在被复制段落附近"
+    assert location["similarity"] >= shot_plan.ANCHOR_FUZZY_MIN_RATIO
+
+
+def test_C三级定位_完全不存在丢槽且不回退高潮段():
+    text = "仓库很安静。\n\n她浑身痉挛，高潮喷出，奶水溅了一地。\n\n事后她靠在他肩上。"
+    # 旧入口会回退到高潮段；分镜口必须失败关闭。
+    assert scene_illustration.illustration_anchor_offset(text, "虚构锚点") is not None
+
+    location = shot_plan.locate_shot_anchor(text, "虚构锚点")
+
+    assert location["tier"] == "missing"
+    assert location["offset"] is None
+
+
+def test_C丢槽_assign_scene_anchors报警且移除():
+    text = "她站在门口。\n\n她走到沙发前坐下。"
+    items = [
+        {"anchor": "她站在门口。", "shot_type": "cut"},
+        {"anchor": "正文完全没有这句幻觉锚点。", "shot_type": "cut"},
+    ]
+    warnings: list[str] = []
+
+    kept = shot_plan.assign_scene_anchors(items, text, warnings=warnings)
+
+    assert [item["anchor"] for item in kept] == ["她站在门口。"]
+    assert any("定位失败" in warning for warning in warnings)
+
+
+def test_C幽灵重复_近似establish同位去重():
+    first = "旧仓库的木门被拆掉了一半，剩下的门框上缠着白纱，海风灌进来。"
+    text = f"{first}\n\n她走进来。"
+    items = [
+        {"anchor": first, "shot_type": "establish"},
+        {"anchor": "她走进来。", "shot_type": "cut"},
+        {"anchor": first.replace("白纱", "白布"), "shot_type": "establish"},
+    ]
+    warnings: list[str] = []
+
+    kept = shot_plan.assign_scene_anchors(items, text, warnings=warnings)
+
+    assert len(kept) == 2
+    assert any("去重" in warning for warning in warnings)
+    assert len({item["scene_key"] for item in kept}) == 1
+
+
+def test_C派发口_分镜锚点同样三级定位且写标记():
+    from app.services import agency_illustration_actors
+
+    text = "她站在门口。\n\n她走到沙发前坐下。"
+    exact = {"anchor": "她站在门口。", "video_mode": "shots"}
+    expected = scene_illustration.snap_offset_to_paragraph_end(
+        text, scene_illustration.illustration_anchor_offset(text, "她站在门口。"))
+    assert agency_illustration_actors._illustration_anchor_offset(text, exact) == expected
+
+    fuzzy = {"anchor": "她站在门内。", "video_mode": "shots"}
+    offset = agency_illustration_actors._illustration_anchor_offset(text, fuzzy)
+    assert offset is not None
+    assert fuzzy["anchor_relocated"] is True
+    assert fuzzy["anchor_similarity"] >= shot_plan.ANCHOR_FUZZY_MIN_RATIO
+
+    missing = {"anchor": "正文没有的幻觉句。", "video_mode": "shots"}
+    assert agency_illustration_actors._illustration_anchor_offset(text, missing) is None
+    assert missing["anchor_missing"] is True
+
+
+# ── T171（2026-11-24）：帧级取材窗口进数据层 ──────────────────────────────
+
+def test_T171_取材窗口把环境句与人物句分开且换序结论不变():
+    """T171 验收：环境锚点 ⇒ 入画块只有环境；人物句只作补充（顺序无关）。
+
+    T177 起窗口拆成三块（入画 / 锚点之前 / 锚点之后）：锚点**之前**的动作与锚点**之后**
+    的同段补充不再混成一个字符串——前者严格禁止入画，后者只允许补静态可见内容。
+    这里按「换序」两种排法验证：无论人物句在前还是在后，它都**不在入画块里**。
+    """
+    env = "仓库的铁皮门半开着，地上是一层薄霜。"
+    person = "她把剑搁在门后，转身走进来。"
+    for narrative in (env + person, person + env):
+        in_frame, before, after = shot_plan.frame_scope_blocks(narrative, env)
+        assert in_frame == env
+        rest = before + after
+        assert person.rstrip("。") in rest and env not in rest
+        note = shot_plan.frame_scope_note(narrative, env)
+        assert note.startswith("【本帧入画（只画这一块）】" + env)
+        # 人物句出现在哪一块取决于它相对锚点的位置，两块标题都必须表达「不得画动作」。
+        assert ("【锚点之后的同段补充（" in note) or ("【锚点之前（" in note)
+        assert "不得画进本帧" in note or "不得写入其中的动作过程" in note
+
+
+def test_T171_只有纯环境锚点的establish才清空人物():
+    """不变量：establish + 无人物信号 ⇒ 清人；锚点点名角色 ⇒ 保留（2026-11-11 定案）。"""
+    assert shot_plan.environment_only_establish("establish", "仓库的铁皮门半开着，地上有一层薄霜。")
+    assert not shot_plan.environment_only_establish("establish", "她把剑搁在门后。")
+    # 非 establish 不受本不变量约束
+    assert not shot_plan.environment_only_establish("cut", "仓库的铁皮门半开着。")
+
+
+def test_T171_图片窗口与视频节拍窗口同源同界():
+    """图片锁在第 2 拍 ⇒ 窗口＝该拍偏移量；图片秒数被挪出该拍 ⇒ 自检报错。"""
+    beats = [
+        {"framing": "远景", "duration_s": 2, "description": "门被推开"},
+        {"framing": "中景", "duration_s": 3, "description": "她走进来"},
+        {"framing": "近景", "duration_s": 2, "description": "她抬头"},
+    ]
+    item = shot_plan.ShotPlanItem(
+        shot_index=0, shot_type="cut", start_anchor="她走进来，抬头看向窗边。",
+        end_anchor="", transition_desc="", duration_s=7, video_mode="shot_cut",
+        image_key="i0", end_image_key="", image_time_s=0, image_timing="at",
+        video_beats=beats,
+    )
+    # 秒数是 `resolve_image_position` 的产物（生产同口径），手写会与选拍结果不一致。
+    item.image_time_s, item.image_timing = shot_plan.resolve_image_position(item)
+    scope = shot_plan.frame_scope_for_item(item)
+    assert scope["source"] == "beat"
+    # 窗口必须与 `image_beat`（图片那一拍）同一拍：偏移量由 `_beat_seconds` 累加
+    beat = shot_plan.image_beat(item)
+    assert beats.index(beat) == scope["beat_index"]
+    start = sum(b["duration_s"] for b in beats[:scope["beat_index"]])
+    assert (scope["beat_start_s"], scope["beat_end_s"]) == (
+        start, start + beats[scope["beat_index"]]["duration_s"])
+    assert shot_plan.frame_scope_alignment_errors(item, scope) == []
+
+    moved = shot_plan.ShotPlanItem(
+        shot_index=0, shot_type="cut", start_anchor=item.start_anchor, end_anchor="",
+        transition_desc="", duration_s=7, video_mode="shot_cut", image_key="i0",
+        end_image_key="", image_time_s=1, image_timing="at", video_beats=beats,
+    )
+    errors = shot_plan.frame_scope_alignment_errors(moved, scope)
+    assert any("不在本拍窗口" in error for error in errors), errors
+
+
+def test_T171_move镜窗口等于整镜():
+    item = shot_plan.ShotPlanItem(
+        shot_index=1, shot_type="move", start_anchor="她推门进来。", end_anchor="她坐下。",
+        transition_desc="跟随前移", duration_s=5, video_mode="shot_move",
+        image_key="i1", end_image_key="i2", image_time_s=0,
+    )
+    scope = shot_plan.frame_scope_for_item(item)
+    assert scope["source"] == "anchor"
+    assert (scope["beat_start_s"], scope["beat_end_s"]) == (0, 5)
+
+# ── T174-1：节拍落点观测（只观测，不改产物）────────────────────────────────
+
+_BEAT_SCOPE_TEXT = (
+    "仓库西侧那扇铁门半开着一道缝，风从缝里挤进来。"
+    "她扶着长椅靠背慢慢站起来，裙摆扫过地板。"
+    "他伸手把茶杯放到桌上，杯底磕出一声轻响。"
+)
+_BEAT_SCOPE_START = _BEAT_SCOPE_TEXT.find("她扶着长椅")
+_BEAT_SCOPE_END = _BEAT_SCOPE_TEXT.find("他伸手把茶杯")
+
+
+def _scope_item(beats: list[dict]):
+    return shot_plan.ShotPlanItem(
+        shot_index=1, shot_type="cut", start_anchor="她扶着长椅靠背慢慢站起来",
+        end_anchor="", transition_desc="", duration_s=8, video_mode="shot_cut",
+        image_key="i1", end_image_key="",
+        start_offset=_BEAT_SCOPE_START, end_offset=_BEAT_SCOPE_END,
+        video_beats=beats,
+    )
+
+
+def test_T174_节拍落点_本镜区间内的拍判为inside():
+    item = _scope_item([{
+        "description": "她扶着长椅靠背慢慢站起来；裙摆扫过地板",
+        "subject_motion": "",
+    }])
+    report = shot_plan.beat_scope_report(_BEAT_SCOPE_TEXT, item)
+    assert report[0]["verdict"] == "inside", report
+    assert report[0]["hits"] >= 2
+
+
+def test_T174_节拍落点_全在锚点之前判为before_anchor():
+    """D1 的核心场景：第 0 拍演的是**上一镜**的内容（全落在本镜区间之前）。"""
+    item = _scope_item([{
+        "description": "仓库西侧那扇铁门半开着一道缝；风从缝里挤进来",
+        "subject_motion": "",
+    }])
+    report = shot_plan.beat_scope_report(_BEAT_SCOPE_TEXT, item)
+    assert report[0]["verdict"] == "before_anchor", report
+
+
+def test_T174_节拍落点_命中不足时判unknown而不是硬猜():
+    """宁缺勿猜：改写文本常常一个片段都定位不到，此时必须 unknown。"""
+    item = _scope_item([{
+        "description": "完全无法在正文里定位的改写描述；另一句同样定位不到",
+        "subject_motion": "",
+    }])
+    report = shot_plan.beat_scope_report(_BEAT_SCOPE_TEXT, item)
+    assert report[0]["verdict"] == "unknown", report
+    assert report[0]["hits"] == 0
+
+
+def test_T174_节拍落点_不改产物只产观测():
+    """报告只有观测字段，不含任何「应删除哪拍」之类指令。"""
+    item = _scope_item([{"description": "她扶着长椅靠背慢慢站起来；裙摆扫过地板"}])
+    before = [dict(beat) for beat in item.video_beats]
+    report = shot_plan.beat_scope_report(_BEAT_SCOPE_TEXT, item)
+    assert item.video_beats == before, "观测不得修改 item"
+    assert set(report[0]) == {"beat_index", "hits", "segments", "offset", "verdict"}
+
+# ── T177：判据中性指代归一（单角色还原，多角色不猜）──────────────────────────
+
+def test_T177_单角色时把中性指代还原成本名():
+    """判据在正文不再出现真名的段落里会写 `the primary adult character`。
+
+    不还原 ⇒ 下游查条目/绑底图全部落空 ⇒ 外貌卡整段消失 ⇒ LLM 自编外貌
+    （真机实测：写成「黑发、纤细」，而角色是暗黄长发、近两米）。
+    """
+    warnings: list[str] = []
+    out = shot_plan.normalize_anchor_subjects(
+        [
+            {"original_index": 0, "subjects": ["甲"]},
+            {"original_index": 1, "subjects": ["the primary adult character"]},
+            {"original_index": 2, "subjects": ["The primary adult character"]},  # 大小写两种都要认
+            {"original_index": 3, "subjects": []},
+        ],
+        ["甲"], warnings=warnings,
+    )
+    assert out[0]["subjects"] == ["甲"], "本名必须原样保留"
+    assert out[1]["subjects"] == ["甲"], "小写标签未还原"
+    assert out[2]["subjects"] == ["甲"], "首字母大写标签未还原"
+    assert out[3]["subjects"] == [], "空 subjects（真空镜）不得被填人"
+    assert any("已还原" in w for w in warnings), warnings
+
+
+def test_T177_多角色时不做映射且告警():
+    """序数（primary/second）是否等于角色表顺序无法判定。
+
+    猜错会把 A 的外貌安到 B 身上——那比「缺一张外貌卡」更坏，所以宁可不映射。
+    """
+    warnings: list[str] = []
+    anchors = [{"original_index": 0, "subjects": ["the primary adult character"]}]
+    out = shot_plan.normalize_anchor_subjects(anchors, ["甲", "乙"], warnings=warnings)
+
+    assert out[0]["subjects"] == ["the primary adult character"], "多角色不得猜映射"
+    assert any("不做映射" in w for w in warnings), warnings
+
+
+def test_T177_无候选角色时不做映射():
+    warnings: list[str] = []
+    anchors = [{"original_index": 0, "subjects": ["the primary adult character"]}]
+    out = shot_plan.normalize_anchor_subjects(anchors, [], warnings=warnings)
+    assert out[0]["subjects"] == ["the primary adult character"]
+    assert any("不做映射" in w for w in warnings), warnings
+
+
+def test_T177_不动判据自造的画面主体():
+    """归一化只认**完全等于**中性指代的条目，别的一律不动（不扩大改动面）。"""
+    out = shot_plan.normalize_anchor_subjects(
+        [{"original_index": 0, "subjects": ["甲", "某个群演名", "蛮啾"]}],
+        ["甲"],
+    )
+    assert out[0]["subjects"] == ["甲", "某个群演名", "蛮啾"]
+
+
+def test_T177_build_shot_plan_入口已接线():
+    """唯一入口：`build_shot_plan` 必须在 `prepare_storyboard_anchors` 之前归一。"""
+    text = "甲站在门口。她转过身来。"
+    anchors = [
+        {"anchor": "甲站在门口", "shot_type": "cut", "original_index": 0,
+         "subjects": ["甲"], "score": 80, "duration_s": 3},
+        {"anchor": "她转过身来", "shot_type": "cut", "original_index": 1,
+         "subjects": ["the primary adult character"], "score": 80, "duration_s": 3},
+    ]
+    plan = shot_plan.build_shot_plan(
+        [dict(a) for a in anchors], text, main_actors=["甲"],
+    )
+    assert any("已还原" in w for w in plan.warnings), plan.warnings
+

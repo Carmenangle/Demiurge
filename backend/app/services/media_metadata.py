@@ -320,6 +320,7 @@ def _exif_comment(exif: Any) -> str:
 def extract_image_metadata(path: str | Path) -> dict[str, Any]:
     """读图片文件 → {kind, format, width, height, source, prompt, negativePrompt, params}。"""
     from PIL import Image  # 局部导入：只有导入链需要 Pillow
+    from app.services import image_guard  # noqa: F401 — 解码像素上限属主
 
     target = Path(path)
     result: dict[str, Any] = {

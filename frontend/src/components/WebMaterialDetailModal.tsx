@@ -7,10 +7,11 @@
 // 分开两个分区各自可复制；GBC 打标后自动产官方布局 JSON，这里只留复制入口。
 import { useEffect } from "react";
 import { useOverlayRoute } from "../lib/overlayRoute";
-import { Copy, Trash2, ExternalLink, Send, X } from "lucide-react";
+import { Copy, FolderOpen, Trash2, ExternalLink, Send, X } from "lucide-react";
 
 import { openLightbox } from "./Lightbox";
 import { CopyButton } from "./CopyButton";
+import { openWebMaterialFolder } from "../api/ai";
 import type { SavedGbc, WebMaterial } from "../api/ai";
 import { safeExternalHref } from "../lib/externalUrl";
 import { TAG_MODE_HINT, TAG_MODES } from "../lib/repoGalleryShared";
@@ -47,11 +48,13 @@ function Section({ title, extra, children, first = false }: {
 }
 
 export function WebMaterialDetailModal({
-  item, onClose, onDelete, onNotify, onSendToChat, onSendAsRecipe,
+  item, outputDir, onClose, onDelete, onNotify, onSendToChat, onSendAsRecipe,
   tagMode, onTagMode, onRunTag, tagBusy, tagError, tagSummary,
   reverseTags, reverseTagLabel, gbc, mossBusy, mossError,
 }: {
   item: WebMaterial;
+  /** 作品库根（仓库文件夹）：打开文件夹地址要传给后端做同款 output_dir 校验 */
+  outputDir?: string;
   onClose: () => void;
   onDelete?: (filename: string) => void;
   onNotify?: (msg: string, kind?: "success" | "error") => void;
@@ -93,6 +96,23 @@ export function WebMaterialDetailModal({
       onNotify?.(`已复制${what}：${text.length > 40 ? text.slice(0, 40) + "…" : text}`, "success");
     } catch {
       onNotify?.("复制失败（浏览器未授权剪贴板）", "error");
+    }
+  };
+
+  // 打开文件夹地址（与聊天产物卡「在资源管理器中定位」同口径）：只传 filename，
+  // 后端 jail 到 _web_materials/；没有仓库根/文件已删时给明确降级，不静默失败。
+  const openFolder = async () => {
+    if (!outputDir) {
+      onNotify?.("尚未配置仓库文件夹，无法定位（设置 → 路径与代理）", "error");
+      return;
+    }
+    try {
+      const res = await openWebMaterialFolder(outputDir, item.filename);
+      onNotify?.(res.ok
+        ? `已在资源管理器中定位：${item.filename}`
+        : "打开文件夹失败：文件可能已被移动或删除", res.ok ? "success" : "error");
+    } catch (e) {
+      onNotify?.(`打开文件夹失败：${(e as Error).message || "未知原因"}`, "error");
     }
   };
 
@@ -360,6 +380,15 @@ export function WebMaterialDetailModal({
                     </div>
                   </div>
                 )}
+                {gbc.moss_layout?.audit?.warnings && gbc.moss_layout.audit.warnings.length > 0 && (
+                  <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.7 }}>
+                    <strong>画面审计</strong>
+                    <span style={{ color: "var(--text-muted)" }}>（标签与画面对账，建议补标签）</span>
+                    {gbc.moss_layout.audit.warnings.map((w, i) => (
+                      <div key={`audit-${i}`} style={{ color: "var(--warning, #c80)" }}>{w}</div>
+                    ))}
+                  </div>
+                )}
               </Section>
             )}
           </div>
@@ -383,6 +412,10 @@ export function WebMaterialDetailModal({
               <Send size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />发送至对话
             </button>
           )}
+          <button className="btn" title="在系统资源管理器中定位这张素材文件（打开所在文件夹）"
+            onClick={() => void openFolder()}>
+            <FolderOpen size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />打开文件夹地址
+          </button>
           <button className="btn primary" onClick={onClose}>关闭</button>
         </div>
       </div>

@@ -35,8 +35,15 @@ from app.services import plan_compiler as pm
 # legacy* 参照实现：改造前内联判定（逐字抄自 plan_compiler_node）
 # ---------------------------------------------------------------------------
 def _legacy_approval_word(text):
-    """逐字抄自 plan_compiler_node L661-665（正则 + group 归一）。"""
-    m = re.match(r"^\s*(批准|同意|执行|确认|approve|ok|好|取消|cancel|撤销)\s*$",
+    """审批词判定的参照实现。
+
+    ⚠ 本条**不再是"改造前逐字抄录"**：2026-11-29 审计 R4 O-1 用户定案收窄词表
+    （删掉软词 `ok`/`好`）。等价锁的本意是「抽成接缝前后行为零变化」，收窄词表是
+    **有意的行为变更**，故参照实现同步跟进——锁仍然成立（接缝与参照逐点相等），
+    只是基准从「2026-09-16 内联版」前移到了「O-1 收窄后」。
+    清单边界的独立回归在 `test_approval_word_o1_收窄` 里（不依赖本参照）。
+    """
+    m = re.match(r"^\s*(批准|同意|执行|确认|approve|cancel|取消|撤销)\s*$",
                  text, flags=re.IGNORECASE)
     if not m:
         return None

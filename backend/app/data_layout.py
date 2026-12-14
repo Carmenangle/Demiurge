@@ -111,6 +111,7 @@ _USERDATA: dict[str, tuple[str, str]] = {
     "backgrounds": (PRODUCT, DIR),
     "wallpapers": (PRODUCT, DIR),
     "agent_knowledge": (PRODUCT, DIR),  # 用户固化的技能/知识文档
+    "plugins": (PRODUCT, DIR),  # v0.3 插件运行时：用户外部插件包（plugin.json/代码）+ 禁用清单 disabled.json
     "flow_docs": (PRODUCT, DIR),
     # 以下六项 P0 暂按「不可再生 ⇒ 产物」归类，用户可否决（否决只改本表一处）
     "agents.json": (PRODUCT, FILE),

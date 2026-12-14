@@ -346,13 +346,13 @@ def start(pack_dir: str, python_exe: str = "", proxy: str = "",
     return {"already_running": False}
 
 
-_GIT_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
+GIT_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
 
 
 def install_target(comfy_path: str, repository: str) -> Path:
     """校验仓库地址并解析 custom_nodes 内的唯一目标目录。"""
     parsed = urlparse(repository.strip())
-    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _GIT_HOSTS:
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in GIT_HOSTS:
         raise ValueError("节点仓库只允许 GitHub、GitLab 或 Bitbucket 的 HTTPS 地址。")
     name = Path(parsed.path.rstrip("/")).name
     if name.lower().endswith(".git"):

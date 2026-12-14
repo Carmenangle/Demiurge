@@ -31,9 +31,10 @@ from app.config import PROMPT_TEMPLATES_DIR
 from app.services.image_prompt_profile_templates import (
     ANIMA_NEGATIVE_TAGS,
     ANIMA_QUALITY_TAGS,
-    _SYSTEMS,
     missing_redline_anchors,
+    system_text_for,
 )
+from app.services.output_lang import output_lang_from_state
 from app.services import video_prompt
 
 # ── 协议族 ────────────────────────────────────────────────────────────────────
@@ -117,8 +118,11 @@ def _path(template_id: str) -> Path:
 
 # ── 内置模版投影（只读；不落盘）───────────────────────────────────────────────
 
-def builtin_view(kind: str) -> dict:
-    """内置默认模版全文投影（供工作台展示/克隆；内容由代码常量现算）。"""
+def builtin_view(kind: str, lang: str = "zh") -> dict:
+    """内置默认模版全文投影（供工作台展示/克隆；内容由代码常量现算）。
+
+    lang（2026-11-29 生成语言）：图像档的 system_text 取对应指令语言变体
+    （缺变体回退 zh）；克隆后红线保存锁按语言集合校验。"""
     if kind not in KINDS:
         raise ValueError(f"未知模版协议族：{kind}")
     view: dict[str, Any] = {
@@ -131,7 +135,7 @@ def builtin_view(kind: str) -> dict:
         "redline_lock": True,
     }
     if kind in IMAGE_KINDS:
-        system = _SYSTEMS[kind]
+        system = system_text_for(kind, lang)
         view.update({
             "system_text": system,
             "extra_instructions": "",
@@ -156,9 +160,10 @@ def builtin_view(kind: str) -> dict:
 
 
 def list_builtins(kind: str = "") -> list[dict]:
-    """全部内置模版投影（可按 kind 过滤）。"""
+    """全部内置模版投影（可按 kind 过滤）；指令语言随 user_state 生成语言。"""
     kinds = (kind,) if kind else KINDS
-    return [builtin_view(k) for k in kinds if k in KINDS]
+    lang = output_lang_from_state()
+    return [builtin_view(k, lang) for k in kinds if k in KINDS]
 
 
 # ── 校验（保存 + 加载共用）────────────────────────────────────────────────────

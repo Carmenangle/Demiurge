@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  childFolderCards, childGroupCards, findSiblingGroup, groupAncestorPath, groupFolderCards,
-  repoFolderCards, sortFolderCards,
+  childFolderCards, childGroupCards, findSiblingGroup, groupAncestorPath, groupDisplayPath, groupFolderCards,
+  mergeSameDirNames, repoFolderCards, repoGroupCards, sortFolderCards,
 } from "./assetFolders";
 import type { AssetGroupSummary } from "../api/ai/rag";
 import type { Repo } from "../stores/repos";
+import type { RepoChoice } from "./repoPickTree";
 
 // 资产库文件夹卡片（2026-11-16）：根目录＝顶层仓库 + 组。
 // 关键口径：顶层仓库卡片的张数/封面要包含子仓库（打开后是「小仓库 + 直属图」，
@@ -143,6 +144,100 @@ describe("组文件夹卡片（组中组）与排序", () => {
 });
 
 // 2026-11-16 用户定案：拖文件夹＝把整个组投进来（组视图＝子组、根目录＝顶层组）。
+// 2026-11-25 用户定案：在某个仓库里新建的组，「挂在那个仓库下」显示（仓库甲 / 素材），
+// 根目录不重复出现；归属仓库被删（注册表里找不到）⇒ 回根目录，组不消失。
+describe("组挂仓库（归属仓库）", () => {
+  const repoIds = ["p1", "c1", "c2", "p2"];
+  const groups = [
+    group("g-root", "根组", 1),
+    group("g-repo", "素材", 2, { repo_id: "p1" }),
+    group("g-child", "子组", 0, { parent_id: "g-repo", repo_id: "p1" }),
+    group("g-gone", "孤儿仓库组", 0, { repo_id: "deleted-repo" }),
+    group("g-c1", "小仓库组", 1, { repo_id: "c1" }),
+  ];
+
+  it("根目录不再显示挂在仓库下的组；归属仓库不存在时回根目录", () => {
+    expect(groupFolderCards(groups, repoIds).map((c) => c.id).sort())
+      .toEqual(["g-gone", "g-root"]);
+  });
+
+  it("仓库视图只列归属本仓库的顶层组（子组只在父组里出现）", () => {
+    expect(repoGroupCards(groups, "p1", repoIds).map((c) => c.id)).toEqual(["g-repo"]);
+    expect(repoGroupCards(groups, "c1", repoIds).map((c) => c.id)).toEqual(["g-c1"]);
+    expect(repoGroupCards(groups, "p2", repoIds)).toEqual([]);
+    expect(repoGroupCards(groups, "p1", repoIds).map((c) => c.id)).not.toContain("g-child");
+    // p1 的组卡张数折叠子树（2 + 0）
+    expect(repoGroupCards(groups, "p1", repoIds)[0].count).toBe(2);
+  });
+
+  it("完整组路径拼归属仓库（含小仓库）+ 组祖先；根目录组不加空前缀", () => {
+    const choices: RepoChoice[] = [
+      { id: "p1", name: "仓库甲", kind: "repo" },
+      { id: "c1", name: "小仓库乙", parentId: "p1", kind: "repo" },
+    ];
+    const scoped = [
+      group("g-repo", "素材", 2, { repo_id: "c1" }),
+      group("g-child", "子组", 0, { parent_id: "g-repo", repo_id: "c1" }),
+      group("g-root", "根组", 1),
+      group("g-gone", "失联仓库组", 0, { repo_id: "deleted-repo" }),
+    ];
+    expect(groupDisplayPath(scoped, choices, "g-repo")).toEqual(["仓库甲", "小仓库乙", "素材"]);
+    expect(groupDisplayPath(scoped, choices, "g-child")).toEqual(["仓库甲", "小仓库乙", "素材", "子组"]);
+    expect(groupDisplayPath(scoped, choices, "g-root")).toEqual(["根组"]);
+    expect(groupDisplayPath(scoped, choices, "g-gone")).toEqual(["失联仓库组"]);
+    expect(groupDisplayPath(scoped, choices, "missing")).toEqual([]);
+  });
+
+  it("不传仓库注册表时保持旧行为（全部顶层组算根目录）", () => {
+    expect(groupFolderCards(groups).map((c) => c.id).sort())
+      .toEqual(["g-c1", "g-gone", "g-repo", "g-root"]);
+  });
+});
+
+describe("同目录同名合并（2026-12-02 用户语义：同一文件夹下不会有两个同名文件夹）", () => {
+  const rc = [
+    { kind: "repo" as const, id: "r1", name: "仓库甲", count: 5, grouped: 1,
+      latest: { url: "u-repo", thumbUrl: "", mediaType: "image", created_at: 1000 },
+      repoIds: ["r1"], createdAt: 100 },
+  ];
+  const latestNewer = { url: "u-group", thumbUrl: "", mediaType: "image", created_at: 2000 };
+
+  it("同目录同名 ⇒ 折进文件夹卡，并记 mergedGroupId（点进去走 union 视图）", () => {
+    const g = [{ kind: "group" as const, id: "g1", name: "仓库甲", count: 3,
+      latest: latestNewer, repoIds: [], createdAt: 1, homeRepoId: "r1" }];
+    const merged = mergeSameDirNames(rc, g);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ kind: "repo", id: "r1", count: 8, mergedGroupId: "g1" });
+    expect(merged[0].latest?.url).toBe("u-group");
+  });
+
+  it("不同名的组留在本目录（不合并）", () => {
+    const g = [{ kind: "group" as const, id: "g3", name: "别的组", count: 2,
+      latest: null, repoIds: [], createdAt: 1, homeRepoId: "r1" }];
+    const merged = mergeSameDirNames(rc, g);
+    expect(merged.map((c) => c.id).sort()).toEqual(["g3", "r1"]);
+    expect(merged.find((c) => c.id === "r1")?.count).toBe(5);
+  });
+
+  it("Anima 目录下「角色甲」子文件夹 + 同名组 ⇒ 4+6=10，组卡消失", () => {
+    const folders = [{ kind: "repo" as const, id: "han", name: "角色甲", count: 4,
+      latest: null, repoIds: ["han"], createdAt: 1 }];
+    const groupCards = [{ kind: "group" as const, id: "grp-han", name: "角色甲", count: 6,
+      latest: null, repoIds: [], createdAt: 2, homeRepoId: "anima" }];
+    const merged = mergeSameDirNames(folders, groupCards);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ id: "han", count: 10, mergedGroupId: "grp-han" });
+  });
+
+  it("不改入参（文件夹卡/组卡对象不被 mutate）", () => {
+    const g = [{ kind: "group" as const, id: "g1", name: "仓库甲", count: 3,
+      latest: latestNewer, repoIds: [], createdAt: 1, homeRepoId: "r1" }];
+    mergeSameDirNames(rc, g);
+    expect(rc[0].count).toBe(5);
+    expect(rc[0].latest?.url).toBe("u-repo");
+  });
+});
+
 describe("拖入文件夹→同名组复用", () => {
   const groups = [
     group("top-a", "平涂", 10),
@@ -159,5 +254,21 @@ describe("拖入文件夹→同名组复用", () => {
     expect(findSiblingGroup(groups, "sub-a", "平涂")).toBeUndefined();
     expect(findSiblingGroup(groups, "top-a", "不存在")).toBeUndefined();
     expect(findSiblingGroup(groups, "top-a", "   ")).toBeUndefined();
+  });
+
+  // 2026-11-25：顶层同名组按归属仓库分区——拖进仓库甲的同名文件夹要复用仓库甲的组，
+  // 不能并进根目录那个；子组继承父组归属，只看 parent。
+  it("顶层同名按归属仓库分区，子组只看 parent", () => {
+    const scoped = [
+      group("g-root", "素材", 2),
+      group("g-repo", "素材", 3, { repo_id: "p1" }),
+    ];
+    expect(findSiblingGroup(scoped, "", "素材", "p1")?.id).toBe("g-repo");
+    expect(findSiblingGroup(scoped, "", "素材", "other")).toBeUndefined();
+    expect(findSiblingGroup(scoped, "", "素材")?.id).toBe("g-root");
+    expect(findSiblingGroup(
+      [group("c", "素材", 1, { parent_id: "p", repo_id: "p1" })],
+      "p", "素材", "other",
+    )?.id).toBe("c");
   });
 });

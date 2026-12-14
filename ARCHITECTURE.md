@@ -14,6 +14,14 @@
 2. **删除测试**：想删一个模块时，复杂度是消失（它是穿透层，本就不该有）还是在多个调用方重现（它在挣钱，留着）？加新模块也用这把尺子。
 3. **接口即测试面**：纯逻辑（无 I/O）要能被单测。写在服务/lib 里、导出，不要埋进路由体或 React 组件闭包。
 4. **单一属主**：同一份配置/协议/清洗规则只在一处定义，别处引用。
+5. **模型可见载荷只有一个入口**（T170 · 2026-11-24）：同一份 scene 有两个视图——
+   `_scene_for_facts`（含真名，供字段账本/校验）与 `_scene_for_model`（已匿名化）。
+   ⛔ 任何「喂给模型」的通道只准接后者；参数用关键字传（防传错），并在入口断言
+   载荷里不含已登记角色名。绕过它 = 模型自行音译 ⇒ 同一轮同一角色出现多种英文拼写。
+6. **交付语言只有一个声明**（T172 · 2026-11-24）：`PROFILE_DELIVERY`（
+   `image_prompt_profile_templates.py`）是 profile → 语言/形态的唯一真源；
+   主路径、确定性兜底、校验三处只准引用它。兜底必须是主路径的**降级**——
+   同语言、同结构、同顶层键集，⛔ 不许是另一套产物。
 
 ## 架构深化进度（2026-08-11 起，滚动追加）
 
@@ -466,7 +474,7 @@ services/  深模块层。业务逻辑全在这。彼此可依赖，但不 impor
 | `prompt_compiler` | 最终消息编译接缝：OpenAI 兼容档保留历史后 system 原位；Claude 兼容档把历史后约束编译为贴近末轮 user 的本轮执行合同，不得全部前移到 system 头。Roleplay 启用自动插画时，完整插画说明仍在头部事实上下文，但还必须把短 `near_generation_contract` 作为最后一条生成近端 system 放在当前 user 前，避免长预设、世界书及“全部中文”等宽泛规则稀释当前 Profile 格式与事实覆盖要求。输出最终 messages、provider profile 与逐段位置 manifest | `provider_profile` 描述接口 wire，不描述模型家族；OpenAI Chat Completions 代理即使承载 Claude 模型仍选 OpenAI 兼容。旧设置统一迁到 OpenAI 档，只有 v2 后用户明确选择才保留 Claude 档；Roleplay 禁止按模型名猜供应商。Compiler 只拥有消息位置，不拥有预设、世界书或表格内容 |
 | `agent_contracts` | 编排契约单一属主：`RunContext`(dataclass) + `ModelConfig` + `AgentEvent`。多卡固定字段为 `card_names/opening_card_name`，`card_name` 是兼容别名；生图外貌来源为 `appearance_source=worldbook|character_card`。`history_override` 保存本次请求显式上传的可见历史；`stream_output/stream_sink` 控制节点实时增量出口；`interaction_mode`（story/chat/group_chat）与 `chat_members` 是聊天室显式入口，默认 story 零改变。**RunContext 既是 dataclass 又当 dict 用**，由 `extras` 与 `_legacy()` 支撑 | 新固定字段必须同时加入 dataclass、`_legacy()`、实时请求、后台队列和双端测试；图节点新增跨节点标记还必须声明进 `AgentState`；**动了这些方法必须重启后端** |
 | `agent_request_context` | 即时请求与持久队列共用的 `RunContext` 构造真源；统一默认值、多卡去重、开场卡兼容、显式空历史和全部模型/代理/插画/聊天室字段 | 新请求字段只在请求模型、前端 `AgentInvocation` 编码和这里各声明一次；禁止 router 或 worker 再手写第二套转换 |
-| `agent_knowledge` | 固化知识库唯一属主（2026-09-04 skill 化）：`DATA_DIR/agent_knowledge/*.md`（gitignored 运行态）的目录/上限常量、元数据列举、正文读取与**注入模式配置**收敛于此；技能文档带 frontmatter（`skill`/`whenToUse`/`tools`，read 时 content 去头）。注入模式 `settings.agentKnowledge={mode: smart\|always, always_docs}`（user_state 真源）：smart（默认）= `agent_graph._knowledge_catalog_text` 只注入【固化技能库】目录行+指令，命中场景由模型先 `knowledge.load_doc` 拉全文（capability knowledge 类别，readonly）；always=老行为全量常驻（上限只管无 frontmatter 普通知识）；always_docs 名单回退常驻。GET/PUT `/agents/knowledge/config`（须在 `/knowledge/{name}` 前）；设置页 AgentPanel 有模式开关 | 目录/上限/配置读写只在此模块；三固化 skill 文档 tools 引用必须真实存在于 capability 注册表（测试合同防漂移）；novel.* 脚本辅助层（固化02 §2.5）独立服务 `novel_tools.py`，extract/charfacts 支持 work_dir 作品域 base（推导在 handlers，服务层纯路径） |
+| `agent_knowledge` | 固化知识库唯一属主（2026-09-04 skill 化）：`DATA_DIR/agent_knowledge/*.md`（gitignored 运行态）的目录/上限常量、元数据列举、正文读取与**注入模式配置**收敛于此；技能文档带 frontmatter（`skill`/`whenToUse`/`tools`，read 时 content 去头）。注入模式 `settings.agentKnowledge={mode: smart\|always, always_docs}`（user_state 真源）：smart（默认）= `agent_fabric._knowledge_catalog_text`（agent_graph re-export）只注入【固化技能库】目录行+指令（2026-11-17 起同目录追加【技能扩展】块，数据来自 `skills_store.enabled_contract_skills`，见 capability_sandbox 节），命中场景由模型先 `knowledge.load_doc` 拉全文（capability knowledge 类别，readonly）；always=老行为全量常驻（上限只管无 frontmatter 普通知识）；always_docs 名单回退常驻。GET/PUT `/agents/knowledge/config`（须在 `/knowledge/{name}` 前）；设置页管理面在 SkillsPanel → 本地技能（`LocalSkillsSection`，2026-11-17 第六刀收敛：只读卡＋模式/常驻配置＋查看弹窗；AgentPanel 不再有知识小节，固化流程预设仍留 AgentPanel） | 目录/上限/配置读写只在此模块；三固化 skill 文档 tools 引用必须真实存在于 capability 注册表（测试合同防漂移）；novel.* 脚本辅助层（固化02 §2.5）独立服务 `novel_tools.py`，extract/charfacts 支持 work_dir 作品域 base（推导在 handlers，服务层纯路径） |
 | `chat_agent_queue` | 忙时消息持久队列；headless worker 必须把 `MultiAgentRequest` 的工作区模式、历史、卡、预设、人设、世界书、插画、流式选择和模型参数完整还原成 `RunContext`。排队 payload 的历史只是入队时快照；任务认领执行时重新读取当前可见 `chat_snapshot`，保证看到前一轮最终正文。认领跳过 `thread_admission` 活跃 thread 的任务（保持 queued 可取消，消除认领→RunAlreadyActive→退回抖动）；cancel 支持 queued 直接取消与 running 协作取消（发取消信号后抢占标记 cancelled，worker 迟到的 `_finish` 被 `status='running'` 守卫拒绝、终态不复活；已落终态的任务取消时 `get()` 以事实为准不覆盖）；`_public` 只暴露 payload 的 `images/message` 摘要，不泄露含密钥的完整 payload | 新增直连参数时同步补队列映射与回归测试；编辑任务排队后仍必须走编辑 Agent；禁止用入队时旧 history 覆盖执行时快照 |
 | `thread_admission` | 线程准入单一真源：同一 thread 只允许一个活动运行（抢占登记，重复抛 `RunAlreadyActive`）、带所有权校验的 release（旧运行不得误删新登记）、协作取消信号；30 分钟泄漏看门狗在 `is_active/active_threads/admit` 前自动清理崩溃未 release 的登记并记日志，防止单次崩溃永久阻塞该 thread | 零重依赖（threading/dataclass）。「谁在跑/能不能再开/如何取消」只在这里改，agent_runner 与队列 worker 复用 |
 | `run_trace` | Agent 单轮结构化追踪：每次请求由 `RunContext.turn_id` 贯穿，按 UTF-8 JSONL 写 `backend/data/logs/agent-trace.jsonl`；记录原始/处理后输入、Supervisor 与各 Agent、完整模型消息与输出、世界书/RAG 注入、纪要/知识写入、状态写回、独立表格维护及首尾错误。按大小轮转并递归脱敏密钥，追踪失败不阻断主流程 | 新增运行阶段先复用 `run_trace.emit(ctx, event, **data)`；不得把 API key/token 放入自由文本。环境变量：`LAF_AGENT_TRACE`、`LAF_AGENT_TRACE_MAX_BYTES`、`LAF_AGENT_TRACE_BACKUPS` |
@@ -489,7 +497,7 @@ services/  深模块层。业务逻辑全在这。彼此可依赖，但不 impor
 | `node_store` | 节点索引存储：完整包管理、能力分块、迁移就绪判断、单路 Dense+BM25+RRF；分块命中按 `pack_id` 聚合 | 改 collection、分块持久化或单路召回 → 这里；不得依赖 `rag_store` |
 | `node_index` | 节点索引编排：`object_info` 同步、卸载包清理、多查询加权融合、MMR、一次最终精排 | 改同步、多查询或排序策略 → 这里；安装事实仍不归它拥有 |
 | `reranker` | 普通知识库和节点索引共用的可选 Cross-Encoder Adapter；拥有缓存代际、活跃推理计数和 Accelerator Handoff | 权重不完整、依赖缺失或推理失败必须返回空；ComfyUI 提交前通过其 Interface 释放显存 |
-| `node_candidates` | 节点候选解析；`object_info` 是安装事实，RAG 只补候选 | 四种搭建模式统一消费该 Module，不能用 RAG 空结果判断未安装 |
+| `node_candidates` | 节点候选解析；知识库目录给候选名，`object_info` 按类型确认安装事实（均带缓存），RAG 只补候选 | 四种搭建模式统一消费该 Module，不能用 RAG 空结果判断未安装；日常路径禁拉全量 `/object_info` |
 | `workflow_build_turn` | 搭建回合：统一需求校验、完整历史视图、当前工作流快照、查询优化与节点候选 | 四种搭建模式必须先准备同一个 Build Turn，不能各自裁剪历史或重建查询 |
 | `workflow_graph_rules` | 工作流图规则：解释 `object_info`、规整 widget、拆缺失节点、硬校验与结构审核 | 新增图规则 → 只改这里；`workflow_builder` 只消费规则结果 |
 | `workflow_builder` | 完整、增量、直连和顾问四种搭建策略；模型调用、重试及结果组装 | 不得重新拥有历史整理、节点候选或图规则 Implementation |
@@ -533,7 +541,7 @@ types/       共享类型。
 
 | 模块 | 职责 |
 |------|------|
-| `useChatSession` | 聊天会话引擎：messages、聊天/队列编排、快照与媒体落盘 Adapter。新输入只在 Agent 槽占用时进入持久队列；ComfyUI 槽占用时直接开始下一轮对话。快照图片瘦身是异步事务：只有消息数组仍是任务起点的同一版本、仓库仍相同且 Agent 未启动时，才允许写 localStorage、后端快照和 React 内存；版本失效必须在任何写入前整体放弃。删除、重新生成、显式历史、导航后台化和自动插画提交合同保持不变；ComfyUI pending/轮询/恢复/finalize 顺序委托 `workflowGenerationRuntime` | 不得只保护 `setMessages` 而仍让旧瘦身任务写持久层；不得重新内联 pending localStorage、轮询计数或恢复分支；不得用 `wfRunning` 阻塞普通对话；界面提示、媒体原位回填和进度 WS 留在 Hook |
+| `useChatSession` | 聊天会话引擎：messages、聊天/队列编排、快照与媒体落盘 Adapter。新输入只在 Agent 槽占用时进入持久队列；ComfyUI 槽占用时直接开始下一轮对话。`/a`、`/w`、`/s` 是前端本地命令，必须先于忙态队列判断路由，禁止写入只执行 multi-Agent 的持久队列；普通对话排队语义不变。快照图片瘦身是异步事务：只有消息数组仍是任务起点的同一版本、仓库仍相同且 Agent 未启动时，才允许写 localStorage、后端快照和 React 内存；版本失效必须在任何写入前整体放弃。删除、重新生成、显式历史、导航后台化和自动插画提交合同保持不变；ComfyUI pending/轮询/恢复/finalize 顺序委托 `workflowGenerationRuntime` | 不得只保护 `setMessages` 而仍让旧瘦身任务写持久层；不得重新内联 pending localStorage、轮询计数或恢复分支；不得用 `wfRunning` 阻塞普通对话；不得把 `/a`/`/w`/`/s` 放进后端多 Agent 队列；界面提示、媒体原位回填和进度 WS 留在 Hook |
 | `ChatRoomView` / `lib/chatRoom` | 角色聊天/群聊视图与纯逻辑（2026-11-09）：**渲染在 ChatView 原本的对话区内，不使用弹窗**；顶部模式条「剧情 / 私聊 / 群聊」切换，消息流与输入栏复用主界面布局。私聊只取一位角色；群聊按节奏挑人回应并允许角色间有限接话，同一角色连发气泡只标一次名字；**成员选择条只显示角色卡自带头像（不显示名字）**，头像取作品快照/源库 `avatar.png`，无头像回退首字；私聊打开时按需调用 `/ai/chat/initiative` 让角色主动找上门；私聊 `<repo>__chat` / 群聊 `<repo>__group` 两条独立会话线，历史带 `【speaker】` 前缀；**顶部维护动作按当前模式分流**（剧情用剧情 thread，私聊/群聊用对应 `__chat/__group` thread；压缩/导入导出/清空/恢复不再只作用于剧情）；**未读小红点**由 `lib/chatRoomUnread` 按线程+发言人记录，模式条与成员头像各显示；成员解析、默认勾选、消息 upsert 全在 `lib/chatRoom`，组件只负责渲染与发送 | 不得把群聊轮转/选角写进组件或另写一套 cast 口径；头像不得用昵称/首字硬编码替代角色卡头像（仅无头像时回退）；聊天不得复用剧情 `threadId`、不得触发插画/剧情记忆；顶部维护动作不得在聊天模式误操作剧情 thread；群聊不做无人自动聊，切回剧情后剧情会话不受影响 |
 | `useChatAgentQueue` / `useChatTransfer` | 队列提交/取消/恢复和会话导入导出事务 | `useChatSession` 只传依赖与消费结果，不得重新复制 API 顺序 |
 | `useChatPresentationAssets` / `useChatUnreadTracker` | 角色头像表情投影与后台完成未读跟踪 | `ChatView` 只渲染投影结果，不直接维护跨刷新状态 |
@@ -542,11 +550,12 @@ types/       共享类型。
 | `generationLifecycle` | Agent/ComfyUI 正交双槽 reducer + 派生 selector；只由 Agent 槽阻塞新对话，工作流槽继续独立保留 prompt、进度和停止所有权。**新增生成状态改这里，别加影子 ref** |
 | `workflowGenerationRuntime` | ComfyUI 生成生命周期深模块：可同时持有 ComfyUI FIFO 中多个 `prompt_id`，负责 pending 存储、提交时 `threadId/repoId/outputDir` 归属快照、提交后守望、恢复检查、轮询节奏、连续丢失、超时保留和幂等 finalize 双闸 | Hook 通过 Observer 接收完成/失败/释放/超时；前台与恢复路径必须共用同一 Runtime 实例。新任务提交给 ComfyUI 原生队列，不在浏览器另造易丢失的预提交队列；仓库切换不得改变已提交任务的归属 |
 | `workflowOrchestration` | 工作流输入口编排 hook（读节点→AI 出计划→写画布） |
-| `workflowCapture` | laf_lock 帧事务：单次请求/回复及隐藏完整画布的 load→ops→原生 API 图抓取；统一来源校验、重试、超时和清理。NodeCard IFrame 载入前通过 `clearComfyStorage` 清理 localStorage/sessionStorage 中工作流残留，防止之前打开的大工作流被 ComfyUI 会话恢复覆盖导致只显示整图而非单个节点。`clearComfyStorage` 是 async（localStorage/sessionStorage 同步清 + `await _clearComfyIndexedDB` 等 IndexedDB 删除完成）；`installLoadGraphLock` 在文件顶层 + LOCK/FULL setup 双点包装 `app.loadGraphData` 加互斥锁（任意时刻只跑一个载图），防止 ComfyUI 初始化恢复流程 `loadGraphData(旧图)` 与 laf_lock `loadGraphData(新图)` 交叉造成 `_nodes` 同 id 重复节点/丢节点；`applyLoad` 有 `applyLoadRunning` 防重入 | `WorkflowCard`、`AIBuildView` 不得自行监听同类 `api_prompt` 生命周期；节点局部画布的自愈时序仍归各自展示场景 |
+| `workflowCommand` | 明确「提交/运行/执行/启动工作流」自然语言的确定性识别；命中后由 `useChatSession` 与 `/s` 共用 `runWorkflow()`，提交最新已确认卡片的 `capturedGraph` | 必须先于工作流输入口编排与忙态队列；不得改写为另一次云端生图，问题/否定/取消/参数编辑不属于执行命令 |
+| `workflowCapture` | laf_lock 帧事务：单次请求/回复及完整画布的 load→ops→原生 API 图抓取；统一来源校验、重试、超时和清理。桌面 `/w` 的 `WorkflowCard` 只渲染一个共享 NodeCard iframe（`laf-workflow-<msgId>`），一次载入完整工作流拓扑；laf_lock 对 `shared=true` 只重排所选节点并 fit 视口，禁止调用会删节点/断线的 `keepOnly(exposedIds)`。「选择完毕」与 AI ops 直接在该 live frame 内 `apply_ops`→`request_api_prompt`，`reuseFrame=true` 禁止重发 load；仅无热帧（含移动端）才创建隐藏 iframe，事务只卸载自建帧。捕获结果必须通过完整拓扑与所选节点 id/类型校验，原生 `graphToPrompt()` 失败不得静默回退前端转换器。NodeCard IFrame 载入前通过 `clearComfyStorage` 清理 localStorage/sessionStorage 中工作流残留，防止之前打开的大工作流被 ComfyUI 会话恢复覆盖导致只显示整图而非单个节点。`clearComfyStorage` 是 async（localStorage/sessionStorage 同步清 + `await _clearComfyIndexedDB` 等 IndexedDB 删除完成）；`installLoadGraphLock` 在文件顶层 + LOCK/FULL setup 双点包装 `app.loadGraphData` 加互斥锁（任意时刻只跑一个载图），防止 ComfyUI 初始化恢复流程 `loadGraphData(旧图)` 与 laf_lock `loadGraphData(新图)` 交叉造成 `_nodes` 同 id 重复节点/丢节点；`applyLoad` 有 `applyLoadRunning` 防重入。laf_lock 回传前先 `structuredClone`，失败则按 JSON 协议序列化，避免自定义节点的 Vue reactive proxy 让 `postMessage` 抛 `DataCloneError` | `WorkflowCard`、`AIBuildView` 不得自行监听同类 `api_prompt` 生命周期；节点局部画布的自愈时序仍归各自展示场景；提交就绪只认成功 `loaded`，失败结束不得放行 |
 | `workflowTemplateExposure` | 参数清单与画布选择节点时，将未连线字段确定性转换为 `ExposedField`；字段名、label、semantic、默认值均保持原工作流定义，节点类型只生成不可见内部 binding（**第 94 刀**：参考图槽 `reference_image`／`reference_image_<n>`／`reference_image_files` 的推断与后端 `template_store._infer_binding` 逐条镜像，缺一边＝画布看得见、提交没值且无报错） | 旧人工别名迁移到 binding；禁止仅凭 `width/height/text/image` 猜用途；移除节点同步移除暴露字段 |
 | `workflowLoraData` | 多元数据生成的 LoRA 确定性补全：按最终 API 图精确识别 LoRA，提炼作者质量标签，生成建议权重与正向 CLIP 覆盖 ops；触发词固定第一行，去重质量词固定第二行开头，负向 CLIP 不得修改 |
 | `viewRouting` | `parseHash`/`buildHash`/`calcSize` 纯函数 |
-| `lafLock` | laf_lock 子帧 postMessage 协议原语（`lockUrl`/`postToFrame`/`isLafMessage`） |
+| `lafLock` | laf_lock 子帧 URL 与 postMessage 协议原语（`lockUrl`/`workflowNodeTypes`/`postToFrame`/`isLafMessage`）；只把完整工作流的真实节点类型交给受控 ComfyUI 入口，普通与 `laf_full=1` 画布仍全量 |
 | `opResults` | `fmtOpResults` 编排结果格式化 |
 | `workflowTemplatePicker` | 工作流模板搜索、最近记录排序与 localStorage 持久化 |
 | `generationPreferences` | 比例/分辨率/质量/自定义宽高，以及按仓库恢复和保存的 Hook；任意尺寸能力由图像模型配置声明 |
@@ -559,12 +568,15 @@ types/       共享类型。
 | `mediaSlotReconcile` | 剧情媒体槽兜底（2026-11-11）：本地仍有 pending 媒体槽时每 6s 读后端快照，按 `messageId + slotId` 用 ready 结果原位替换（轮询中断/切标签页/另一标签页先完成）；只读快照、不提交任务、不改写后端，`home` 线程不请求 |
 | `textTools` | 文本清理、拼接、字符间插入、统计、UTF-8 转义/反解和 OpenCC 简繁转换的浏览器端纯函数 | 新文本工具算法进这里并补 Vitest；`views/tools` 只持有表单状态和展示，输入文本不得上传后端 |
 | `quickTextTools` | 快捷工具浮标到 `textTools` 的纯适配层：统一默认选项、分隔符解码与紧凑统计结果 | `QuickToolsWidget` 只持有本地 UI 状态；不得复制六项文本算法。快捷工具与后台活动通过 `laf-floating-panel-open` 互斥展开 |
-| `AppBody` | 根壳下面的页面分派器及所有页面级 `React.lazy` 边界；首页未选择仓库/作品时展示最近 3–5 个作品，选中父仓库时展示其子作品，选中作品才进入对话 | `App.tsx` 只拥有导航、仓库选择、根状态和弹窗；父仓库仅有一个子作品时自动选择；新增页面映射进 `AppBody`。聊天、设置、资产、工作流、节点和工具不得重新静态导入根壳 |
-| `repoPresentation` | 仓库展示纯逻辑：最近作品排序、父仓库最后使用时间汇总与本地化显示 | `lastUsedAt` 由真实打开/选择作品更新；卡片作品数来自仓库树，资产数来自 generation 索引，禁止扫描磁盘猜测 |
+| `AppBody` | 根壳下面的页面分派器及所有页面级 `React.lazy` 边界；首页未选中＝工作台：继续创作（最近 10 作品按 `lastUsedAt` 横滑，上限归 `repoPresentation`）+ 资产管理最近新增摘要（跨仓库按入库时间倒序；标签组优先＝组路径，未归组标仓库·作品；点击深链进对应组/作品界面并打开该资产详情弹窗，区头「全部资产」才进聚合页）+ 快捷管理三入口；首跑 0 仓库时三步引导；选中父仓库展示其子作品，选中作品才进入对话 | `App.tsx` 只拥有导航、仓库选择、根状态和弹窗；父仓库仅有一个子作品时自动选择；新增页面映射进 `AppBody`。聊天、设置、资产、工作流、节点和工具不得重新静态导入根壳。首页不设仓库 chips（切换走顶栏选择器，「新建仓库」在页头 actions）。资产深链焦点是一次性状态（`assetFocus`）：AssetsView 消费（落组/作品 scope + 开弹窗）后必须清空，禁止复用旧焦点重开弹窗 |
+| `repoPresentation` | 仓库展示纯逻辑：最近作品排序（默认上限 10）、父仓库最后使用时间汇总与本地化显示 | `lastUsedAt` 由真实打开/选择作品更新；卡片作品数来自仓库树，资产数来自 generation 索引，禁止扫描磁盘猜测。首页作品排序只按 `lastUsedAt`，生成产物封面只展示，资产区才按 `created_at` 排序 |
+| `lib/i18n` | 界面语言层（2026-11-29）：gettext 式「中文原文即键」，en/ja/ko 字典缺失自动回退中文；`t()` / `useT()` / `setUiLang` / `uiLocale()`；语言真源在 `Settings.uiLang`，`App.tsx` 同步进运行时镜像，`uiLocale()` 供 Intl 日期格式化 | 语言枚举/清单单一属主在 `stores/settings.ts`，面板不得另抄清单；组件一律经 `useT()` 取 `t`，不得缓存跨渲染；写入只经 `settings.update`（设置→通用→语言首行），禁直写 localStorage；字典显著变大须改动态 import（加载合同）；后端中文文案暂不包裹（跨语言合同钉住） |
 
 模式合同：显示名称“编辑模式”和 `code → edit` wire 映射归 `viewRouting`；`ChatView` 只传 `workMode`，`useChatSession` 必须把它同时送入实时请求和后台队列。
 
 前端加载合同：根入口控制在约 300 kB 未压缩以内；`textTools/opencc-js` 属按需大字典，只允许在打开完整文本工具或快捷面板后加载。快捷工具进一步拆成常驻 `QuickToolsWidget` 外壳和首次点击才加载的 `QuickToolsPanel`。
+
+界面语言合同（2026-11-29）：语言枚举与清单单一属主在 `stores/settings.ts`（`UiLang` / `UI_LANGS` / `normalizeUiLang`）；文案翻译走 `lib/i18n`——中文原文即键（gettext 式），en/ja/ko 字典缺失自动回退中文，组件经 `useT()` 订阅重渲染；语言写入只经 `settings.update`（设置→通用→语言首行），禁直写 localStorage。字典当前静态导入，体量显著增大后须改动态 import + 缓存（同 opencc-js 口径）。
 
 Demiurge 的产品目标是 PC 本地工作台，不承诺移动端可用性。界面变更至少验证 1280×720、1920×1080、2560×1440，以及 Windows 125%/150% 缩放等效视口；聊天区与用户详情区保持主要宽度，顶部常用动作继续一键可达，不能为压缩视觉把它们藏入“更多”菜单。
 
@@ -589,7 +601,7 @@ api 序列化器（**加带模型配置的端点时必用，别手拆三元组**
     → rag_backend（嵌入 + Chroma Adapter）
 
 AI 搭工作流
-  → node_candidates（object_info 安装事实 + 候选解析）
+  → node_candidates（知识库目录 + 按类型 object_info 安装事实 + 候选解析）
     → node_index（同步 + 多查询融合/MMR/精排）
       → rag_middleware（查询拆分与架构能力映射）
       → node_store（完整包/能力分块 + 单路 Hybrid）
@@ -607,7 +619,7 @@ AI 搭工作流
 ```text
 workflow_builder（四种搭建策略）
   → workflow_build_turn（搭建回合）
-    → node_candidates（安装事实 + 候选）
+    → node_candidates（知识库目录 + 按类型安装事实 + 候选）
       → node_index（检索编排）
         → rag_middleware（查询规划）
   → workflow_graph_rules（图规整、校验、审核）
@@ -821,7 +833,7 @@ generation 资产检索与剧情 `retrieve` 物理隔离：展示 prompt 永远�
 
 `scenario_lab` 的完整快照同时包含作品文件、SQLite 数据库和仓库专属 Chroma collections。SQLite 使用 backup API 并显式关闭连接；不可变媒体优先硬链接；v2 manifest 记录版本、回合、文件 SHA-256、源 size/mtime 和向量集合。新快照先在同目录 staging 完成后原子发布；未变化非数据库文件复用上个 manifest 的哈希，避免每回合重新读取全部图片。恢复只允许空目标仓库，绝不覆盖正式时间线；文件或 Chroma 恢复失败必须清理本次写入，多候选实验后续分支失败必须回滚前面已完成候选。前端每个完成回合按 `turn:N` 去重创建快照；`scenarioBranchRuntime` 统一拥有保存消息、匹配/创建快照、fork、登记本地分支和导航顺序；从历史消息分支只能使用同回合快照，找不到时必须拒绝。**分支继承**：私聊/群聊线程（`<repo>__chat*`、`<repo>__group*`）不在仓库文件夹里，fork 时按快照 `manifest.created_at` 复制到新仓库前缀，只保留时间点之前的消息（缺 `ts` 的旧消息保留）；前端同一步把源作品的 `settings.mediaInsert` 深拷贝到新分支并继承 `characterAvatars` / `characterRoster`。反事实候选之间物理隔离，不自动合并，用户选择只记录正式候选 ID。
 
-`capability_sandbox` 提供短期、可撤销、精确到 operation/path/domain/tool 的能力租约，并分两档访问标准：`approval`（默认，按 capability 逐条授权）与 `full`（通配放行，租约记录 `mode="full"` + `approved_by`，审计可查；仍受撤销/过期约束）。`plan_tasks` 在 full 模式提交任务时自动签 full 租约，approval 模式保持逐项审批。`procedure_skills` 从脱敏 Trace 提议流程，必须经用户审核、dry-run、受支持 Adapter 检查和能力授权后才执行。Prompt Skill 与 Procedure Skill 是两个 Module；外部 Smithery Skill/MCP 默认关闭并标记 `external_unreviewed`。当前 Procedure 执行面刻意只开放已注册安全 Adapter，未知动作不得退回任意 shell/MCP 执行。
+`capability_sandbox` 提供短期、可撤销、精确到 operation/path/domain/tool 的能力租约，并分两档访问标准：`approval`（默认，按 capability 逐条授权）与 `full`（通配放行，租约记录 `mode="full"` + `approved_by`，审计可查；仍受撤销/过期约束）。`plan_tasks` 在 full 模式提交任务时自动签 full 租约，approval 模式保持逐项审批。`procedure_skills` 从脱敏 Trace 提议流程，必须经用户审核、dry-run、受支持 Adapter 检查和能力授权后才执行。Prompt Skill 与 Procedure Skill 是两个 Module；外部 Smithery Skill/MCP 默认关闭并标记 `external_unreviewed`。当前 Procedure 执行面刻意只开放已注册安全 Adapter，未知动作不得退回任意 shell/MCP 执行。固化技能（`agent_knowledge` frontmatter 带 skill）的 `tools` 声明自 2026-11-17 起被消费：`fabric_loop` 在 `knowledge.load_doc` 命中后把声明的已注册能力解锁进本 run 可见面（manifest 行随尾部 tool_result，`messages[0]` 前缀不写回）；未注册名 fail-closed 忽略、未配置模型的能力不显形；解锁只改可见性，审批/路径域/环境注入合同不变（解锁≠免批）。**MCP 受控能力化（2026-11-17 第二刀）**：用户启用的 MCP 服务器工具经 `mcp_capability` 桥接成注册表**动态能力**（op=`mcp.<服务器id>.<工具名slug>`，category=`mcp`），与内置能力同链受控执行——`get`/`with_availability`/`runtime_capabilities` 含动态叠加，`build_manifest`/`all_capabilities`/`validate_handlers` 仍是静态真源（随源码发布的 manifest `--check` 合同不变）；动态能力**默认 durable**（MCP 工具对宿主影响不可先验）⇒ approval 逐项停审批，越域 path-like 参数按写口径 fail-closed（full 也拒）；描述与返回文本均包 `instruction_provenance` 低信任块；provider 异常/未安装 ⇒ 空叠加不污染静态面。这是「注册后受控」，不是任意 MCP 兜底——聊天路径（`image_agent` 裸 langchain 工具）与受控路径并存，前者不经租约的既有语义不变。**双轨的威胁模型边界（2026-11-18 审计登记，设计确认不拆）**：裸工具路径的输入面是用户自己在 MCP 面板启用的服务器（配置信任面，与手填命令同档）；其工具描述/返回文本是第三方可控内容、无低信任包装 ⇒ 间接注入残余风险由「用户显式启用」这道闸承担；受控链（fabric/计划）才是 Agent 自主调用的执行面。若未来要把聊天路径并入受控链，属跨层合同变更（先改本条再动代码）。依赖合同：`langchain-mcp-adapters` 0.3.x 只兼容 `mcp<2`（2.0 迁走 `RequestContext`），requirements 已钉。**Smithery 连接鉴权收口（2026-11-18）**：key 不进连接 URL（httpx/mcp 异常文本会带整条 URL 进日志/前端）——`mcp_client._runtime_headers` 对 `source=smithery:` 的服务器**连接期**运行时注入 Authorization header（mcp_config.json 不落 key、设置页轮换即生效；存量 URL 查询参数形态继续可用）；`qualifiedName` 过 `mcp_capability.is_valid_qualified_name` 白名单（拒 `?`/`#`/空白/`..`）才拼 URL；连接/探测失败文本经 `_safe_error` 剥 `api_key=` 再入日志与 bindErrors。RAG 删除链同步收口：`_remove_local_image` 只删配置作品根之下且媒体扩展名的文件（`repo_meta.within_works_root` + `url_guard.is_media_file`，未配置作品根一律不删——治「任意文件删除原语」既有债）。**技能扩展契约升级（2026-11-17 第三刀）**：`skills_store` schema 升级为 `[{id,name,enabled,prompt_fragment,whenToUse,tools,depends_servers,source,trust}]`，**双消费**——纯提示词技能（无 whenToUse/tools）保持原聊天注入路径逐字节不变；契约技能（enabled 且有 whenToUse 或 tools）额外进 `agent_fabric._knowledge_catalog_text` 的【技能扩展】目录块（fabric 自由循环与计划编译共用同一目录），由模型按触发场景 `skill.load` 按需装载（category=knowledge、readonly、进 `FABRIC_DOC_DELIVERY_OPS` 交付必需读口并有正向可见性断言；fail-closed：禁用/缺失/无正文一律拒绝，正文包 `instruction_provenance` 低信任块），装载后走与 `knowledge.load_doc` 完全相同的 `_skill_unlock_payload` 解锁接缝（manifest 行随尾部 tool_result、`messages[0]` 前缀不写回、解锁≠免批）。Smithery `dependsServers` 绑定：`mcp_capability.bind_dependency_servers` **只添加不启用**（enabled=False、trust=external_unreviewed——启用是用户显式信任决定），同源（`smithery:<qn>`）服务器复用不重复，probe 成功后把 `mcp.<sid>.<slug>` 绑进 skill.tools；probe 失败回结构化 errors 不阻断，用户启用服务器后经 `POST /skills/rebind` 补齐（tools 按原序合并）。**三层展示收敛（2026-11-17 第四刀）**：设置页 SkillsPanel / McpPanel / AgentPanel 固化知识卡共用 `TrustBadge`（external_unreviewed=琥珀「外部 · 未审核」，其余=「本地 · 用户管理」，title 带来源）；技能契约区默认折叠可展开（whenToUse/tools/depends_servers＋重新绑定按钮）；McpPanel 类型下拉补 `http`（Smithery 托管 streamable 远程，此前只有 stdio/sse 导致显示空白）。**本地技能管理面收敛（2026-11-17 第六刀）**：设置页固化知识库管理面从 AgentPanel 搬进 SkillsPanel「本地技能」组（`LocalSkillsSection`：只读卡＋smart/always 模式＋常驻勾选＋查看弹窗，共用 `TrustBadge`），SkillsPanel 从此分本地技能/扩展技能两组；AgentPanel 知识小节删尽、固化流程预设（recipes）保留。存储（`data/agent_knowledge/*.md`）、路由、注入块【固化知识库】标题与斜杠调用/按需装载/tools 解锁全部逐字节保留——纯展示面收敛，零后端改动。
 
 ### Supply Chain 与 Instruction Provenance
 
@@ -951,6 +963,10 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
 
 **高潮视频的画框上限与拍点对账合同（2026-11-05 第 91 刀）**：现场＝同一份 21:27 试跑成稿（`prompt_only`、零云端），五段逐字读数 ① 262 字／③ 355 字／④ 三拍 `0–3s·3–6s·6–10s`／⑤ 五条音效＋一句 `同步=`。这一刀把两处**结构性**错位说清楚，并撤回两条我自己的误判。❶ **首拍重述衣着不是模型失守，是旧合同自己要求的**——`action_rule` 原文写着 `desc[0]` 要复述「谁、什么姿态、在何处、**穿什么**、机位是什么」，所以删「穿什么」、把衣着清单钉回 `subject_scene` 是**改设计**而非补闸；判据＝首拍拿到的是 `0–Xs` 这一格的全部文字预算，重列＝把动作增量挤出自己的拍窗（真机读数：首拍占 ④ 描述总量 338/639＝**53 %**，按新合同手写的应然稿 220/487＝**45 %**）。❷ **画框装不下的东西与凭空的视线方向**：`desc[1..]` 的「不得凭空引入画面里还没有的道具、家具、装置或新人物」之后补「**也不得引入画框里装不下的身体部位或地面**（景别以该帧出图提示词为准）」，并新增一条视线句——「定格帧和正文都没写谁看向镜头，就不得凭空用 `toward the viewer`／`at the camera` 把方向交给镜头；背向式姿势就是背向，不默认」。🔴 这一条的**口径边界**：`viewer` **不是一律禁的词**，违的是**凭空** ⇒ 判据写成事实校验，⛔ 不许把它塞进第 90 刀那张三词元语言表。图片侧两句并存、各管一件事，别混：`_FP_PROSE_NO_META_CLAUSE`（`image_prompt_profiles/_base.py:2888`）确实把 `camera`／`narrator`／`viewer`／`point of view` 列进**散文行元语言**禁表，禁的是「把观看装置本身写进画面描述」（真机 `back turned toward the camera, back facing viewer`）；而视线句（`:3051-3052`、`:3166-3168`，第 31→33→42 刀那条）定案「视线方向按本轮画面事实写……⛔ 不得默认或强制让角色看向镜头（没写就不写）」，并在 `:3052` 括注「只有本轮事实明写看向镜头时才可写」——往禁表加词只会拦住**合法**的事实明写那一档；同理**负面例句不写进合同**（真机那句 `one boot pivoting on the floor` 只按类别禁，逐字列出反而 priming——与第 90 刀点名 `a pair of hands gripping her waist` 不同，那是在教「该补什么」）。三条合同句一律落在**规则 1 之内**，以保住第 90 刀的顺序锁 `rule1 → 【取景·第一人称】 → rule2`。❸ **⑤ 的卡拍时刻与 ④ 的实际拍界对账**：`beat_starts_from_segments()` 从 ④ **已落地的成品行**（`^(\d+)–\d+s`）取拍点，`reconcile_sync_with_beats()` 在 `_audio_hint` 落地前把 `sync` 里那一串时刻**逐位**换成真实拍点（真机 21:27 那一稿写的 `0s, 5s, 9s` 对 ④ 的 `0–3/3–6/6–10` ⇒ 收成 `0s, 3s, 6s`）。🔴 **拍界只有一个真源＝④ 成品行**，⛔ 另算一遍 `_climax_beat_plan` 正是「两处各算一次、互相对不上」的成因；失败面（无拍点／无时刻／单时刻如 `每 2 秒卡拍`／两处列表／列表外还有游离时刻）一律**逐字节返回原串**，时刻数≠拍数时**整列表换成真实拍点**（不接受模型自己数的拍数），替换只动数字与紧邻单位 ⇒ 句子其余一字不动且**幂等**。⛔ ② 提取合同里那句 `sync` 判据一字未动——它不该知道拍界怎么算（判据与真源分层，与第 90 刀同口径）；firstlast 与转场两支不传 `beat_starts` ⇒ ⑤ 逐字节不变。归因方法沿用离线重放（零 LLM、零云端）：同入参过当前代码后与真机稿的行级差异**恰好 ⑤ 那一行**，①／③／④ 逐字节相同 ⇒ 差值可归因本刀；⚠ 应然稿是我手写的、**n=0 次真机调用**，只证明编译层吃得住这种输入，不证明提取层下一轮真会这么写。另撤回一条：「第一人称帧没写主角肢体入镜＝第 90 刀没生效」不成立，用户判据「**如果画面没有主角当然不强调主角肢体入镜啊**」⇒ 无肢体证据时的静默是第 84 刀设计的正确行为。测试面＝`test_video_prompt.py` **126→136**（10 条 `test_第91刀_*`）＋ `test_agent_dispatch.py` 2 条（含 firstlast 反向锁）＋修订 POV 合同那条（元语言表只在第一人称支存在，测试须带 `viewpoint` 再调一次才取得到那份 system）。🔴 残留：⑤ 的 sfx 与 ④ 同源泄漏（`faint creak of floorboards under her boots`——画框上限本刀只治 ④）、`_prune_beat_action` 按从句剔迁移会留残句（`she turns half a，承接图片1的同一构型，…`）、图片侧 `_FP_PROSE_META_REWRITES` 不覆盖 `the viewer`、锚点漂移未归因。展开见 `A/03` §23、`G/10` 条目 23、`docs/memory/topic-video-chain.md`「第 91 刀」。
 
+**第一人称贯彻到全局模式与 firstlast 的合同（2026-11-13，RC1／RC2／RC4／RC4b／RC4c／RC5）**：用户实锤逐字＝「**重点是模式，选择了第一人称，生成的结果不是**」，现场是全局模式审阅稿镜5 的牵手画面没表现出来；另一会话只改了 `shot_plan_review_all.html` 的提示词文本，用户判定「根本没有解决生成根源上的问题」。🔴 **真因不是判据写漏，而是「同一条口径只在一条链上接了」**：第 84／90／91 刀的人称合同全部落在 `compile_climax_video_prompt`，而全局模式的 `move` 运镜镜与整楼 `firstlast` 走 `compile_firstlast_video_prompt`——该编译器**全文件零处读 `viewpoint`**；全局模式的图片/视频请求组装口 `build_shot_requests` 也**从不写 `spec["narrator_limbs"]`** ⇒ ① 的 POV 归属主句与 ② 的提取合同都拿不到事实，第一人称稿与第三人称稿**结构上同构**。落刀六条，判据与措辞**一律复用 climax 族同一批常量**，不新造第二份口径：❶ **唯一计算口** `agency_scene_comfy._narrator_limbs_for_spec(scene_spec, image_prompt)`——人称闸（`viewpoint == "first_person"`）＋两路按序去重（① 成稿首行 `frame edge` tag 为真源、② 图片侧 `_narrator_limb_facts` 兜底），**三条视频链共用**：`_wb_frames_and_video` 的内联块改成薄委托、`build_shot_requests` 在 establish 清空 actors 之后写键（⇒ 下游 `spec` 与 `move_spec` 两份 dict 拷贝都带上）、审阅 probe `simulate` 调同一函数。非第一人称／两路皆空 ⇒ 空表 ⇒ 不写键 ⇒ 视频稿逐字节不变。❷ **RC4b 追加式方向 tag 不是肢体事实**：图片侧第 65 刀是**追加式**，方向限定自己独占一条 tag（`…, hands holding her hand, entering from the lower frame edge`），那条 tag **只有方向、没有部位**；旧 `frame_limb_facts` 把它当事实下发 ⇒ ① 拼成「方向、部位，方向」（方向重复且前置，真机 `count == 2`）。修法＝`_LIMB_ENTRY_ONLY` 排除该字面 ＋ 部位本体按图片侧**冻结事实集** `_NARRATOR_LIMB_FACT_TEXTS` 从同一首行取回，方向仍由 `_pov_limb_phrase` 统一补一次。⛔ 不改①②的并集去重规则（`mixed.count(_POV_LIMB_TAIL) == 1` 那条锁刻意不动）。❸ **RC4c firstlast/move 编译器补人称**：`_pov_shot_notes(spec, anchored=has_first and not path)` 进 ①，尾部 `_pov_bind_narrator_parts` 与 climax 同口径；⚠ **运镜档机位在动 ⇒ 不绑图片1视点**（与 `_shot_move_single_contract` 同源），⚠ 非第一人称 ⇒ 空元组 ⇒ ① 逐字节等于旧行为。❹ **RC1 图片侧牵手动词表**：`_NARRATOR_HAND_RULES` 补裸词干 `(?:牵|握|攥|扣|勾|挽|拽|拉|拖|扯)` ＋ `_HOLD_GAP` ＋ `_HELD_HAND`；🔴 **宾语必须显式 `(?:她的|他的)`**，点名宾语（「乙的手腕」）**刻意不命中**＝宁漏不编（与第 84 刀「判据不依赖名字」同源）。❺ **RC2 取景误判**：`口(?!子)`——「口子」不是嘴，旧判据把它当面部命中 ⇒ 整帧被误锁上半身 ⇒ 画面事实筛分把装得下的衣物也剔了。❻ **RC5 审阅 probe 与生产同口径**：`_spec_for` 补调 `image_prompt_profiles.first_person_frame_filter`（此前跳过 ⇒ 生产已剔的部位/衣物在审阅稿里还留着，两边看起来不是同一条链）。**受控红检（逐缝禁用，数字可核）**：全局模式计算口禁 ⇒ `test_shot_sequence_dispatch` **5F/7P**；`frame_limb_facts` 还原成 RC4b 前 ⇒ 三套件 **4F/221P**（方向 `count==2`、纯函数去重序、追加式取回）；只禁部位取回支 ⇒ **1F/224P**（其余被②兜底覆盖，属正确行为）；firstlast 两处 POV 注入禁 ⇒ **4F/221P**；probe 筛分禁 ⇒ **1F/4P**；probe 计算口禁 ⇒ **3F/2P**。🔴 **诚实登记、本刀未治（触碰共享契约，报用户定夺）**：① 作品级 `first_person` 被**逐拍反推**稀释成 `mixed`（真入参 8 镜里镜2/3/4/6 判 mixed），用户明确选了第一人称却按旁观拍编译；② `_POV_THIRD_PERSON_CAMERA_RE` 不覆盖「机位在她身后上方」这类写法 ⇒ ① 声明 POV 而 ④ 写旁观机位，**同稿自相矛盾**，模型按第三人称解——这是「选了第一人称结果不是」最深的一层；③ ~~`compile_transition_video_prompt`（W3 转场）仍**零处读人称**~~ ⇒ **2026-11-19 第 132 刀已治**：`_pov_shot_notes(spec, anchored=False)` 进 ①（双图过渡机位在动 ⇒ 不锚定图片1视点，与 firstlast 运镜档同口径）、有 `narrator_limbs` 才写归属主句、④ 的 `cam_hint` 过 `_pov_safe_camera_position`（与逐拍 `camera_position` 同一守卫）、尾部 `_pov_bind_narrator_parts`；非第一人称 ⇒ 输出逐字节等于旧行为，`images`/`reference_binding`/`warnings` 三样不变。展开见 `A/03` §31.6；④ probe 的 `move_spec = {**spec, …}` 取**本镜**、生产取 `dict(compiled[index+1]["scene_spec"])` 即**下一镜**，属既有分叉。展开见 `A/03` §31、`docs/memory/topic-video-chain.md`「2026-11-13 第一人称贯彻」。
+
+**第一人称「镜头伸出手」的交付合同（2026-11-13 第 108 刀）**：用户把范围从全局模式扩到整条生图链——「**这不只是全局模式下的问题了，而是整个生图提示词的问题，即第一人称下镜头角色的肢体入镜问题**」，并给出**唯一验收判据**：「第一人称下有没有**用户伸出手**，即镜头处伸出手牵镜头前女角色手的提示词」，⛔ 不是「有 POV 声明就算成功」。按四件（A 归属／B 起点／C 伸出手／D 她在镜头前）量本地模型全链真跑的镜5：视频① A✅B✅C❌D❌、图片首行 A❌B✅C❌D❌、图片散文四件全❌ ⇒ **答案是「没有」**。🔴 **真因是四条叠加，不是某一道闸写漏**：❶ 冻结事实集 `_NARRATOR_LIMB_FACT_TEXTS` 8 条**全是静态接触**（`reach|extend|outstretch` 零命中）——「从镜头伸出手」被第 69→65→84 刀一路翻译成「从画面下缘进入」，那是**进入位置**不是**伸出动作**（语义降维）；❷ 第 69 刀条款**明令**「不写这只手的主人，也不写它从哪来」⇒ 主动禁掉用户要的归属与起点，而第 90 刀的归属主句是**中文、且只在视频①** ⇒ 只看英文两行的生图模型永远拿不到归属，把入画的手读成画面里那位角色自己的手（**第 69 刀与第 90 刀口径直接冲突，视频治了、图片没治**）；❸ 通用动作表的 `reaching out` 与肢体事实是**两条不相通的通道**——它不在冻结集里 ⇒ 第 65 刀的精确匹配追加看不见它、视频 `frame_limb_facts` 也读不到它，且旧词形 `伸手` **不是** `伸出手` 的子串 ⇒ 正文写「伸出手」时通用通道也空；❹ 中文条款 → profile LLM → 英文两行 → ComfyUI 这条跨模型链上，**归属只在中文那一端存在**。落刀三条（用户「三条一起」）：① `_first_person_limb_entry_phrasing` 对**手/臂类子集** `_FP_HAND_FACT_TEXTS` 再追加 `viewer's own hand reaching out`（A＋C），第 65 刀那条 `entering from the lower frame edge`（B）原样保留；② **撤销**第 69 刀「不写主人／不写从哪来」半句，改为正向要求「归属＋起点＋朝对方伸过去」并给出**英文**可抄形态，保留「不写脸／全身／第二个人」；③ `_SCENE_ACTION_RULES` 的 `伸手` 扩成 `伸(?:出)?手`，并在 `_scene_action_tags` **末尾**（覆盖中文规则表与英文底座两个来源）于「第一人称 ＋ 本帧确有叙事者手类事实」时剔掉无归属的裸 `reaching out`／`reaching`。🔴 **三条纪律**：⑴ **仍是追加式**（第 65 刀同款理由）——原串保留为连续子串 ⇒ 账本 `expected` 零影响、43／47／65 刀 12 处锁全绿；⑵ 归属标记措辞 `viewer's own hand` **只落首行 tag**（`_FP_VIEW_TAG_RE` 本就认 `viewer pov`／`male viewer pov`），散文行仍受第 68 刀 `_FP_PROSE_NO_META_CLAUSE` 约束（明禁 `viewer`）⇒ 条款自己说清分工，⛔ 不许制造第 73 刀那种「两条指令自相矛盾」；⛔ 不用 `his hand`（注入性别，踩 FP7）、⛔ 不发明 `pov hands` 这类未经证实的 tag；⑶ ③ 的剔除必须落在**账本 expected 的同一源头**（`prompt_field_ledger` 也调 `_scene_action_tags`）⇒ 零新增假红面（红线 72），⛔ 不许改成「把裸串升级成归属串」——那会让模型写短形态就判不 covered。朝向**不重复写**：目标（她的手）由事实串自带、起点由第 65 刀自带 ⇒ 新 tag 只补「谁的手＋在伸」两件缺的（RC4b 同口径）。**视频侧逐字节不变**：新 tag 不含 `frame edge`、不在冻结集里 ⇒ `frame_limb_facts` 读不到它（有接缝锁）。**受控红检（逐缝禁用）**：① 禁 ⇒ **3F/13P**；② 还原旧条款 ⇒ **2F/19P**（第 69 刀 5 条锁仍全绿）；③a 还原 `伸手` ⇒ **2F/14P**；③b 禁剔除 ⇒ **3F/13P**。**门禁**：新测 16 例先红 **9F/7P** → 绿 **16P/0F**；四套件定向 **790/0F**；全量（sha 漂移守卫）**`5972 / 0F / 0E / 0S`**（junit 679.309 s、exit 0、drift=0；基线 RC 轮 5956 ⇒ **+16 恰＝本刀新测**）。**零 LLM 交付串 A/B**（改前＝进程内关掉①③两条缝复现）：第一人称首行 `…hands holding her hand, entering from the lower frame edge, first person view,` → `…entering from the lower frame edge, `**`viewer's own hand reaching out`**`, first person view,`（A 归属／B 起点／C 伸出手／接触目标四件齐）；第三人称首行 `…hands holding her hand,` **逐字节不变**（四件全无）⇒ **两档在英文交付串上可区分**，不再只差一句 ComfyUI 读不到的中文条款。🔴 **登记未治**：① 确定性兜底的散文行仍把动作复述成「The primary adult woman … the concrete action is hands holding her hand」（主语是女性主体、手属叙事者）——治它要动 `_ACTION_FACT_LEAD_RE` 与动作槽渲染，触碰 43／47 刀共享契约；② **D 件刻意不机械补**：`facing the viewer` 这类正对式措辞被 2026-09-22 用户定案明禁（「视线方向按剧情、不得默认或强制」），几何关系由「起点＋朝她的手伸过去」隐含；③ 同帧「我牵她的手」与「她伸手接信」并存时，后者那条裸串一并被剔（通用通道本就不带归属，留着也表达不了「她伸手」）；④ 真机 `appearance` 含花括号 ⇒ 第 67 刀 `_json_residue_hits` 把整份 `deterministic_fallback` 判空（第三人称同样命中 ⇒ 与本刀无关，属既有缺陷）。🔴 **①的收口（同日，本地模型复跑实锤后用户授权「补，算第 108 刀①的收口」）＝追加钩子必须也在「字段补齐之后」跑**：真机镜5 逐层实测——`_narrator_limb_facts` **产 1 条手类事实**✅、模型交付首行 **0 条事实 tag**（整格没写人）、账本 `action required=True covered=False`、`complete_field_coverage` **把事实补进首行了**（600→800 字）却 **B 起点／C 伸出手一个都没有**❌。真因＝`_first_person_limb_entry_phrasing` 只挂在 `_normalize`（`_base.py:3074`，经 `_first_person_head_guards`）与 anima 归一化收口（`_render.py:331`）两处，而 `complete_field_coverage`（`_render.py:529`）在 `generate` 里有 **14 个调用点、全部在那之后** ⇒ **追加钩子永远看不到补齐进来的事实**（第 65 刀同病，属既存缺口）。这是「整条设施只接在一条链上」的**第五次复发**，也是「第 65 刀下了功夫真机仍失败」的答案。修法＝在 `complete_field_coverage` **出口**对**同一行**重跑**同一个**函数（⛔ 不另写一份逻辑），白名单 `anima_tags`／`niji_sections` 的**首行／首段**（与 `krea.py:137`／`niji.py:62` 的守卫落点同口径）；⛔ 散文档（`krea2`／`natural_language`／`moss_caption`）的补齐尾巴是自然语言，**不得注入 tag**。幂等（命中即短路）⇒ 已追加过的路径逐字节不变；第三人称逐字节不变。**离线重放真机 8 镜成稿**（同一份模型字节，只换代码 ⇒ 差值可归因）：镜5 由 `A-B-C-接触-` 变成 **四件全中**、`action covered` 转 **True**（600→867 字）；其余 7 镜**逐字节不变**（它们本就没有叙事者肢体事实）；第三人称 8/8 不变。**收口红检**：禁整条缝 ⇒ **2F/20P**；白名单只留 anima ⇒ **1F/21P**（niji 落点单独可证）。新测 6 例先红 **2F/4P** → 绿 **22P/0F**（第 108 刀累计 22 例）；六套件定向 **838/0F**；全量（sha 漂移守卫）**`5978 / 0F / 0E / 0S`**（junit 707.495 s、exit 0、drift=0；5972⇒+6 恰＝收口新测）。展开见 `A/03` §32、`G/10` 肢体事实真源条、`docs/memory/topic-video-chain.md`「第 108 刀」。
+
 **首尾帧参考生成合同（2026-11-06，第 94 刀）**：用户规格＝「**选择首尾帧生成视频时，要确认有没有参考角色底图**……不是首尾帧生成，而是**参考生成视频**：图片 1／2 作为首尾帧图片上传，3、4、5… 后续的就是角色的参考图」。**激活条件先说死**：`MiniMaxH3ImageToVideo` 只有 `first_frame`／`last_frame`、没有参考图输入；`MiniMaxH3ReferenceToVideo` 有 `ref_image_1..9`、没有帧锁定；能同时成立的 Ref2VA → `MiniMaxH3AddGuide`×2 是**模板数据**改写，而打包闸 `test_pack_rejects_ref2va_backslide` 仍明确拦着 ⇒ 本刀**不改模板包、不改打包闸**。链在运行期按用户当前模板自检：无参考槽 ⇒ `console.warn` 后**不带参考图提交**（视频照出，绝不谎报）；换一版带参考槽的模板后本刀自动生效。**三种绑定语义唯一**：`reference_image`（按 `exposed` 顺序占位）、`reference_image_<n>`（1 基序位）、`reference_image_files`（JSON 文件名数组，Painter 单控件）；推断必须双端镜像——前端 `workflowTemplateExposure.ts:14`／`:50-58` ↔ 后端 `template_store.py:45`／`:108-118`，缺一边的表现是「画布上看得见、提交时没值」且无任何报错。**顺序与去重只有一份口径**：`illustrationMedia.planFirstlastReferenceImages` 按 `resolvedActors`（与提示词在场角色同源）取序，缺底图者进 `missing` **不占槽位**（占了会让后面的人顶到错的编号），同一 source 只上一次；链门槛＝`mainIsVideo && videoMode === "firstlast"`，⛔ 不放宽成 `mainIsVideo`（高潮点两段链会多出无谓上传并打乱既有「一次上传」断言）；上传复用 `resolveBaseImageSource`（已是可 fetch 地址禁止再套 `localViewUrl`），单张失败只跳过该张并告警。面板用同一个 `workflowFieldBinding` 判参考槽并显示三类风险（角色卡模式不吃底图／模板无参考槽／缺底图名单），缺图给「一键补齐缺失底图（N）」——串行复用第 92／93 刀定妆链。🔴 残留（未动）：视频提示词仍只编号图片1／2，参考图 3+ 的 `<Picture N>` 与「上传失败后面前移」要等模板换型定案后一并解决。展开见 `A/03` §26 与红线 84、`docs/memory/topic-video-chain.md`「第 94 刀」。
 
 **生图方式显式开关合同（2026-11-08，第 98 刀）**：多元数据插入预设新增 `imageMode: "text2img" | "img2img"`，唯一解析真源＝`illustrationMedia.resolveIllustrationImageMode`。**文生图**＝提示词＋角色/风格 LoRA，角色底图与风格底图**不参与**两条出图链：云端 `illustrationRequestMedia` 传空 `character_base_images`/`style_base_image` ⇒ 后端 `cloud_renderer` 走 `image_gen.generate`（`/images/generations`）；ComfyUI `illustrationWorkflowMedia` 返回 `baseImage: ""` ⇒ 模板即使有 `base_image` 槽也不注入。**图生图**＝底图＋LoRA（ComfyUI 模板 `base_image` 槽）或底图＋云端模型（`/images/edits`），按在场角色取角色底图、都未命中回退风格底图。旧预设没有该字段时按改动前的隐式口径回填：`appearanceSource === "worldbook"` 且配置了角色/风格底图 ⇒ `img2img`，否则 `text2img`（角色卡模式从不读底图 ⇒ 恒 `text2img`），**升级零回归**。面板「生图方式」二选一：角色卡模式禁用图生图（没有底图行可维护）；图生图但零底图、或所选模板没有 `base_image` 槽时必须提前告警「会退化为文生图」，⛔ 不得假装已锁一致性。后端**不新增开关字段**：开关的语义就是「送不送底图」，多一个后端布尔就会与底图映射形成两处判据、必然漂移。保护：`illustrationMedia.test.ts`、`MediaInsertModal.test.tsx`、`MediaInsertModal.imageMode.test.tsx`。
@@ -989,8 +1005,216 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
 ### 插件化三插槽（复用既有 store，新增=注册项不改编排）
 
 - **renderer**（图像格式）：ComfyUI workflow / gpt-image / 其它。ComfyUI 工作流就是一种 renderer = 你要的「节点管理」。
-- **skills**（可下载 SKILLS 库）：`skills_store` 已在，提炼提示词/风格/角色行为片段做成可下载包。
-- **MCP**（外部工具）：`mcp_store` / `tool_agent_node` 已在。
+- **skills**（可下载 SKILLS 库）：`skills_store` 已在。2026-11-17 落地契约升级：带 `whenToUse/tools/depends_servers` 的契约技能双消费（聊天注入＋fabric/编译目录按需 `skill.load`），Smithery 安装即绑定依赖服务器工具（只添加不启用），见 capability_sandbox 节。**斜杠调用（第五刀）**：`skill_invocation` 纯逻辑解析 `/技能名 + 任务内容` → `supervisor_node` 零 LLM 强制路由 plan（固化询问答复后、edit 分支前；未命中/歧义/路径样文本放行不猜）→ fabric `force_delivery` 交付面＋开局第 0 步 `_skill_unlock_payload` 解锁声明工具（可超白名单，进 `messages[0]` 静态头 manifest，与 load_doc 后尾部 tool_result 不同时点）＋正文经 `instruction_provenance` 预装载；slim 标记随 checkpoint 落盘、续跑恢复保 caps 一致；解锁≠免批。语义触发逐字节保留，斜杠是叠加的显式入口。
+- **MCP**（外部工具）：`mcp_store` / `tool_agent_node` 已在。2026-11-17 落地受控能力化：启用服务器的工具经 `mcp_capability` 成为注册表动态能力（默认 durable 逐项审批），聊天裸工具路径并存不变，见 capability_sandbox 节。
+
+### v0.3 插件运行时（PluginRegistry · M0 架子 + M2 档位消费面，2026-11-29）
+
+> 真源：`docs/plugin-v03/01-插件模型与运行时.md`。本节点的是**已落地的 M0 合同**，与 01 篇的完整蓝图分开看：M0 只做「装载 + 校验 + 四态 + 贡献点登记表」，**不迁移任何现有接线**（M1–M4 才搬 Stage/renderer/Agent）。与上一节「插件化三插槽」不冲突：三插槽是既有 store 的注册项，本节是它们之上的装载器与权限层。
+
+**身份与版本**：每个插件一个 `plugin.json`（内置插件由代码内 `PluginManifest(...)` 等价声明）。`api_version` 必须等于 `plugin_runtime.PLUGIN_API_VERSION`（当前 1）；不等判 `incompatible` 并跳过，**不阻断**其它插件与核心启动。
+
+**四态**：`enabled / disabled / failed(原因) / incompatible`。禁用 = 从注册表摘除全部贡献点（幂等），**不删文件**；`failed` 只影响该插件。禁用清单 `DATA_DIR/plugins/disabled.json`。
+
+**加载器边界（两条 import-linter 合同强制）**：`plugin_runtime` **不得** import 任何业务 services（只装载与校验，不执行贡献点业务逻辑）；业务 services **不得** import `plugin_runtime`，注册由 `services/builtin_plugins/` 包单向 `register_plugin()` 进行。装载点在 `main.py::_lifespan`（与 `mcp_capability.install()` 同装配面），**import 期零副作用**。
+
+**贡献点判别联合**（`kind` 判别）：`agent_route` / `capability` / `agent_loop` / `media_renderer` / `turn_stage` / `data_pack` / `binding_ui` / `view` / `ui_decl` / `provider_endpoint`。`*_ref` 一律 `"模块:函数"` 并做 importlib「可导入可调用」校验（M0 只校验，不挂进业务注册表）。**`provider_endpoint` 是相对 01 篇的增补**：只允许接入**已存在的外部** OpenAI 兼容网关（`base_url` + `auth:"user_state"` + `models_ref` + `health_ref`），核心不代建 socket 代理；它存在的意义是给「外部网关」一个唯一合法落点，而不是让插件自带网络栈。
+
+**权限交叉校验**：`permissions` 与 `contributions` 交叉校验——贡献了 `turn_stage` 却没声明 `turn_stage:<phase>` ⇒ 拒载。`source=builtin` 只警告（迁移期），`source=user|external` 强制。外部插件默认权限为**空**。
+
+**红线**（与 08 篇一致，M0 起即硬门禁）：外部插件前端只允许 `ui_decl`（零任意 JS）；密钥只进 `user_state.json`，插件只声明 `needs_model:<档位>` 由核心代取；插件不得声明可覆盖审批闸门、路由校验或 wire 版本的贡献点。
+
+**门禁**：`scripts/generate_plugin_manifest.py` 导出 `backend/app/generated/plugin_manifest.json`（随源码发布，`--check` 防漂移）；`backend/tests/test_plugin_runtime.py` 覆盖装载/四态/版本/权限/单插件隔离/禁用幂等。
+
+#### M2：`needs_model` 的消费面（2026-11-29）
+
+M0 只把 `needs_model:<档位>` 当**声明的权限**；M2 起它被**真消费**，落点是一条**平行的只读视图**，不是改能力清单：
+
+- `plugin_runtime.plugin_requirements(configured_models)` 返回「每个 enabled 插件声明了哪些档位、缺哪些、汇总缺哪些」；`GET /api/plugins/requirements?configured_models=chat,image` 是它的 HTTP 面（必须排在 `/{plugin_id}` 之前）。
+- **判据与 `capability_registry.with_availability` 同源同义**：同一批档位词法（`chat/image/video/audio/embed`）、同一个"已配置档位集合"、同样"未满足 ⇒ 可见地标出缺口"。差别只在载体——插件不是能力，塞进能力清单会污染 `operation` 空间并让 `plan_validator` 拿它去匹配能力，所以 `with_availability` **一个字都不动**（消费方 fabric / plan_compiler / fabric_loop / plans 的行为逐字不变）。
+- **只统计 `enabled`**：禁用/失败/不兼容的插件不产生需求——否则禁用摘掉贡献点后它仍挂在缺口里，等于禁用没生效。
+- `configured_models` **由调用方给**（前端从 `settings.chatModels/imageModels/videoModels/embedModel` 推导，见 `frontend/src/lib/pluginTiers.ts`），插件无权声明"我配好了"。
+- 档位词法有两份实现（装载器不许 import services），由 `tests/test_plugin_runtime.py::test_档位词法与能力注册表同源` 锁住两边相等，漂移即红。
+
+#### M2 第二段：`provider_endpoint` 接进对话模型（2026-11-29）
+
+M0 的 `provider_endpoint` 只是登记项；这段让它**真能用**——但**不新增模型来源、不改对话链**：
+
+- `plugin_runtime.plugin_providers()` → `GET /api/plugins/providers`：只把 **enabled** 插件的
+  `provider_endpoint` 摊成 `{id, base_url, default_model, auth, plugin_id, plugin_label}`。
+  **响应里绝无任何凭据字段**（`auth:"user_state"` 的语义是核心代取，插件与这份视图都拿不到 key）。
+- 前端「添加」动作把这条记录**降级成一张标准 `api` 模型卡**（`frontend/src/lib/pluginProviderCard.ts`），
+  写进既有的 `settings.chatModels`。三个取值是写死的，各自对应一个真实失败：`providerProfile="openai_compatible"`
+  （claude 档会挂 `cache_control` 让 relay 400）、`proxyMode="off"`（回环网关不能被系统代理接管）、
+  `apiKey=""`（插件拿不到密钥，也不替用户搬，由用户在自己那张卡上填）。
+- **为什么不新增一种 `ChatModelSource`**：三分来源（api/ollama/local）贯穿迁移、手机同步白名单、
+  ModelsPanel 的来源切换 UI；为"插件网关"再加一类会把这一整片改一遍，而收益只是卡片上一个标签。
+  降级成普通 api 卡后，对话链、代理判定、模型列表**全部零改动**。
+- 已用假网关做端到端验证：装插件 → 取清单 → 转卡 → `POST /api/ai/chat` → 假网关真的收到
+  `POST /v1/chat/completions`（`model` 与 `Authorization` 都对），流式回包正常。
+
+#### M2 第三段：`models_ref` / `health_ref` 由核心代探（2026-11-29）
+
+照 DSH 那边「插件能拉模型列表、能探活」的能力面，但**执行权在核心**：
+
+- `plugin_runtime.probe_provider_models(id, api_key)` / `probe_provider_health(id)`；
+  HTTP 面 `GET /api/plugins/providers/{id}/models`、`GET /api/plugins/providers/{id}/health`。
+- **`models_ref` / `health_ref` 只是声明**：核心按声明自己去 `GET <base>/models` 与
+  `<root>/healthz`（退 `/v1/models`），**插件代码一行都不执行**——这是 M0 红线在 M2 的延续。
+- 探测口径与对话链同源：短超时（5s）、回环地址强制 `trust_env=False`（否则 WinINET 系统代理会把
+  `127.0.0.1` 请求转给 Clash）、公网保留系统代理。
+- **鉴权仍只由用户提供**：`api_key` 由前端从**用户自己那张模型卡**取出后随请求带入，
+  插件与 `/providers` 视图都不持有密钥；探活不带 key（不需要就不给）。
+- 🔴 **`trust_env` 是 `Session` 属性，不是 `requests.get()` 参数**：写成
+  `requests.get(url, trust_env=False)` 会 `TypeError`，而单测若 patch 了 `requests.get` 抓不到，
+  只有真请求才暴露（2026-11-29 真机实测）。故探测走 `_probe_client()` 建 Session 再 `session.get()`。
+
+#### 渠道卡：一张卡 = 一个渠道 + 卡内模型目录（2026-11-29 用户定案 A）
+
+**问题**：`ChatModel` 原本一条卡只带一个 `modelName`。XD Pool 这类池子同一个 `api_key`/`url`
+下有十几个模型 ⇒ 一模型一卡会产生一堆看不出同源关系的散卡，且同模型不同渠道时分组更糊。
+
+**定案**：`ChatModel` 增加可选 `models: {id,label?}[]`（**模型目录**），一张卡 = 一个渠道。
+
+- 🔴 **不变量：`modelName` 仍是「当前选中的那个」，且必须始终在目录里**。对话链只读
+  `modelName`（`ChatView` 三件套），所以对话链**零改动**；两处一致性由纯函数
+  `normalizeChatModelCatalog()` 收口（`stores/settings.ts`）：
+  旧卡无目录 ⇒ 用 `modelName` 造单项目录；目录里没有当前模型 ⇒ **补进去而不是丢弃**；
+  `modelName` 空而目录非空 ⇒ 取第一个。迁移（`importSettings`）对每张卡都过这一遍。
+- **不新增 `ChatModelSource`**：三分来源贯穿迁移、手机同步白名单、ModelsPanel 来源切换 UI，
+  加一类要改一整片，而渠道卡只是"卡内多模型"，来源仍是 `api`。
+- 目录 UI 只对 **chat** 生效（`ModelCard` 的 `isChat` 分支）：从网关拉到的列表点选即「加入目录
+  并切为当前」，**不覆盖上一个**——覆盖会逼用户一遍遍重拉。
+- 插件侧的落点：`pluginProviderToChatModel()` 建卡时把 `default_model` 收成单项目录；
+  `mergeProviderModels()` 把探测结果**幂等合并**进目录且**不动当前选中**（用户正在用的模型
+  不该因为拉了一次列表就被切走）。
+
+#### M3 第一段：插件在左侧导航拥有入口（2026-11-29）
+
+插件「对项目有作用」的最低门槛是**有自己的入口**。落法仍是声明式、零任意 JS：
+
+- `plugin_runtime.plugin_views()` → `GET /api/plugins/views`：只摊 enabled 插件的 `view` 贡献点。
+- 前端 `NAV_SECTIONS` / `SECTION_SUBNAV` 从**硬编码常量**改为**活引用 + `registerPluginNavSection()`**；
+  `NavSection` 放宽为 `BuiltinNavSection | (string & {})`。`parseRouteHash` 本来就按这两张表解析，
+  注入后 `#/<插件section>` 立刻可路由（返回链/hash 语义不变）。
+- 注入时机：`main.tsx` 首屏前 `await bootstrapPluginViews()`。**晚于首屏会让栏目在用户眼前多出来一格**；
+  v0.3 的既有惯例是「代码插件注册后提示重启」，所以不做热更新。
+- 内容区：`isPluginNavSection(section)` ⇒ 渲染 `PluginSectionView`（核心渲染），不再落占位页。
+- 🔴 **`view.entry` 不是函数引用**：它是「视图属于哪个插件」的标识，**前端永不 import**；
+  故对它豁免 `模块:函数` 校验，改用 `_VIEW_ENTRY_RE`（`[a-z0-9][a-z0-9._-]{0,63}`）——它与
+  `view_key` 都会进 hash 与导航 key，必须挡住 `/`、空格、引号。
+- 三条约束：`home` 不可被插件占用；section id 收紧；重复注册同栏目只更新文案（不重排、不重复插入）。
+
+#### M3 第二段：渠道归属（2026-11-29）
+
+用户要「同 key/url 下多模型 + 渠道归属分开」。**实测 DSH 三个接口各给一半，必须合并**：
+
+| 端点 | 实测内容 | 能不能分渠道 |
+|---|---|---|
+| `/status` `models[]` | 33 个模型，id **不带前缀**，无渠道字段 | ✗ 只是扁平列表 |
+| `/channels` `channels[]` | 24 个渠道（id/name/org） | 只有渠道名，无模型 |
+| `/aggregate` `providers[]` | 77 个 provider，**71 个各带 `models[]`** | ✅ 这才是「渠道 → 模型」 |
+
+- `provider_endpoint` 新增**可选** `channels_url` + `channels_format`；核心代读后合并两处，
+  摊成 `{channels:[{id,name,org,models[]}]}`（`GET /api/plugins/providers/{id}/channels`）。
+- 🔴 **这是 XD Pool 专用格式适配，不是通用协议**：`channels_format` 只接受 `"xdpool"`，
+  核心按格式分支解析——**不允许插件自带解析规则**（声明了 `channels_url` 就必须声明 format，
+  未知 format 直接拒载）。别的网关要接，得先定义自己的分支并配测试。
+- **脱敏**：只留渠道 `id/name/org` 与模型 id；账号昵称、凭据、积分一个字都不取
+  （`test_渠道归属不取任何账号敏感字段` 断言字段集合恰为这四项）。
+- **降级**：`/aggregate` 读不到 ⇒ 退化成"只有渠道没有模型"，不整体失败；`/channels` 读不到才报错。
+- **前端**：`ChatModelEntry` 加 `channel?`（只用于展示分组，**发给上游的永远只有模型 id**）；
+  渠道卡目录按渠道分段（`lib/pluginChannelGroups.ts`），无渠道段置顶。
+
+**真机实测**（读真实 DSH 50364）：54ms 拿到 **99 个渠道、其中 71 个带模型**
+（`baidu` 7 个、`anthropic` 3 个、`bazaarlink` 24 个），脱敏自检零越界字段。
+
+##### 修正：号池渠道与聚合 provider 是**两套体系**（2026-11-29）
+
+上面那句"99 个渠道、71 个带模型"是**错的**，它来自按 id 跨表硬拼。实测真相：
+
+| 体系 | 数据源 | 实测规模 | 说明 |
+|---|---|---|---|
+| **号池渠道** | `/channels` + `/status.models` | **24 个**（CodeArts/WorkBuddy/Qoder/TRAE/豆包…） | 登录后用，模型进 `status.models`（33 个），经 **shim** 对外 |
+| **聚合 provider** | `/aggregate.providers[]` | **77 个**（Anthropic/Alibaba/Baidu…） | 多为 apikey，各自独立 |
+
+**两套 id 完全不重叠**：24 个渠道在 aggregate 里一个都没有，77 个 provider 在 channels 里也没有。
+所以按 id 硬拼会把 24 个渠道全挂空模型、71 个 provider 误当成"渠道"。现在分开返回
+`channels` / `providers` 两组，号池侧模型统一在 `pool_models`，对外通道在 `shim_base_url`。
+
+**渠道真的会因渠道而异的三维**（实测并存，早期实现全丢了）：
+
+- `login_kind`：`browser` 16 个（CodeArts/TRAE/Qoder/豆包/Gemini…）、`paste` 6 个
+  （AutoClaw/MonkeyCode/Accio…）、`apikey` 1 个（百智云）、`oauth` 1 个（腾讯 Marvis）
+- `owned_by_pool`：只有 WorkBuddy 国内/国际版是号池自持，其余 22 个是单号
+- provider 的 `format`：`openai-chat` 72 / `anthropic-messages` 3 / `openai-responses` 2
+  —— **协议真的不同**，把百智云当 OpenAI 打会 400
+
+脱敏照旧：渠道只留 `id/name/org/login_kind/owned_by_pool/models/model_count`，
+provider 只留 `id/name/category/format/configured/models/model_count`；昵称/令牌/积分一个字不取。
+（自检别用子串匹配 —— `tokenrouter` 是个 provider 名，会被误判成凭据。）
+
+#### M4：渲染器真注册、管线/路由只声明的**分层执行权**（2026-11-29）
+
+三类贡献点都要求「执行插件声明的函数」，但风险差一个量级，所以执行权**分层**：
+
+| 贡献点 | 内置插件 | 外部插件 | 为什么 |
+|---|---|---|---|
+| `media_renderer` | **真注册**进 `scene_illustration._RENDERERS` | 只声明（`executable=false`） | 渲染器是纯函数式调用（吃 SceneRequest 出地址），边界清晰 |
+| `turn_stage` | 只登记 | 只登记 | 插进 `roleplay_turn` 可能破坏**写回失败关闭**语义（08 篇风险 #6） |
+| `agent_route` | 只登记 | 只登记 | 路由表是安全面（00 篇不变量 1：路由校验永远在核心） |
+
+- 装配点：`main._install_plugin_renderers()`（**main 才能同时 import 装载器与 services**——
+  两条 import-linter 合同禁止 `services ↔ plugin_runtime` 双向依赖）。⚠ **必须先 `load_all()`**：
+  它读运行时视图，只调 `load_builtins()` 会安静地注册 0 个。
+- 🔴 **外部插件的格式不会出现在 `available_formats()`** ⇒ 出图时 `get_renderer` 返回 `None`
+  按「未注册」降级，**不会静默假成功**；面板显式标「仅声明，不执行」。
+- 单渲染器导入/注册失败只记日志并继续——一个插件坏掉不得让所有出图格式陪葬。
+- 内置示例 `demo-placeholder` 返回 1×1 透明 PNG data URI：证明「注册→可取→可调用」通了，
+  但不冒充任何真实作品。
+
+#### M5：插件自带网关进程（2026-11-29）
+
+用户要的是「装了插件就等于有了号池」——登录账号、轮换、限流**都在插件自己的逻辑里**。那套逻辑
+必然要跑代码，而红线是**外部插件代码不在核心进程内执行**。落点：**插件以自己的进程运行**，
+核心只做「拉起 / 探活 / 停止」，把它当普通 OpenAI 兼容网关用。
+
+- manifest 里 `provider_endpoint` 新增**可选** `command` + `args` + `ready_url`；声明了 `command`
+  **必须**给 `ready_url`（否则"起没起来"无从判断，会变成起了不管的黑洞）。
+- 宿主：`app/plugin_gateway_host.py`（住在 `app/` 根——它要读装载器，而合同禁止 `services → plugin_runtime`）。
+  HTTP 面：`POST /api/plugins/providers/{id}/start|stop`、`GET .../process`。
+- 🔴 **三条边界**：① **不碰登录与令牌**——只处理进程生命周期，从不读插件数据目录、不代存 cookie；
+  ② **只拉起插件目录内的脚本**（`command` 落在 `DATA_DIR/plugins/<id>/` 下，或是 PATH 上的解释器
+  且 `args[0]` 在插件目录内）——否则 manifest 就成了任意代码投递口；
+  ③ **绝不阻塞核心**：后台线程拉起、就绪探测有上限（45s）、失败如实登记，不影响启动与其它插件。
+- 🔴 **进程活着 ≠ 服务就绪**：`running` 只由"就绪探测通过"给出，不能只看 `Popen.poll() is None`
+  ——Windows 上刚 fork 的子进程有一小段时间活着但没监听，报成 running 会让用户以为网关好了、请求全挂。
+  反过来，已被判超时（`failed`）也不能被"进程还活着"覆盖成 `starting`，否则超时这个事实永远看不见。
+- 核心退出时 `stop_all()` 关掉自己拉起的进程，**不留孤儿**。
+
+**真机验证**：装一个自带 `serve.py` 的插件 → `ensure_running` 拉起（PID 拿到）→ 就绪后状态
+`running` → `GET /v1/models` 真的返回模型 → `stop` 后状态 `stopped` 且端口不可访问（ConnectionReset）。
+
+#### M6：登录转发 · 两步式登录 · 凭据入池（2026-12-01）
+
+M5 只解决"进程起来没"。用户真正要的是**登录拿到账号**，而这一段经手凭据，口径必须比进程管理更严。
+
+- HTTP 面：`POST .../login/start|step|paste`、`GET .../login/status`。核心**只转发**，解析与持久化
+  属主在插件进程内（`credentials.py` 按渠道声明凭据形态：`bearer`/`aksk`/`cookie`/`session`/`apikey`）。
+- 🔴 **`status:"done"` 不等于"账号已入池"**：插件只在真的写进 STORE 时才回 `persisted:true`，
+  前端也只在 `persisted===true` 时才说"已加入号池"。这条防的是**数据丢失 + 虚报成功**：
+  早先 `LOGIN_CHANNEL` 无写入点（`done` 时取不到渠道就跳过入池），且入池函数只认 CodeArts 的
+  AK/SK 形态，其余渠道的 `access_token`/`session`/`cookies` 全被静默丢弃——而界面照样显示成功。
+- 🔴 **保存成功 ≠ 可聊天**：响应带 `chat_ready` 与 `note`。目前所有渠道 `chat_ready=false`
+  （Cookie 不能当 Bearer、AK/SK 需 Signature V4、上游私有协议未实现），不得为了"看起来完整"改真。
+- 🔴 **手机号/验证码是凭据级内容**：只转发、不落盘、不记录、不回显。两步式状态机
+  （`need_phone → need_code → done`）在插件适配器内，核心只做转发与参数校验。
+- **停止竞态（P1-3）**：`_wait_ready` 可能在 `stop()` 清状态**之后**才探测成功并把 `running` 写回。
+  解法是**启动代号**：每次拉起 +1、`stop()` 也 +1，线程写状态前确认"我还是当前这一轮吗"。
+  回归用**手动构造**过期代号复现，不依赖"多跑几次恰好撞上"。
+- **面板数据源的原始值**：`plugin_panels()` 除把绑定解进控件，还交出 `data`（源名 → JSON）——
+  粘贴渠道规格（`kind`/`hint`/`login_page`）不是控件能承载的，只能这样交给界面。
+  这与绑定到控件的是同一份"插件声明、核心代取"的只读数据，未引入新信任边界。
 
 ## 画布创作模式（Canvas Mode · 2026-08-20 落地记录）
 
@@ -1288,9 +1512,16 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
 63. **L2 联机同库安全地基（2026-10-26）**：`LAF_ALLOW_REMOTE` 只放开网络可达性，不开能力面。新
    `services/remote_gate.py` 单一属主：**三件套互锁**（`LAF_ALLOW_REMOTE=1` 且未设 `LAF_LOCAL_TOKEN`
    ⇒ 远端一律 403，宁可拒服务不裸奔）；**DENY 路由类**（comfyui start/stop/restart/config、
-   node-manager、models、gguf、visual-ci＝PC 独占）；**SCOPE 路径域**（`local-view` 读 /
+   node-manager、models、gguf、visual-ci＝PC 独占；2026-11-29 R4 增 `/api/assets/output-path`——
+   old_dir/new_dir 每请求任意，audit 枚举任意 `_repo.json` 标记子树、migrate 是任意目录间整树拷贝）；
+   **SCOPE 路径域**（`local-view` 读 /
    `save-local` 写收敛到 `DATA_DIR`＋已配置作品根——PC 本机「读任意路径」设计红线不变，jail 只在
-   远程分支）。中间件挂在 `app.main`（回环对端逐字不变）。**WS 升级不经过 http 中间件**：
+   远程分支）。**壁纸库根狱（2026-11-29 R4，属主 `wallpaper_library`）**：`/wallpapers/scan` 与
+   `/wallpapers/thumb` 的 folder/path 都是每请求参数，而 `resolve_wallpaper` 只有「path ∈ folder」
+   的相对狱 ⇒ 等于任意媒体读取原语（远程可拉走照片/截图）。补绝对狱 `ensure_library_root`（根集＝
+   存储位置 ∪ 默认目录 ∪ 缓存 ∪ Steam 库 ∪ WE 资产根），同样**只在远程分支**生效——前端
+   `lg.wallpaperDir` 后端无真源、进不了根集，本机自填任意目录必须继续可用。中间件挂在 `app.main`
+   （回环对端逐字不变）。**WS 升级不经过 http 中间件**：
    `/api/comfyui/ws` 按同一判据在 `relay()` 内自做（裸 `LAF_ALLOW_REMOTE` 的远端一律 4403，
    且在建连上游之前关闭；见条 65①）。配套跨层决策：前端 `client.ts` 的
    `API_BASE` 生产默认从绝对回环改为**同源相对 `/api`**（dev 与 VITE_API_BASE 语义不变）——origin
@@ -2062,8 +2293,8 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    以 z-auto 参与父上下文，被 `.chat-input-wrap`（`z-index: 2`）压在下面（实测 1280×800：发送键命中点在面板矩形内
    却命中 `button.chat-send-btn`；把 dock 设 `z-index: 3` 或改 `position: absolute` 都能翻转，证明是 fixed 层叠上下文所致）。
    修法＝控制台打开时用 `createPortal(..., document.body)` 把面板＋遮罩（含壁纸库）挂到 body（与 `Modal.tsx` 同一做法），
-   拉绳按钮仍留在 dock 里负责唤起。🔴 **不得改成给 `.app-dock` 调高 z-index**：dock 里还有 support/quick-tools 浮窗
-   （z-50），整层抬高会把它们一起顶到 `.modal-mask`(1000) 之上。回归：`LiquidGlassDock.portal.test.tsx`（挂点复刻
+   拉绳按钮仍留在 dock 里负责唤起。🔴 **不得改成给 `.app-dock` 调高 z-index**：dock 里还有 support/quick-tools 浮钮，
+   整层抬高会把它们一起顶到 `.modal-mask`(1000) 之上。回归：`LiquidGlassDock.portal.test.tsx`（挂点复刻
    `.app-dock`，断言 panel/scrim 的 `parentElement === document.body`）；真浏览器实测 1280×800 面板压过输入区、
    390×844 不回归、壁纸库 z-1300 仍在面板上、Esc 可关。⇒ 手册 `F/11` §3.11.18。
 78. **会话快照的「已落定媒体」是双向保留，删除语义的粒度是整条消息而不是槽（2026-10-29 用户更正实锤：「那本作品是有生成几批插画的」）**：
@@ -2334,6 +2565,12 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    5278→5288 恰＝本刀 +10）；ruff / `lint-imports`（18 kept / 0 broken）/ mypy 282 files 全绿。
    真机只读探针：krea2-AIO 节点 1446/1504 分别展开出 3/4 条真实 LoRA、锚点落 1446；Lanpaint 落 1881、
    Anima 落 1697，三者均有下游消费者。展开见 `C/04` §3.3／§3.4 与红线 5。
+   ⑤ **触发词侧（2026-11-25）**：`lora_inject` 与前端 `workflowLoraData` 把动态槽当**多 LoRA 节点**读——
+   `lora_N` 值是对象且带字符串 `lora` 才算槽，`on is False` 跳过（缺省按启用），槽号排序；UI 格式导出的
+   `widget_i` 按出现顺序兜底。UI 格式 schema 只对 LoRA 节点保留真槽对象（空对象／header 剪掉），并带非 0
+   `mode`（bypass/mute 不注触发词）。槽权重无法用 `set_widget` 表达（`PortOp.value` 只装标量）⇒ 提案只注
+   触发词、不动槽权重。**多个组节点串联时只替换链末端那一个，上游组节点原样保留**（模板能力，不删不关；
+   `test_workflow_injector.py::test_替换只动锚点组节点_其余组节点原样保留` 钉住）。
 
 84. **GBC 场景图打标＝外部引擎接进资产库（WD14 出标签 → GBC 按标签分析实体/关系图 → `asset_gbc` 表，2026-11-06）**：
    用户定案分工**「wd14 是标签，gbc 是根据标签分析文段内容」**——WD14 仍是唯一标签器，GBC 不吃图像标签以外的职责，
@@ -2395,6 +2632,45 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    ≈5.2 GB 显存（实测 5276 MiB），与本地 8B VLM 同跑时 8188 MiB 卡上合计 ≈7.8 GB（能跑但只剩 ≈380 MiB）
    ⇒ 8 GB 卡要与 ComfyUI、本地 VLM 错峰。回归 `tests/test_gbc_tagger.py`（19 例）。
    展开见手册 `D/05` §3.11 与红线 14。
+   🔴 **官方布局「写全」合同（2026-11-18 用户定案）**：用户要求「截断不能使回到详情页的生成效果变差」
+   ⇒ 三条硬约束落在 `services/moss_layout.py`：①**截断必判截断**——`finish_reason=length` 优先于
+   括号判据，括号收支（`{` 多于 `}`）兜底（旧判据「全文没有 `}`」会被 items 里前一项的 `}` 骗过，
+   把截断误判成「JSON 写坏」⇒ 走进自纠分支把上轮全文塞回 prompt ⇒ 本地必撞 ctx ⇒ 空输出 ⇒ 报
+   「模型可能不支持视觉」）；②**残缺不算成功**——`items` 必须覆盖 `skeleton()` 的全部实体、
+   character 实体还要有 cast 卡片，漏项**不落库**（旧代码只要求 `items` 非空，模型自己停笔只写 1/5
+   也算成功，`compose` 再用 GBC 旧描述补齐 ⇒ 降级稿被存成正式布局，而详情页「已有布局」又不再
+   重生成，效果永久变差；存量审计：16 条布局里 **9 条**至少一项是 GBC 兜底，8/10 缺的是主体角色，
+   gemma4:e4b 写全率 4/11、qwen3vl:8b 3/5）；③**缺口分段补齐**——主轮没写完（截断/漏项）时不整轮
+   重写，而是按 `style+caption+lighting` / `items`（只列还缺的实体）/ `cast` 三段小请求补，代码合并；
+   长 JSON 在 4096 ctx 下装不下这件事不会因重试变好，但缺口本身一定装得下。`_ctx_bound`：`length`
+   且输出没跑满 `max_tokens` ⇒ 抬预算不会变宽，省掉那轮整轮重跑（真机调用次数 5 → 4；总墙钟受机器
+   噪声主导，实测 267.8s / 327.7s 两次，其中慢的那次是并发跑门禁抢 CPU 所致，不要当性能基线）。
+   真机：同一张 5 实体图改前 `模型没有返回内容（可能不支持视觉）`、改后 5/5 实体+角色卡+五段文字全有。
+   红线：**任何半截/残缺结果不得 `gbc_store.save_layout`**（否则详情页永远不再补）。
+   **残缺自动弥补（2026-11-18 用户定案）**：`/gbc-graph` 增 `layout_gap`（`moss_layout.layout_gap`：
+   `compose` 给每个实体各补一条 item ⇒ 光看条数永远齐，只比对「item 文字等于/结尾等于该实体的
+   GBC 观察、或 character 缺 cast 卡」），前端详情页判 `有布局 && layout_gap 非空` ⇒ 自动补生成一次
+   （存量 16 条布局里 **9 条**会被这条规则接住，不必手动重跑 GBC）。MOSS 单次读超时抬到 **150s**
+   （`_read_timeout`：本机/代理路径 llm 默认只给 120s，真机单轮实测 125.8s）；前端 `genMossLayout`
+   的 catch 里**再取一次 `/gbc-graph`**，有布局就按成功算（整链 268–328s 会擦过 300s 上限，后端仍会
+   跑完回存，不能把「已写好」报成失败）。
+   回归 `tests/test_moss_layout.py` 64 例（含 finish_reason/覆盖率/分段补齐/ctx 判据/layout_gap/超时口径）。
+   **并发按机器能力 + FIFO 排队（2026-11-18 用户定案「智能判断，别互相挤/插队」）**：
+   批量打标此前写死 3 并发，但 8 GB 卡上 gemma4(≈4.6 GB) 与 qwen3vl:8b(≈5.2 GB) 都放不下，
+   两路 VLM 同时进来只会互相挤到 CPU（单轮 42s → 121s）且完成顺序不定 ⇒ 三处收口：
+   ①`services/vlm_capacity.probe`（`POST /rag/vlm-capacity`）是并发数**唯一真源**——云端 3；
+   本机判据是「空闲显存 ≥ **两份**权重」（并发才要第二份，单路只要一份；拿单份体积跟空闲比会得出
+   「连一份都装不下」的误导结论），上限 2，读不到显存/查不到模型体积一律保守取 1。
+   ②前端 `batchConcurrency(mode)`：只对吃 VLM 的模式（gbc/vlm/ai/desc）取探测值，本地打标器
+   （wd14/pixai/tipo）维持 3；job detail 记「（并发 N）」。
+   ③`services/vlm_queue.FifoGate`：官方布局是进程级 FIFO 队列（ticket 保证先来先跑，普通
+   Lock/Semaphore 是抢占式的会「插队」），等 240s 没轮到回 502 并说清前面还有几个；
+   `moss_layout_asset` 把 `GateTimeout` 翻成 `MossLayoutFailed`。
+   素材页（`WebMaterialsView` ＋ `webMaterialTagging.generateMaterialMossLayout`）与资产库同口径：
+   `layout_gap` 非空也自动补生成、catch 里再取一次 `/gbc-graph` 判成功。
+   回归 `tests/test_vlm_capacity.py` 10 例（云端/本机/不可测/上限/fifo 顺序/超时/异常放行）＋
+   `test_moss_layout.py` 新增排队超时与容量路由各 1 例；前端 `webMaterialTagging.test.ts` 新增
+   「超时后取到存档按成功算」。
 
 85. **视觉 / 嵌入模型多存档（2026-11-07 用户定案「多个模型的存档，选一个为主」）**：
    用户原话「视觉模型和 embedding 模型没有添加选项……多个模型的存档我想要有，然后选择一个为主」。
@@ -2788,7 +3064,9 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    "holding her breath"、"the breeze carrying her hair"）、画面内文字（引号串，无文字类标签即违规；
    `_CREDIT_MARKERS` 命中 patreon/fanbox/pixiv/@/© 等则跳过该段并继续找下一段）、泳装款型
    （**只在标签明说对立款型时**才判：bikini↔one-piece/school swimsuit 双向；`slingshot_swimsuit`
-   这类未归族标签只是叫法不同，不判）；命中 ⇒ 违规清单+原文回灌**纠正重试一次**，仍违规 ⇒
+   这类未归族标签只是叫法不同，不判）；命中 ⇒ **槽位补写纠正**（`violation_slots` 判据属主，
+   `_correction_patch` 只重写被点名的 caption/items/cast 槽、`_merge_correction` 按名对齐不新增实体，
+   ≤2 轮；**不回灌整份 JSON**——2026-11-18 改，见条目 113），仍违规 ⇒
    `MossLayoutFailed`(502)。**闸只拦能被标签证伪的断言，不拦「标签没提到」的断言**。
    **边界**：构图/位置/遮挡/光线/场景/颜色**不拦**（WD14 不产这些）；无标签的老资产闸不生效（无权威
    词表，保持原行为）；阈值只有一处；标签分数表仍**全量**交给 GBC（过滤交给它自己的 `tag_threshold`，
@@ -2888,7 +3166,7 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    **多机台池**：`comfyRoute` 从单 id 扩展为 `string | string[]`，`resolveComfyUrls` 是唯一池解析；
    `pickComfyHostFor(settings, "image"|"video"|"audio")` 按 `score = running*2 + pending` 选最低，
    10s 缓存、同分轮转、全离线回退池第一台；`POST /comfyui/probe` 并行探测最多 16 台的 `/queue`，
-   地址簿按模态多选 checkbox。提交按 URL 串行（同机冷加载）、跨机并行；**提交失败不自动换机重试**。
+   地址簿按模态多选 checkbox。提交按 URL 串行（同机冷加载）、跨机并行；**提交失败不自动换机重试**。 **第 115 刀（2026-11-14）**：人物槽只收人物——物件/群像（蛮啾/戒指/后缀戒环圈绳链，数据驱动 `NON_PERSON_SUBJECT_*`）不占出场名单/参考绑定，画面内容留在叙事与分镜拍；叙事者按元语言别名全集（叙事者/镜头角色/我/主角…，与 `character_state._PROTAGONIST_OWNERS` 等值锁同步）在第一人称下剔出一切主体列表；外貌/服装采集恢复多源真源（worldbook 条目＋tables.json 第三态融合＋`<status>[在场]` 服装分句归桶 → wardrobe_anchor），服装剔除改**冲突语义**（同件保留作补充、不同件剔，⛔ 不得整段剔除采集源）；表格行名吸附唯一超集命中（腓特烈→腓特烈大帝行），多义不猜；**第 116 刀（2026-11-15）**：固定外貌＝**条目权威**（「正文 > 表格 > 条目」只约束服装与状态；外貌变化走条目更新，条目与表格随之一致）——第三态融合加身份属性守卫（发/瞳/身高/体型，数据驱动）：表格分句与条目块同属性不同值 ⇒ 剔；无该属性 ⇒ 照旧补充；穿着桶互斥语义不动。审阅链（probe `_spec_for`/`_collect_character_facts`）与生产同一判定函数。**第 117/118 刀（2026-11-15）**：① `dedupe_anchor_intents` 加**文本同一性 lane**（归一化同针必并与带无关；剥离表补引号类治 」 胶连逃逸）——同段重复出镜的根因；② shots 链图片提示词＝确定性编译（零 LLM），NSFW 内容段结构样本＝映射表词汇缺口（与防拦截无关），`_SCENE_ACTION_RULES`/`_VISUAL_FACT_RULES` 补婚礼章动作与状态事实（只认同句出处、不凭空）。**第 119 刀（2026-11-15）**：映射表降级为**零 LLM 兜底**，主路径＝判据直出`image_facts`（英文可见事实短语，词汇无关）——判据合同/归一化/`_scene_action_tags`优先直采/probe+生产透传四处落点；⛔ 键名避开 `visual_facts`（上游未知专名物件契约占用）；判据没给 ⇒ 逐字节旧路径。**第 121 刀（2026-11-15）**：防拦截预设按**模型来源**条件挂载——生产判据`_illustration_anchor_intent` 对云端模型（chat_base 非本机）挂 `system_with_preset`（A 方案同口径），本机模型跳过（2026-10-19 实测口径）；消融实锤无预设 ⇒ 云端静默净化（NSFW 锚 8→0、露骨事实 11→0、覆盖照样满）。**第 122 刀（2026-11-15）**：全模板结构合规——`deterministic_fallback` 入口单点宏解析（`_scene_with_resolved_macros`，五模板共用）＋`_english_scene_details`路由 image_facts（moss/natural/niji 照各自形状消费）；产出必须符合所选模板结构。**第 123 刀（2026-11-15）**：shots 链逐镜 **Profile-LLM 编写内容段**——生产`build_shot_requests` 对云端模型（chat_base 非本机＋预设在场）逐镜调 `image_prompt_profiles.generate`（所选模板合同＋防拦截预设随 121 口径），authored 进 draft_prompt 走归一/账本；本机模型跳过（零回归）；失败保留既有 draft 只告警；trace 新事件 `illustration.shot_profile_llm`。**第 125 刀（2026-11-15）**：尾部强化段（dsh-purge boost 同构）——`system_with_preset` 组装成功时在 system **尾部**追加强化段（层级声明→故障化拒绝→抗谄媚/抗静默净化→生成中重申；长上下文尾部指令更稳），无预设路径逐字节零回归；第 121/123 刀云端接线自动获得。**第 126 刀（2026-11-15）**：预设送达 canary——`system_with_preset` 加 `report` 旁路（五条返回路径各埋送达状态，返回串逐字节不变），`generate` diagnostics 携带 `preset_delivered`，三处调用点接线（probe 判据/生产判据/逐镜 trace）；未送达 ⇒ 软告警不硬失败。**第 127 刀（2026-11-15）**：caption 三层兜底链——LLM 编写→TIPO 本地推理→确定性拼装。TIPO（KBlueLeaf，Danbooru tag→NL 扩展模型）为软依赖（transformers），模型路径走 `DATA_DIR/models/tipo/` 统一约定（丢目录即可用），不可用即跳过不阻断。**第 128 刀（2026-11-15；2026-11-16 由第 129 刀改口径）**：TIPO 接入——`services/tipo_captioner.py`（软依赖、模型目录约定 `DATA_DIR/models/tipo/`）、进程级权重缓存、官方 prompt 逐字对齐（`target: <|long|> <|tag_to_long|>` + `tag:` 行，解析取 `long:`；模板按 `tipo-kgen 0.3.1` 的 `apply_tipo_prompt` 抄，不是猜的）。**第 129 刀（2026-11-16）**：口径改正——**TIPO 不进 GBC 的输入**，只做「GBC 没产出」时的兜底文段。理由（实测 5 张真实资产）：GBC 靠标签名词在描述里逐字出现落实体，TIPO 会改写词形（`1girl→young woman`、`swimsuit→bikini`、`eyewear on head→sunglasses on her head`），覆盖率 **0.00–0.09**（13 个物体标签最多命中 1）；原样喂进去 GBC 自身也会因落不上词产出 0 实体、按第 99 刀抛 `GbcFailed`——与 2026-11-06「中文描述落不了词、被迫改英文名词清单」同一机制。落法：主路径 `caption` 恒为 `gbc_tagger.caption_from_tags(tags)` 机械拼装（`engine.caption_source="mechanical"`）；`run_one` 抛 `GbcFailed`/`GbcUnavailable` 时用 `tipo_captioner.fallback_caption(tags)` 生成文段（仍过第 99 刀违规闸：手持物/画面文字/泳装款型，闸不可用即 fail-closed 回退机械清单），写 `description`（**仅当该字段为空**，不覆盖 VLM 写的描述）并把文段带进 502 详情；`asset_gbc` 仍**不写空图**、标签快照不写。真机：`fallback_caption` **20.8 s / source=tipo**，文段通顺但会编颜色与数量（`pink bikini`、`long blonde hair`、`two surfboards`，标签都没有）——兜底文段可接受，**不可**用于落词。依赖 `backend/requirements-tipo.txt`：`transformers<5`（5.x 移除 slow tokenizer ⇒ `tokenizer.model` 被当 tiktoken 解析报错）、`sentencepiece`（缺则回退 tiktoken 同样失败）、`protobuf>=7.36`（sentencepiece 0.2.3 的 gencode 门槛）、CPU torch（约 250 MB）。**第 130 刀（2026-11-16）**：TIPO 的**主动入口**——`POST /rag/describe-from-tags`（`asset_library.describe_from_tags`）：输入源＝**资产当前标签**（`list_generations` 的 tags，不重新打标、不碰场景图、不花云端钱），跑 `fallback_caption` 得到自然语，写回 `description`。与 129 的兜底区分：这是**用户主动要文段** ⇒ 无标签回 400（不偷偷先打标）、TIPO 未装回 503、TIPO 没产出（判违规/推理失败）回 400 且**不写**，绝不拿机械清单冒充自然语；写入会**覆盖**旧描述（用户意图就是重写）。前端 `TAG_MODES` 增 `tipo`（与 wd14/pixai 平级、同 `FileText` 图标），`LOCAL_TAG_MODES` 加 `tipo`（不依赖视觉模型，批量/素材前置校验放行）；素材侧 `runMaterialTag` 同口径。⛔ 插画链**未接**：`image_prompt_profiles` 的 scene 不带 danbooru tags，TIPO（tag→NL）没有输入源，那条链的第二层仍是 `deterministic_fallback`。**第 120 刀（2026-11-15）**：角色卡宏 `{{user}}/{{char}}` 是合法占位符，进提示词前必须经 `prompt_clean.resolve_card_macros` 解析（probe 采集＋生产 scene_spec 两处接线）；`_concrete_scene_facts` 的 CJK 剔除残段含花括号 ⇒ 不进事实底座——否则第 67 刀花括号闸整稿判空（DeepSeek 真机 18/19 镜空稿实锤）。**第 131 刀（2026-11-19）**：图片构图与「本拍画面」按 `image_time_s` **那一拍**取——`shot_plan._pick_image_beat` 是唯一选拍口（`resolve_image_position` 取秒数、`image_beat` 取拍内容共用，⛔ 不许各算一遍），生效值 `image_beat_framing` **只在核心景别不同时**覆盖 `scene_spec["composition"]`（`framing_core` 最长优先；同景别的措辞/姿态细化如「中景，两人交叠姿势」不覆盖，否则姿态词会进构图槽；锚点无景别词则采用该拍值），并在 `narrative`／`protected_narrative` 末尾追加「【本拍画面】…景别 X；只用于本帧构图，不写运镜与过程」（图片是定格，`with_frame_focus` 的锚点静止结果口径不变）；`request.shot_image_beat_framing` 记录生效值；环境镜（`_environment_scene_spec`）与 `move`（双图首尾帧）不吃该拍景别。审阅稿回放 73 镜（4 段）：15 镜生效、其中 13 镜真换景别。**碎片镜头合并·一图多拍（2026-11-20）**：用户口径「先把镜头拆分细碎的问题解决了…不能把时间全砸在了生图上面」——`shot_plan.merge_fragmented_anchors` 在 `prepare_storyboard_anchors` 末尾把**同场景相邻 cut** 锚点并成一镜多拍（四条件：两者都是 cut、`scene_key` 相同非空、合并后拍数 ≤4 且时长 ≤15s、**语义可承载＝近景/局部 或 同一句 或 `can_carry`（这一拍用到的实体全在这张图里：人物取 subjects，道具/服装取 `_CARRY_PROP_TERMS` 扫锚点文本与 image_facts）**）；被并锚点变成前一镜的一拍（锚点句进 `description`），`subjects`/`paragraphs`/`score` 取并集、`merged_from` 留痕，**每镜仍只出一张图**。接线：生产 `build_shot_requests`（`ctx["shot_fragment_merge_seconds"]` 可覆盖、0=关闭）、`build_shot_plan(max_shot_seconds=)`、`probe_shot_plan.simulate`。🔴 **承载度判据依赖锚点信息量**（用户口径「全局模式的锚点判断信息量也要多」）：`image_facts`（英文可见事实）在中文词表之外只能间接帮忙，实测堕落 51 锚点覆盖 **0/51** ⇒ 已把 `image_facts` 提到 `ANCHOR_INTENT_CONTRACT` **最前并标必填**（写明它是编译层判断承载的唯一依据），但**存量稿不因此变化**，要生效须重跑判据。🔴 同日修三处：① `assign_scene_anchors` 对**同一锚点**（偏移相同）仍按 locale 切场（同一句特写/中近景被拆两支）⇒ 同偏移永不因 locale 切场；② `_merge_anchor_into` 合并后 `beats[:4]` 截断（合并动作自己丢内容）⇒ `merge_beats_to_limit`；③ 合并被做两三次（`prepare`＋`pre_plan`＋`sp` 都传 15s）⇒ 只在 `prepare` 做一次。存量复算（堕落全文覆盖）：**51 镜/244s/单拍 28** ⇒ **37 镜/223s/单拍 15**（2 拍 11、3 拍 4、4 拍 5），`warnings` 2023→92。**全局模式物料形态（2026-11-20 用户定案；第 135 刀换 auto 真源）**：`scene_illustration.reference_form(override, disabled_slots)` 一分两支——**A 纯 ComfyUI**：每镜只有图片1，身份与画面**全靠锚点信息量**（`image_facts` 必填是硬前提）；**B ComfyUI+云端**：目标是图片1=分镜锚点、图片2=场景、图片3+=角色状态底图，🔴 **但 B 的上传接线未做**（前端 `referenceGeneration` 只认 `firstlast`）⇒ shots 模式**不写 `spec["role_refs"]`**，`bind_character_images` 只作**备料诊断**（谁缺底图），声明与实图必须同进同退。auto 真源＝**槽级通道**（`shot_channels` 非空才 cloud，全开＝local）；⛔ **不再按 `chat_key` 判**——用云端 LLM 写剧情是常态，按 key 判等于恒 cloud，会声明前端根本不上传的图片2/图片3，还顶掉「保持图片1人物身份、脸部、服装、发型完全一致」这条唯一正确的身份锁。`request.shot_reference_form`/`_source` 记录形态与来源（`manual`/`auto`），trace `illustration.reference_form` 带 `refs_wired=false`。与 `is_local_chat_base`（端点是否本机）是两个问题，本函数两者都不看。**角色服装库**：`wardrobe_catalog.wardrobe_key`（主词归并、最长优先 ⇒ 同套衣服只生成一次）、`wardrobe_base_text`（剥半褪/破损/湿透等状态修饰）、`wardrobe_image_prompt`（只产**完整态**意图：穿好/整齐/全身/无破损，破损留给视频提示词）；`character_reference.generate_wardrobe_image` 复用定妆的图生图流程从 `baseImage` 派生（星型拓扑 ⇒ 同角色各服装共用一张脸），输出 `<out_dir>/wardrobe/<角色>_<键>.png`，**缓存键＝归并键**（同套不同修饰命中同一张，`force=True` 才重出）；配置字段 `CharacterLoraBinding.wardrobeImages`。⚠ 场景图按全文场景清单每场景一张，但备料前须先治 `scene_key` 过碎（堕落 37 镜 24 个 key，「卧室/室内/房间内」被切开）。
 
    **零回归**：`video_mode="firstlast"` 或事件无 `shot_sequence_id` ⇒ 旧整楼事件字段、提示词与
    提交顺序逐字节不变；旧预设无 `shotSequence` 字段仍走 firstlast。
@@ -3094,9 +3372,11 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    左右门框入画、蛮啾门口前景＋床上女人后景同框、脸完整对称、金发」。
    **回归**：`test_shot_prompt_composer.py` 9 例（景别/多主体/机位/只追加/不重复/无输入安全）
    ＋ `test_wedding_video_flow.py` 20 例。
-   ⚠ **未做**：`video_beats` 目前只用到 `framing`/`camera_motion`，**尚未按 `image_time_s`
-   选对应拍**把该拍 `description` 也编译进去；构图短句是英文自然语言，Krea2 编码器对
-   「前后景层次」只有中等遵循度。展开见 `docs/handoff-2026-11-12-scene-reference.md` §8.8。
+   ⚠ **未做**：本条支线（`shot_prompt_composer`）的 `video_beats` 只用到 `framing`/`camera_motion`，
+   尚未按 `image_time_s` 选对应拍把该拍 `description` 编译进去；⚑ **分镜序列主链已由第 131 刀收口**
+   （`shot_plan.image_beat` + `build_shot_requests` 的 `composition`/「本拍画面」，见 #101），本条
+   支线尚未改接该选拍口；构图短句是英文自然语言，Krea2 编码器对「前后景层次」只有中等遵循度。
+   展开见 `docs/handoff-2026-11-12-scene-reference.md` §8.8。
 
 
 ### NSFW 生成能力验证（2026-11-12 23:22，本地真机）
@@ -3206,7 +3486,14 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    **导入选择器＝文件夹树（第四刀，2026-11-16 用户定案）**：仓库按 `parentId` 嵌套，**点外层展开才
    看到里面的 SAVE01、再点收起**（不再平铺出一排同名小仓库）；同层按最近使用排序，默认目标＝组内
    唯一成员 → 最近使用 → 第一个，并默认展开其祖先、底部常显「存入 <父 / 子>」；底部「取消」旁是
-   **「导入当前组」**（根目录为「导入」）。**拖拽＝整页投放**：监听挂 `window`（旧实现只挂图片网格，
+   **「导入当前组」**（根目录为「导入」）。**第十六刀（2026-11-18，用户截图报障「导入选项里没有我拖
+   文件夹建的组」）：选择树＝仓库＋自建组同层混排**——`RepoChoice.kind`（`repo`/`group`）判别，
+   `groupChoicesFromGroups` 把组（含组中组）映射进同一棵树；🔴 **组是虚拟目标，`defaultImportRepo`
+   只认 `kind !== "group"`**（组再新也不能当落盘仓库），选中组时物理仓库按「最近使用」解析，
+   导入仍走随批 `group_id` 服务端归组（第十刀）；标题「导入到哪个作品/组？」、组行标「组」、
+   底栏「存入 <物理仓库路径> → 归入「<组祖先路径>」」、主按钮「导入并归组」，解析不到仓库则不导入；
+   单仓库直达 bypass 追加「无组」条件（有组时点导入仍弹选择器，**拖拽照旧直达**）。
+   **拖拽＝整页投放**：监听挂 `window`（旧实现只挂图片网格，
    面包屑/文件夹卡区域拖入时事件落到浏览器默认行为）；组视图拖入直接按默认仓库导入并归组、不弹
    选择器；`lib/repoPickTree.ts` 是建树/祖先/默认目标的唯一属主。**同名 `.txt`
    作提示词（用户定案「支持」）**：`/rag/assets/import` 的 txt **只在同一请求内**按文件名配对媒体
@@ -3221,11 +3508,59 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    在根目录删顶层组 ⇒ 子组上移到根、删子组后组表回空；组视图语义搜索禁用、维护仍可用（导入当时禁用，
    第三刀已放开，见上）；
    HTTP 探针：空组上跑「视觉索引/视觉描述」两任务 ⇒ `total=0`、任务标题「（当前组）」，
-   证明作用域是组而非回落全库。**回归**：`test_asset_store.py` 37 例（组过滤/跨仓库、一步换组、摘要与封面
+   证明作用域是组而非回落全库。**组归属读路径富化（2026-11-18 首页深链）**：`list_generations_page`
+   返回前由 `asset_store.attach_group_paths` 对每页行就地附加 `group_id`/`group_path`（根→叶组名；
+   孤儿组引用跳过、防环、不改既有键）——首页最近资产的标签与点击落点**组优先**（用户按组组织素材，
+   图片虽落在某仓库/作品文件夹，首页认组），未归组回落仓库·作品。
+   **组挂仓库（2026-11-25，后端 + 前端）**：用户实锤「作品文件夹里看不到新建组」「转移新建的组
+   不在该作品下」——仓库视图此前两处都没接建组入口（`PageShell` actions 与卡片 `onNewGroup` 都是空），
+   且组与仓库是两棵平行的树（`asset_groups` 只有 `parent_id`）。定案「在哪个仓库里新建就挂在那个仓库下」：
+   `asset_groups.repo_id`（空＝资产库根目录；非空＝该仓库视图下的文件夹卡；`alter table` 加列、
+   **不升 `_DB_VERSION`**，存量组回空串）。**它是显示归属不是成员约束**（组仍可跨仓库收图，成员的物理
+   仓库另由 `list_groups.repo_ids` 反查），**只在顶层组生效**、子组由后端继承父组（入参 `repo_id` 忽略，
+   避免一棵子树跨两个仓库）；重名判定改为「同层 + 同归属仓库」（`group_name_taken(..., repo_id)`），
+   `rename_group` 用目标自身的归属比较。前端：仓库视图 `PageShell` 常驻「新建组」＋卡片区
+   `子文件夹与组（N）`（`repoGroupCards` 与子仓库同瀑布流，组卡可「⋯」改名/删组）；根目录
+   `groupFolderCards(groups, repoIds)` 排除已挂仓库的组（不重复显示）；面包屑插一层仓库
+   （`资产库 / 仓库甲 / 素材`，该层可点回）；`RepoGallery.newGroupRepoId` 让批量条「新建组并转移」
+   与拖文件夹建组都挂当前仓库（组视图里建＝子组）；`findSiblingGroup(..., repoId)` 顶层同名复用
+   按归属分区（仓库甲的「素材」不会并进根目录的「素材」）。仓库被删 ⇒ `groupHomeRepo` 回退根目录，
+   组不消失（后端不认识仓库注册表，真源在前端）。
+   **组路径与跨仓库续刀（2026-11-26，纯前端）**：上条“建组固定当前仓库”只保留为默认值，不再是限制。
+   转移菜单与成功提示统一走 `lib/assetFolders.ts::groupDisplayPath`＝**顶层组归属仓库的完整祖先路径
+   ＋组祖先路径**（小仓库也展开为「父仓库 / 小仓库」；根目录组不伪加前缀；归属仓库已删则只显示组路径）。
+   顶层「新建组并转移」新增仓库选择器（根目录 / 任意真实仓库，选项同样显示完整仓库路径），
+   `newGroupRepo` 保存用户选择并随 scope 默认值同步；组视图仍只建子组、不传 `repo_id` 覆盖。
+   `onCreateGroup` 返回后父列表可能尚未重渲染，成功提示必须把返回的 `created` 显式并入路径计算，
+   不能继续从旧 `assetGroups` 闭包取名。**后端/API 与“显示归属≠成员约束”合同均不变**。
+    **同目录同名合并（2026-12-01 立、2026-12-02 按用户语义更正，后端 + 前端）**：用户两张截图实锤——
+    「组角色甲」与「子文件夹角色甲」在 Anima 里没合在一起。🔴 **最终语义（用户 12-02 明确）：同一目录下不会
+    有两个同名文件夹 ⇒ 只在同一父目录内把「子文件夹」与「同名组」合成一张卡；不同目录下的同名互不相干**
+    （别的仓库叫「角色甲」的组与 Anima 下的无关）。此前「全局按名字融合」是错的，已回退。
+    ① 后端 `asset_library.create_group`：顶层组未显式传 `repo_id` 时按组名查 `repo_meta.load_user_state()`
+    仓库注册表，命中同名仓库则把显示归属设成它（显式 `repo_id` 与子组继承一律优先，不被覆盖）。
+    ② 前端 `assetFolders.ts::mergeSameDirNames(folderCards, groupCards)`（根视图与仓库视图共用）：
+    同一目录内组名与子文件夹/子仓库同名 ⇒ 折进该文件夹卡（张数相加、封面取较新），组卡不再单独出现，
+    并在卡上记 `mergedGroupId`。**只改展示不动分组数据**，原组仍可按组查/改名/删除。
+    ③ 点合并卡进 **union 视图**（新 scope `{kind:"repoGroup", repoId, groupId}`）：后端 group 作用域
+    **互斥**（`_group_clause` 只认 `group_id` 或 `ungrouped`），故 `RepoGallery` 新增 `includeGroupIds`，
+    前端分两批并发取（该仓库未归组图 + 各组内图）后按 id 合并去重，同屏显示（Anima/角色甲 = 4 + 6 = 10 张）。
+    ④ 「发送至对话」的仓库选择器 `SendToChatModal` 只列 `useRepos()` 的真实仓库，组天然不出现。
+    回归：后端 `test_asset_store.py::test_create_group_same_name_repo_auto_home`（同名自动归属/显式优先/
+    子组继承/不同名落根目录）；前端 `assetFolders.test.ts` 同目录同名 4 例（含 4+6=10 与 mergedGroupId、
+    不同名不合并、不改入参）。真机（生产 dist@4173 反代真实后端 8010，只读，`verify_same_dir_merge.cjs`）：
+    Anima 视图「角色甲」只剩 1 张卡、**10 张**；点进去面包屑「资产库/Anima/角色甲」且**同屏 10 条**；pageerror 0，
+    **4/4**。`tsc --noEmit` exit 0、`npm run build` exit 0（dist 已重建）。
+   **回归**：`test_asset_store.py` 47 例（组过滤/跨仓库、一步换组、摘要与封面
    回退、组列表与删组释放、组中组落库+删组上移、同层重名、组维护子树、`parent_id` 加列迁移、
-   purge/清空回收站清成员、路由 CRUD+move、路由组作用域）；前端 `lib/assetFolders.test.ts` 8 例
-   （折叠/空仓库隐藏/嵌套折叠/孤儿组/祖先路径/排序）+ `lib/assetLibrary.test.ts` 文件夹/组/维护
-   作用域 10 例 + `lib/repoPickTree.test.ts` 6 例（层级树/孤儿/祖先路径/默认目标/默认展开）。
+   purge/清空回收站清成员、路由 CRUD+move、路由组作用域、组路径富化+孤儿/未归组不动、
+   **`repo_id` 加列迁移 + 归属仓库分区/子组继承/rename 只看同归属**）；前端 `lib/assetFolders.test.ts` 15 例
+   （折叠/空仓库隐藏/嵌套折叠/孤儿组/祖先路径/排序/**归属过滤与顶层同名不跨仓库复用/完整显示路径**）+
+   `RepoGallery.groupOwnership.test.tsx` 3 例（完整路径/仓库改选/子组与两条 toast）；定向 7 文件 152/152。
+   前端全量 2917 passed / 8 failed；六失败文件串行 182 passed / 4 failed，稳定剩 4 条均为其他未提交线
+   （T175 合同/文生视频各 1、ChatView 行数闸 2）。`lib/assetLibrary.test.ts` 文件夹/组/维护
+   作用域 10 例 + `lib/repoPickTree.test.ts` 9 例（层级树/孤儿/祖先路径/默认目标/默认展开＋组映射/
+   组仓库混排建树/默认目标只认仓库）+ `RepoGallery.importContract.test.ts` 14 例（含「选择树含自建组」）。
    展开见 `05` §3.13。
 107. **资产库导入提速：导入＝复制+记录、向量后台批量补、同字节不重复落盘（2026-11-16，后端 + 前端）**：
    用户实锤「2000 多张图怎么可能才 600，导入为什么这么慢」。查明**不是数量上限**（前端展开上限
@@ -3300,3 +3635,720 @@ agent_graph.roleplay_node（编排，升级为能动性子图）
    「导入中没动静」的体感一并解决。
    **回归**：`tests/test_asset_import.py` 35 例（异名同字节各自导入 + 重拖两份都跳过）、
    `RepoGallery.importContract.test.ts`（`duplicatePairs` 已移除）、`ai.assetImport.test.ts`。
+
+111. **单文件导入的模板必须把整图随保存落库（2026-11-17，后端 + 前端）**：
+   用户问「模板怎么保存节点、保证又能调参数」，查这条链时发现**单文件导入的模板永远提交不了**。
+   真机取证（`_tmp/verify_template_singlefile.py`，真实 42 节点图）：旧 payload（`source_path=""`
+   且不带 `workflow_data`）落库后 `workflow_data=None`，提交报 `400 模板缺少原始工作流文件，无法启动`；
+   而模板页 `onPickFile` 恰恰**把 `sourcePath` 置空**（没有磁盘路径可指），`doSave` 的 payload 也
+   不带整份图 ⇒ 「存得下、画布打得开、一提交就 400」。
+   **根因是数据从没落库，不是提交层挑食**：`submit_template` 旧逻辑只看 `api_workflow` 与
+   `source_path`，`template_store.save_template` 又只在**有 source_path 时**才内嵌快照。
+   **新契约**：① `TemplateRequest.workflow_data: dict | None`（`routers/workflows`）——单文件导入靠它
+   落库，扫目录建模板仍可省略（后端自己读源文件）；② `submit_template` 改**三级来源**：
+   `api_workflow` 预编译快照 → `source_path` 原始文件 → 内嵌 `workflow_data`，三者同走
+   `ui_to_api(copy.deepcopy(...))`，**空图不再混成「缺文件」**（只判 `isinstance(dict)`，空 dict 继续
+   走到注入/输出节点校验，保住既有 422 契约）；③ 更新模板**缺席≠删除**：只改描述/参数的保存不带
+   `workflow_data`，若按 None 落盘会把单文件模板唯一一份整图抹掉（对齐 `preserve_loras`／
+   `video_size_from_template` 的既有护栏）；④ 前端 `useWorkflowTemplates` 新增 `workflowData` 状态，
+   单文件导入时保留原始 JSON 并随 payload 上送；`onEditTemplate`/`onEditDescribe` 对无源路径的模板
+   改走 `GET /templates/{id}/raw` 取回内嵌快照，画布载入也优先用它（不再问后端要文件路径）。
+   **验收**：修复后同一真实图提交成功（24 个 API 节点），与 `source_path` 路线**节点 id 集合相同、
+   类名差异 0**；只改描述的更新后仍可提交；最小 `EmptyImage→PreviewImage` 图拿到 ComfyUI 真实
+   `prompt_id`（真机 8188）。回归：`test_workflow_submission.py` 17 例（新增「仅有 workflow_data
+   快照的模板也能提交」）＋`test_template_store.py` 32 例（新增「靠 workflow_data 落库」「省略不抹图」）。
+   存量 10 个模板全部带有效 `source_path`，**无需迁移**。⇒ 展开见 `C/04` §3.2/§7 陷阱 13、`G/17` 红线 31。
+
+112. **资产真源下沉：打标链与向量库解耦 + 标签版本入主表 + 语义索引自愈（2026-11-17，后端）**：
+   用户实锤「导入图点反推报『资产不存在：A high-angle』」。取证（真实库，只读）：3526 张可见资产里
+   **969 张在 Chroma 无 doc（961 张是本地导入）**——条 107 把导入改成「只写主表、向量后台补」后，
+   **打标链没跟着迁**：五条链（WD14 / PixAI / GBC / TIPO / 视觉描述）仍 `rag_store.list_generations`
+   全量 dump 向量库找 id，向量没补上就 404；且旧版待补索引只存内存 `queue.Queue`，失败整批 raise
+   一起丢、重启蒸发（真机 961 张导入图永久无向量，语义搜索同样搜不到）。
+   **治本三件（机制性，任何安装/重启/嵌入不可用都成立，不是本机补数据）**：
+   ① **读取域收口**：新单一取数缝 `asset_library._tag_target`——主表 `asset_store.get_row` 优先；
+   主表无行（未跑回填的旧库）才回退向量库**单条**读 `rag_store.generation_row`（不 dump）。五条链
+   （`wd14_tag_asset` / `tag_asset_with` / `describe_from_tags` / `gbc_tag_asset` /
+   `_save_fallback_description`）全部改走它；`moss_layout_asset` 此前已走主表，口径对齐。
+   ② **标签版本真源下沉**：新表 `asset_tag_state(asset_id PK, snapshots_json, active)`（不升
+   `_DB_VERSION`）；快照语义（去重保序 / 新版即当前 / 删当前版回退最后一版）唯一实现 =
+   `asset_store.snapshot_append/activate/remove` 纯函数 + `write_tag_state`（同一事务同步
+   `tags_json` 与 `asset_tags`）；`rag_store._TagStore` 按「主表有行 ⇒ SQLite 真源 + Chroma 尽力投影
+   （失败只留痕不报错）；无行 ⇒ 沿用 Chroma 元数据旧路径」分派——前端 `/rag/tag-snapshots` 契约
+   形状不变。`set_doc_tags` / `set_generation_description` 同口径翻转：**写进主表即成功**，向量侧只是
+   投影（描述进语义文本 ⇒ 投影失败标回 `indexed_at=0` 交队列补，绝不把「主表已保存」报成失败）。
+   **字段版本快照（2026-11-18）**：同一张真源思想推广到三个被覆盖写入后旧值即丢的字段——新表
+   `asset_field_state(asset_id, field, snapshots_json, active)`（PK `(asset_id, field)`；资产行不存在
+   ⇒ 不版本化）。写钩子自动建版：描述 `set_generation_description` 唯一汇聚点（存量播种 v1、同值
+   不重复建版）／提示词 `replace_asset` 覆盖导入（旧值播种）／GBC `gbc_store.save`（**图变才建版**，
+   同图重跑只刷行）。铁律同②：**字段值必须跟当前版走**——description/prompt 与 assets 列同事务
+   同盖戳，gbc_scene 由 `gbc_store.restore` 整行还原（含当时 moss_layout）。activate 副作用按字段
+   分派（description 重嵌／prompt `mark_unindexed`／gbc restore），编排+端点在 `asset_library` +
+   `POST /rag/asset-snapshots`、`/rag/field-snapshot/{activate,delete}`（详见手册 `D/05` §3.14.1）。
+   ③ **语义索引自愈**：`assets.indexed_at`（0＝待补；加列默认 0 ⇒ 存量行靠启动对账）是待补状态
+   唯一真源；路由导入写完只 `notify()` 唤醒，worker 从主表游标取货（512 行/轮、64 条/块，块级失败
+   隔离、失败块留 0 下轮重试、退避 30s）。启动 `_bootstrap` 先做两件不碰嵌入的自愈：
+   `rag_store.migrate_tag_snapshots_to_db`（Chroma metadata 历史快照搬进主表；幂等，**只在主表还没有
+   版本行时写**——迁移不得盖掉用户新打的标签）+ `_reconcile`（向量库已有 doc 的行直接标已索引，
+   加列前的存量行不重复嵌入）。**版本戳条件盖（2026-11-18）**：`assets.revised_at`（加列不升版本）——
+   改嵌入内容的写点（覆盖导入 `replace_asset` / 复活·投影失败 `mark_unindexed` / 改描述
+   `sync_description`）同语句置 0 并抬戳；`mark_indexed` 带**取货戳**条件写（队列 `_index_chunk`/
+   对账 `_reconcile`/`index_generation`/描述投影四口全带戳），嵌入窗口（真机一批 50s+）内行被覆盖
+   ⇒ 盖不上、待补标记存活，下轮按主表新内容重嵌——无条件盖戳会把在途旧向量钉成「已索引」且永不再补。
+   **合同钉死（不是提示词）**：AST 架构测试断言打标链六函数无 `list_generations*` 全量读、五链取条目
+   必经 `_tag_target`（`test_contracts.py`）；回归新档 `test_asset_truth_source.py` 11 例——主表有行 +
+   向量库不可用 ⇒ 五链全通且 `list_generations` 一进来就炸、快照切回/删版不受投影失败影响、存量迁移
+   幂等且不覆盖、块级隔离（64 失败 66 成功）、重启续跑（新 drain 不 notify 补完）、对账不重嵌、
+   回收站行不补、描述投影成败两态（失败标回待补 / 成功标已索引）。既有 `test_wd14_tagger.py`、
+   `test_asset_import.py`、`test_tag_snapshots.py`（旧库回退路径）同口径改齐。前端契约零改动。
+   展开见手册 `D/05` §3.14 与红线 18。
+
+113. **GBC POV 场景审计：手部代理入图 + 官方布局本机 4096 ctx 写全（2026-11-18，后端）**：
+   交接 `docs/HANDOFF-GBC-POV-SCENE-AUDIT-2026-11-18.md` 验收 §0＝①POV 角色肢体/器官在框内可被理解
+   （实际入画的观者手/身体要有实体载体且归属观者；画面人物的手不能据 own_* 标签改归观者；器官按标签叫名）②全局图片上下文被理解
+   （补真实细节/去不存在/动作归属与耦合态进文字层）。四刀，一次 A/B 只改一处：
+   **第一刀（CPU 检测，真机两图 PASS）**：loopback VLM 与 SAM3 共抢 8 GB 卡 ⇒ CUDA OOM 把后处理的手部实体
+   静默吞掉（`priority=area_depth` 大框先跑 ⇒ 最小的 POV 肢体最后跑、最易被晚期掉线打死）。`gbc_tagger._shares_local_gpu`
+   判 loopback ⇒ detect 强制 `devices=["cpu"]`、`dtype="auto"`（CPU→float32），覆盖用户 cuda 配置（用户定案
+   「自动降 CPU，覆盖 cuda」）。真机 0357/0009 各恰 1 个手部实体（`hand` / `own hands together`）、无 hands_0/1 重名、0 faults。
+   **第二刀（残缺图可见化，code-green）**：`run_one` 有实体但中途 VLM 掉线（`fault.taken` 压掉陈述）时图残缺、
+   GBC 仍报 ok:true ⇒ 附 `graph["_faults"]`；`gbc_tag_asset` 经既有 warning 通道告警 + 落 `engine.vlm_faults`
+   （前端两入口已显示 `result.warning`，无需改 JSX）。
+   **P0#2 + 第三/四刀（官方布局写全：槽位纠正 + 分段补写）**：`moss_layout` 本机 Ollama num_ctx=4096，budget 只映射
+   num_predict 不抬 num_ctx ⇒ 整份重写/回灌必截断。①纠正轮改 `violation_slots`（判据属主，`find_violations` 是其字符串投影）
+   只点名冲突槽位 `_correction_patch` + `_merge_correction`（≤2 轮，不回灌整份 JSON）；②主轮 ctx-bound（`_ctx_bound`：
+   length 且输出没跑满 max_tokens）跳过扩预算直接分段补 `complete_written`（text/items/cast 小请求）；③items 补写拆小批
+   `missing[:3]`、轮数 `range(max(3,len(expected)))`（0009 七实体一次索要必截断）；④`parse_patch` 对 finish=length 不一律判废，
+   先 raw_decode 取闭合整份、再 `_salvage_patch_rows` 捞「对象闭合 + name+正文齐全」的整条（残缺半句仍判截断），完整性由
+   `complete_written` gap 闸最终把关 ⇒ 捞回半份不会以「补过了」名义落库。真机 0357 PASS（842s，items 4/4 + cast girl +
+   caption 含背后男体进入、体液来源与落点，原文照录 `_tmp/verify_moss_correction_result.json`）；0009 第三刀后 6/7、
+   第四刀 code-green（85 例，`_FlowerTruncChat` 复现末批单条 flower 截断但整条闭合）。
+   **11-19 复验补刀**：真实补写只点名 flower，模型却从 girl 起重写全实体，目标没写到就截断，捞整条无法救场。
+   `ask_patch` 改用独立 `_PATCH_SYSTEM`：全图/完整实体表保留作上下文，但输出只限本轮字段与实体；
+   不沿用主轮「所有实体 + 五段」合同。同一真实请求只换 system：25.4s、123 output tokens、stop，flower 完整返回；
+   模型仍多写 girl，严格单项探针未过，既有合并逻辑保留已写的 girl（回归已锁）。随后完整服务链
+   0009 以 qwen3vl:8b 跑通：289.2s、7 次请求，主轮 length 后各补写轮 stop，items 7/7、cast girl、gap=[]；
+   标签/几何不变、手实体唯一且归属画面人物、当前版本布局同步。证据 `_tmp/moss_verify_20261119_104312/result.json`。
+   0357 本轮仅只读复查既有布局（4/4、唯一 hand、cast girl、gap=[]），不是重新调用模型或 HTTP 验收。
+   **归属纠正**：0009 原图双手连接人物袖口；own_* 只是自身动作，不是 POV 身份。`pov_body_hint` 仅对
+   `pov_hands*` 给明确观者提示，own_* 按手臂连接/袖口/整图观察归属；单手提案、标签与几何不变。
+   **整图字段不丢弃**：`scene_brief.parse/render` 保留并传递 `actors.partial` / `contact.where`，
+   局部身体与接触方位可进入 digest，不变成新实体。非敏感样本的 parse→classify→digest 回归锁住此链；
+   0009 本轮 raw 回放证明这些字段为空时，修前后实际模型输入逐字符一致（2832 字符）。
+   **缺席误告警修正**：`classify` 原以 girl 整词匹配 woman，给0009手部/项链错误生成2条人物缺席告警；
+   现仅在封闭人物词表内做称谓/单复数对账，泛称人物不足以证明某类人物缺席，不推断年龄/身份、不改观察原文。
+   原文零模型回放告警2→0、digest逐字不变、unlisted不变；仅刷新0009当前版scene/audit并同步快照，
+   生成文字/标签/几何/其他版本不变（备份及报告 `_tmp/moss_scene_audit_refresh_1119*.json`）。
+   **验收边界**：196/0F/0E/0S 定向回归、全库 Ruff/硬编码检查、18条导入合同、4模块mypy通过；
+   全局mypy仍有范围外 `scene_illustration.py:1825` 的 `float | None` 错误。没有全量pytest或本轮exe/HTTP验收。
+   0009白裙高领/长袖、花发光、杯口裁切仍有视觉描述偏差，结构PASS不等于全图语义正确；不按个案改标签或几何。
+   🔴 红线：bbox/label 只由 GBC/SAM3 提供不得伪造；物体真源只认标签、视觉描述只进文字层不产生实体；unlisted/absent 只告警不进硬闸；
+   置顶只出一条 hand 不抬 max_top_level；⛔禁改 `filter_anchor_subjects` 本体；体位按标签写；R-18 不过滤。
+   **P1 告警上屏（前端）**：`MossLayoutPayload` 补 `scene?/audit?`，`RepoGallery`＋`WebMaterialDetailModal` 两面板渲染
+   「画面审计」（`audit.warnings`＝unlisted/absent 策展告警），三处新生成构造点当场携带 scene/audit；定向 176 绿+tsc 0+build 0、
+   dist 已重建（两 chunk 含「画面审计」）。UI 按钮拆分＋GBC 复用现有标签见条目 114（用户定案后已落）。
+   展开见手册 `D/05`（detect/fault/输出闸/完整性四节）与条目 99。
+
+114. **GBC/视觉描述生成按钮拆到面板标题旁 + GBC 复用现有标签快照（2026-11-18，跨层）**：
+   用户定案「拆按钮＋GBC 复用现有标签」——①中央「反推」下拉不再含 `gbc`/`desc`（`TAG_BUTTON_MODES`＝
+   `TAG_MODES` 去掉这两档；完整目录仍供 label/hint/job 名查），GBC 生成按钮挪到「GBC 场景图」面板标题旁、
+   纯描述按钮挪到「视觉描述」面板标题旁（`DetailSection.extra` 槽）；两生成按钮与标签胶囊**同款 `.tag-pill`**
+   （虚线小胶囊、**点击即触发非下拉**、无 caret、`:disabled` 压淡），与版本胶囊同处 20px 标题行（用户 11-18 实拍要求款式统一）；
+   GBC 面板对本机图片**有标签即可见**
+   （不必先跑过 GBC），无标签时后端提示先打标。②**GBC 复用上方生效标签快照**：新增 wire 字段
+   `reuse_active`（`GbcTagRequest`→`gbc_tag_asset(reuse_active=)`→前端 `gbcTagAsset(..., reuseActive=)`，
+   默认 `false` ⇒ 上网素材侧旧行为不变）。复用模式**不重新打标、不新建标签快照**：拿资产当前标签当物体真源
+   （快照只存名字 ⇒ 记 1.0 过线），仍按 general 桶过滤（`engine_of(spec).tag_categories` 查词表类别，只读 CSV
+   不上 GPU，与 `predict(categories=(0,))` 同口径），角色名/作品名/画风不进场景图；省的就是「已 WD14/PixAI
+   打过一遍、点 GBC 又打一遍」那遍推理。前端 gbc 分支不再 `refreshSnapshots`/patch tags，摘要改「复用现有标签」。
+   🔴 物体真源仍只认标签（复用的是用户可见的生效快照）；中央标签按钮的 WD14/PixAI 两档保持现状不合并。
+   回归：后端 `test_asset_truth_source.py` +3（复用不重打标/不新建快照/无标签报错/只取 general 桶）、
+   前端 `assetLibrary.test.ts` 改 GBC 签名锁＋新增拆按钮 4 锁＋胶囊同款 1 锁；全量 2734 绿、tsc 0、build 0、dist 已重建
+   （`PlaceholderViews-BVX1TxsK.js` 含「生成场景图/复用现有标签」、两生成按钮 `className:\`tag-pill\``）。**后端改动需用户重开 Demiurge.exe**（无 --reload）。
+   展开见手册 `D/05` §3.11。
+
+115. **模型下拉按能力筛（三个槽）+ 维护「补语义索引」按需唤醒（2026-11-19，跨层）**：
+   用户实锤「语义索引（237 条）失败：501 Not Implemented `/v1/embeddings`」。定因＝**嵌入槽的
+   `modelName` 填的是聊天模型**（Ollama 对非嵌入模型回 501，未知/空名才 404；用真嵌入模型打同一
+   端点回 200 ⇒「端点未实现」假设已证伪），维度与既有文本 collection 一致 ⇒ **不需重建索引**，
+   待补行全是 `assets.indexed_at=0`，改好配置即自动补；**无需重启后端**（`state_store.load()` 每次
+   读盘、`rag_backend.store()` 缓存键含 `embed_model`）。用户看不出来的原因＝**存档显示名是自由
+   文本**可与 `modelName` 不一致，而下拉列全部已安装模型、不按能力筛。
+   **① 能力表进 wire（后端）**：`ai_provider_service` 地址归一收归单一属主 `_normalized_base`，
+   `candidate_model_urls` 与新增 `ollama_tags_url` 共用（后者摘掉尾部 `/v1` 再拼 `api/tags`，
+   反代前缀保留）；`discover_models` 成功时多探一次 `GET /api/tags`（5s），回执加
+   `capabilities: dict[str, list[str]]`（`DiscoverModelsResponse`，默认 `{}`），键与 `/v1/models`
+   的 id 逐字对齐。🔴 **fail-open 是合同**：非 Ollama / 连不上 / 坏 JSON / `models` 非列表 /
+   条目脏 / 名字对不上 ⇒ 空表或无条目 ⇒ **消费端不得据此筛掉任何模型**；模型列表本身失败时
+   **不探**能力表。
+   **② 三个槽按能力筛（前端）**：纯逻辑属主 `lib/modelSearch.ts` 的 `filterByCapability` /
+   `modelCapabilityConflict`；`OllamaModelPicker` 加 `capability` prop，`ModelsPanel` 三处分别传
+   `completion`（对话）/ `vision`（视觉描述）/ `embedding`（嵌入）。UI＝筛后候选 + 灰字
+   「已隐藏 N 个不支持X的模型」+ 红字「当前模型 X 不支持嵌入，请从下面换一个。」。
+   🔴 **只筛下拉候选、不筛写入口**：手打输入不受限、警示不阻断保存；冲突只认 `modelName`（trim），
+   **不看存档显示名**。⛔ 禁止在组件里各写一套 `caps.includes(...)`（fail-close 会清空云端供应商
+   与自定义模型的候选）。
+   **③ 维护第 7 项「补语义索引」**：`POST /rag/reindex-assets`（无参）只调 `asset_index_queue.notify()`
+   并回 `{ok, pending}`，⛔ **不在请求里嵌入**；🔴 **永远全库**——待补真源是主表全部 `indexed_at=0`
+   行，按视图收窄会让组外失败条永远补不上（与「维护作用域跟当前视图走」是刻意例外）。
+   🔴 **它不是「构建视觉索引」的修复入口**：视觉链走本机 `Qwen3-VL-Embedding-2B` 建 `asset_visual_*`，
+   文本链走设置里的嵌入槽建 `repo_*`，两条链互不顶替；「同步体检」只补磁盘−主表差集，也不重嵌。
+   **④ 顺带修 lost wakeup**：`asset_index_queue._loop` 的 `_WAKE.clear()` 从**轮末移到干活前**——
+   一轮嵌入几十秒，期间来的 `notify()`（导入 / 本入口）原先被轮末 clear 吞掉 ⇒ 改好嵌入配置后
+   点补齐也没反应，只能等退避（30s×streak，封顶 ×20＝10 分钟）。
+   回归：后端新档 `test_ai_provider_discover.py` 14 例（地址归一 5 例含反代前缀 / 重构等价 /
+   能力合并 / 非 Ollama 空表 / 连接错 / 坏 JSON / 名字不匹配保全 / 脏条目跳过 / 列表失败不探 /
+   schema 默认）＋ `test_asset_import.py` +3（端点只唤醒回待补数 / 端点不在请求里嵌入 /
+   **嵌入期间来的唤醒不被吞**）；前端 `modelSearch.test.ts` 12 例、新档 `OllamaModelPicker.test.tsx`
+   7 例（真渲染 + mock discover）、`assetLibrary.test.ts` +3（API/handler/菜单/两态回执、与视觉索引
+   并存各走各端点、在途禁用并计入 `maintBusy`）。真浏览器（隔离实例）实测三档筛选计数、警示
+   出现与消失、保存落盘、菜单 7 项 208×247、两态回执，以及「填错→501→改对→唤醒→补完→待补归零」
+   端到端闭环。展开见手册 `G/10` §3.8、`F/15` §3.6＋红线 13、`F/11` 刀7、`D/05` §3.12/§3.13/§3.14③/§4.1。
+   门禁：ruff / 硬编码 / import-linter（**18 kept, 0 broken**）全绿；mypy 本刀四文件 Success
+   （树级另 1 错在 `scene_illustration.py:1825`，落在并发线自己新增的 hunk 内，非本刀、不动）；
+   后端全量 **6535 passed / 0F / 0E / 0S**（junit 961.894 s、exit 0、跑批期间工作区零漂移；
+   🔴 这是**工作区数**——树里另有并发线改动，本链净增 **+17**＝新档 `test_ai_provider_discover` 14
+   ＋ `test_asset_import` 35→38）；前端定向 **111 绿**（12＋92＋7）、全量 **2757 passed / 0 failed
+   （240 files，21.95 s）**、`npm run build`（tsc＋vite）**✓ 8.88 s / exit 0**，产物已含
+   「补语义索引」「已隐藏」「请从下面换一个」。🔴 前端全量先红过 1 条＝`api/ai.facade.test.ts`
+   的 **EXPECTED 导出清单形态锁**：给 `api/ai/rag.ts` 加导出必须同步该清单，否则只有全量能抓到。
+   事后只读复核（真运行实例 + `mode=ro` 直读主表）：用户自行改对嵌入槽后**待补 239 → 2**（资产总数 3769）
+   ⇒「同维不需重建索引、改好配置即自动补」被真机证实；剩 2 条卡在未重启的旧代码进程里。
+
+116. **布局对账层：判定「文字 × 观察 × 几何」，方位按框改写、其余只记录（2026-11-19，后端）**：
+   `services/layout_audit.py`。`audit()` 是纯函数（不调模型、不写盘、不改入参），入参 `payload`
+   （`moss_layout.compose` 产物）+ `graph` + `tags` + 整图观察，结果挂 `payload["audit"]["checks"]`
+   ＝`{scene, conflicts[], gaps[], checked{}}`；`fix_positions()` 是本模块**唯一**的写操作，
+   在交付前把与框相反的方位词改成框所在的那一格，改了什么挂 `payload["audit"]["fixes"]`。
+   **观察三态** `available/empty/unavailable`——调用失败必须记 `unavailable`，
+   ⛔ 不得读成「画面里没有这些内容」。
+   **冲突与缺失分开记**（这是本层的存在理由）：`conflicts`＝同一事实两个来源明确矛盾
+   ——`position`（item 方位词与**自己那条框**相反）、`identity`（观察判 absent 却仍写该人物）、
+   `attribution`（观察判男方缺席，文字仍写「他的」）；`gaps`＝证据不足——`undetermined`
+   （只证明有第二个人，无 `contact`/`pov_body`）、`unsupported`（观察可用且无据）、
+   `unavailable`（观察不可用）。🔴 缺失不算冲突；把多源材料堆给模型自行裁决不算对账。
+   **三条口径**：① 方位只认角/portion 词，不认 `on the right side`（`a cup with a curved handle
+   on the right side` 说的是物体自身）；② 观者归属只认 `pov_hands*`，`own_hands*` 是同一人的
+   自身动作（与 `pov_body_hint` 同口径）；③ `absent` **用同一份 tags 现算**、不信 payload 里那份
+   快照（存量实测：写入时代码快照与当前口径重算不一致）。
+   **S1b 改写边界（2026-11-19）**：只改 `layout.items[].caption` 与 `parts.items[].caption` 里的
+   方位片段，两处必须同步（否则面板写 left、交付写 right）；只翻**错的那一轴**（横向对就保留
+   top/bottom），框落中间带一律不动；**冲突数与改写数恒等**（同一 caption 两处错就报两条、改两处）。
+   🔴 归属/身份冲突**不自动改写**：没有可判定的正确答案，删句还会删掉标签支持的「有第二个人」
+   （`1boy`/`hetero`），那是另一刀的决定；`find_violations` 硬闸与生成链也未动。
+   🔴 **兜底稿不判不改**：`moss_layout.fallback_captions(graph, tags)`（与 `layout_gap` 共用一份，
+   含 character 的姿态改写版）里的文字既不进 `position_conflicts` 也不被 `fix_positions` 改——
+   那批 item 靠「等于兜底文字」判残缺并触发重生成，改一个方位词就会把判据弄坏（凭空造 gap 会让
+   详情页反复重生成，抹掉真 gap 会把残缺稿当完整）。
+   **S1c 事件与部位（2026-11-19，用户两次定案：「不要只盯手」→「按标签的实际情况，不按体位预设」）**：
+   ① 部位候选 `pov_boost_tags` → **`boost_candidates`**：POV 肢体标签（`own_hands*`/`pov_hands*`）优先；
+   其余**只看 WD14 真标出来的部位词**（`belly`/`abdomen`/`waist`/`hip`/`thigh`/`leg`/`foot`/`arm`/
+   `shoulder`/`torso`/`hand`），取分最高的一条、复→单数归一；**体位不参与**，没有任何部位词就
+   不提案（动作由 caption 承载）。`breasts`/`ass`/`pussy` 这类主体自有部位不收（已在 character 框里）。
+   0357 真机：`hand` 0.922 的框在**右下**（与观察「她右手撑桌」一致，不是男方的手），
+   `belly` 0.741 在左下 26.6%，
+   `hips`/`buttocks`/`ass`/`pelvis`/`groin`/`penis` 全 0 框 ⇒ 检出一只手既不能证明画面有手，
+   更不能指定主人；而 WD14 并未标出 0357 的男方部位 ⇒ 新规则下**不提案**，caption 仍靠
+   `act_hint` 的体位句写清「下腹/胯抵住臀部」。② 新增 `event_gaps`（evidence → claims，
+   与归属校验互补）：有行为标签而文字里没有对方/接触证据（boy/man/male/his/him/penis/against/
+   pressed/entering/thrust…）⇒ `gaps.missing_event`；有 `cum*`/`semen` 而文字没写来源或落点 ⇒
+   `gaps.missing_fluid`；`after_sex` 不要求对方。③ `the viewer's eye/gaze/view/attention` 不算观者
+   身体断言（0357 真机误报）。④ `act_hint` 文案删掉「手是唯一能承载接触的宿主」，改为「部位项只是
+   可选宿主；**没有部位项时动作与接触仍必须写进 caption**，不得拿不相干的部位顶替」。
+   ⑤ 新增 `orientation_conflicts`：标签 `looking_back`（背对+回头）而文字写 `facing the viewer`/
+   `front view`/`facing forward` ⇒ 冲突；`facing away…` / `looking back over her shoulder` 不误报；
+   反向不做（`looking_at_viewer` 与 `looking_back` 可共存），不对称是刻意的。
+   回放 27 份：`0319` 7 条方位改写后 position 归零、`703891` 判 attribution、`530086` 判
+   missing_fluid；其余无新增。回归 `tests/test_layout_audit.py` 34 例、`tests/test_gbc_tagger.py` 54 例
+   （三态 / 镜像 / 中间带不判 / 只翻错轴 / parts 同步 / absent 现算 / own_hands 不算观者 /
+   不可用≠缺席 / 8 体位事件缺口 / 朝向冲突 / 接线落库含改写）。
+   门禁：ruff 0、import-linter **18 kept / 0 broken**、mypy 本模块 Success（树级另 1 错在
+   `scene_illustration.py:1825`，并发线未提交 hunk，非本刀、不动）、定向 **240 passed / 0F / 0E / 0S**；
+   后端全量 **6577 例：6576 passed / 1 failed / 0 error / 0 skip**（1087.2 s），唯一失败是
+   `test_cross_process_state::test_mutate两进程并发追加不丢更新`——`PermissionError` 打不开
+   `%TEMP%\pytest-of-*\…\state.json.lock`；把 `TEMP/TMP/TMPDIR` 指到工作区后 **3 passed** ⇒
+   沙箱临时目录权限问题，非本刀（这三个跨进程锁用例在本机一直间歇性红）。
+   （源：`05` §3.11；`_tmp/S0-AUDIT-2026-11-19.md`）
+
+117. **官方布局的「生成中」不可锁死：删/切场景图与重跑 GBC 必须中断在途请求（2026-11-19，跨层）**：
+   症状（用户实锤）：把 GBC 场景图删掉之后，官方布局永远生成不出来，但面板一直显示
+   「官方布局生成中…」、场景图按钮 `disabled`，用户被锁在里面无法重来。
+   **三个根因**：① 前端只有 `mossBusy` 这个布尔，没有取消句柄——请求只要还没落定（后端在跑 +
+   前端 300 s 超时窗口内），按钮就一直锁；② 删版本 / 切版本 / 重跑 GBC **都不通知在途请求**，
+   旧请求跑完还会把布局写回面板（图已换）或写进已删的行；③ 后端 `gbc_store.save_layout` 返回
+   `False`（行没了）**被忽略**，仍回 `ok:true` ⇒ 前端把「没保存的布局」当成功显示。
+   **修法**：① `RepoGallery` 加 `mossAbort: Record<id, AbortController>` + `cancelMoss(id)`
+   （中断 + 清 `mossBusy`/`mossErrors`），`generateMossLayout(id, vlm, signal)` 把
+   `AbortSignal` 透传给 `apiPost`（与 300 s 超时是两条独立通道）；② `cancelMoss` 挂在
+   **删 `gbc_scene` 版本（含删空）、切到另一版场景图、重跑 GBC** 三处；③ 主动取消时**不再回取
+   存档**（图可能已经没了，回取只会把旧布局塞回面板），直接返回「已停止」；④ `save_layout`
+   返回 False ⇒ 抛 `MossLayoutFailed`（502，「已被删除或回滚，本次官方布局未保存」）。
+   🔴 **`gbcBusy` 仍然包含 `mossBusy`**——那是 11-19 用户实锤过的行为（补布局时按钮要锁，
+   `RepoGallery.taggingLock.test.tsx` 锁着）；解锁靠 `cancelMoss`，⛔ 不得靠放开按钮。
+   回归：`gbcOfficialLayout.test.ts` 7 例（含 cancelMoss 三处接线 + 取消不回取 + 锁仍在）、
+   `RepoGallery.taggingLock.test.tsx` 4 例保持绿；后端 `test_layout_audit.py` +1（`save_layout`
+   返回 False ⇒ 502，文案匹配「已被删除或回滚」）。前端全量 **2767 passed / 0 failed**（另有 1 例
+   vitest fork worker 启动超时，单跑 `NarrativeCiPanel.arms` 10 passed ⇒ 环境）、`npm run build` ✓；
+   后端定向 168 passed / 0F / 0E / 0S。
+   （源：`F/15` §3.6；`05` §3.11）
+
+118. **资产库重拖更新提示词：图同字节、txt 不同＝仅更新提示词（2026-11-20，跨层）**：
+   用户定案「保留 txt 必须与图一起上传；重拖时靠图字节相同定位已有资产，图一致、txt 不一致＝仅更新
+   提示词」（查明**没有**纯 txt 批量替换通道：txt 只在同批按小写词干配对、不扫盘）。**新契约**（细化
+   条 107/110 的「同名同字节静默跳过」）：同名同字节命中已有记录时，若同批 txt **非空且与主表
+   `prompt` 列不同** ⇒ 走仅更新提示词支路，否则仍静默跳过。① `asset_store.update_prompt(doc_id, text)`
+   同一事务写 `prompt` 列＋播种版本快照（旧值无历史先存「重拖更新前的原提示词」、新值「重拖更新」成
+   当前版可切回，复用条 112 字段版本真源）＋置 `indexed_at=0`＋抬 `revised_at`（作废在途嵌入条件盖戳）；
+   空/同值/资产不存在 ⇒ False（幂等，不建版不重嵌）。② `asset_import._refresh_duplicate_prompt`
+   两个同字节分支（可见记录 / 回收站复活条 109）共用：真改了 ⇒ 磁盘同名 txt 原位重写、回
+   `promptUpdated=True`；**图文件/缩略图/标签/描述不动**。③ 路由 `import_assets` 回执新增
+   `promptUpdated` 计数（item 级 boolean、批级 number，仍计入 `duplicate`）；前端 `rag.ts` 类型同步、
+   `RepoGallery.runImportCore` 累加并在四类导入摘要追加「更新 N 条提示词」。
+   🔴 **红线 1：匹配键仍是「同名＋同字节」不是纯字节**——护条 110「异名同字节≠重复」（0827≡0824
+   字节同提示词各不同，新 txt 只更新同名那张不串）。🔴 **红线 2：「txt 不同」比的是主表 `prompt` 列
+   ＝真源不是磁盘 txt**（版本切回后磁盘副本滞后，按磁盘比会反复建版）。
+   回归：`test_asset_import.py` +7 例（仅更新且图不动 / 相同 txt 幂等 / 空 txt 不清空 / 异名不串 /
+   回收站复活同步更新 / 更新后可切回旧版 / 路由回执计数）、前端 `assetLibrary.test.ts` +1 例；
+   定向 63/63、后端全量 **6622 / 0F / 0E / 0S**、前端 **244 文件 / 2776 例**＋build 绿。
+   （源：`D/05` 导入节「重拖更新提示词」条；`topic-frontend.md` 第十七刀）
+
+119. **资产库选组导入的物理仓库＝组成员所在仓库（2026-11-20，跨层）**：用户报障「厚涂精致 600 张
+   重拖想覆盖 txt 却变 824」。根因＝组是虚拟文件夹、可跨物理仓库，而导入解析物理存放时认「最近使用
+   仓库」不认「组的图在哪」：600 张在「原创」、重拖存进「另一仓库」，去重只扫目标文件夹（条 107/110）
+   ⇒ 跨仓库同字节图判新 ⇒ 组内同名两份（224 个文件名各两条成员）。**新契约**：`asset_store.list_groups`
+   每组带 `repo_ids`（直属未软删成员所在仓库、去重、按组内最早成员排序）；前端
+   `AssetGroupSummary.repo_ids` → `RepoChoice.repoIds`；四个解析点（选组 `pickGroupRepo`、拖拽
+   `resolveDropRepo`、按钮 `startImport`、父组视图拖文件夹 `importFolderAsGroup` 复用组）一律优先
+   组成员仓库（唯一⇒用它、多个⇒最早优先），无成员（新建组）才回退最近使用。🔴 **红线：去重仍按物理
+   文件夹、资产 id 仍 repo-scoped**，本条只修「存放目标解析」不改去重键。回归：`test_asset_store.py`
+   +1（repo_ids 排序/软删排除/空组）、`repoPickTree.test.ts` +1、`RepoGallery.importContract.test.ts` +1。
+   配套清理（用户授权「修复并清理」）：224 份跨仓库副本经 `/api/rag/delete`(remove_file=False) 软删回
+   回收站、5 份真改 txt 经第十七刀原位合并回原创（建「重拖更新」版可切回，真机回执 promptUpdated=1×5）
+   ⇒ 组可见 824→600、另一仓库 2867→2643。
+   门禁：定向后端 90/前端 124、后端全量 **6665 / 0F / 0E / 0S**（`NO_PROXY=` 净跑）、前端 2789/1F
+   （那 1F＝并发会话 `useChatSession.ts` 行数闸，非本链）、ruff/18 kept/硬编码/mypy 294/build 绿。
+   （源：`D/05` 导入节「选组存放优先成员仓库」条；`topic-frontend.md` 第十八刀）
+
+120. **槽级模板开关 → 逐镜提交通道：真源是用户显式选择，分派面在前端提交出口（2026-11-20，跨层）**：
+   用户在多元数据插入里关掉某槽的 ComfyUI 模板 ⇒ 该槽改走设置里的云端模型。🔴 **分派面在前端**：
+   后端只编译逐镜请求，真正提交的是 `useIllustrationChain.submitIllustration` ⇒ 合同＝**后端打标记 +
+   前端出口分流**，后端没有「提交」这一步可改（交接文档原写「后端真分派」是错落点，已更正）。
+   **后端**：`scene_illustration.shot_channels` 是唯一真源（只映射 `text2img→image_channel`、
+   `video→video_channel`；全开返回 `{}` ⇒ 不写键 ⇒ 旧路径逐字节不变）；`build_shot_requests` 逐镜写键
+   并 emit `illustration.slot_channel`；`_slot_channel_warnings` 在缺云端模型时告警；audio 走整轮闸
+   `_wb_build_audio_request`（零 LLM 跳过 + `audio.request skipped slot_disabled`）。
+   **前端**：`resolveComfyGates` 是三条编译闸的唯一属主；`cloudChannel` 分支整段不碰 ComfyUI。
+   🔴 **红线一**：图/视频开关**不得** AND 进 `comfyIllustrate`/`comfyVideo`——那两个闸决定「后端要不要
+   编译分镜序列」，置 false 会让整条 37 镜序列消失、退化成聊天单图。只有 audio 能这样闸。
+   🔴 **红线二**：缺云端模型**不得静默回落 ComfyUI**（＝无视用户显式选择）⇒ `failSlot("configuration")`。
+   🔴 **红线三**：自动链提交前已 claim 服务端槽 ⇒ 云端产物必须带 `target_message_id`/`target_slot_id`
+   原位回填（`persist_*(write_snapshot=False)` + `resolve_media_slot`），回填未命中回报
+   `slot_resolved=False`，⛔ 不假装成功；否则刷新后楼层复活「插画生成中…」。不带目标 ⇒ 旧行为不变。
+   🔴 **红线四**：`image_mode` 恒 `text2img`（`agency_scene_comfy` 是全后端唯一写点）⇒
+   `img2img`/`inpaint`/`reference` 在全局模式**没有流量**，UI 一律置灰；`text2img`/`video` 只在
+   「全局模式 + 分镜序列」可点（别的模式没有消费者）。⛔ 不摆按了没反应的假开关。
+   `reference_form` 降为中间层：只管 ComfyUI 那一侧绑不绑场景图/角色底图，不决定通道
+   （第 135 刀起它的 auto 档**反过来读**通道结果，见条目 121）。
+   成本口径：全局模式关图片槽＝逐镜云端计费（试点 37 镜 ⇒ 37 次），用户已确认接受。
+   （源：`C/13` §3.8d + 红线 28；`docs/handoff-2026-11-20-global-mode-slot-switch.md` §5.1）
+
+121. **参考图「声明 ↔ 实图」同源：auto 真源＝槽级通道，shots 不声明未接线的参考图（2026-11-20，跨层）**：
+   第 106 刀只按**模板槽数**给参考图声明设天花板（`_caps_reference_slots`），漏了**模式**这一维 ⇒
+   全局分镜（shots）在「形态判为 cloud ＋ 角色配了底图 ＋ 模板 `reference_slots>0`」时，提示词会写
+   「图片2=某角色的角色参考图」并改用「角色外貌只按角色参考图锁定」，而前端
+   `useIllustrationChain.referenceGeneration = mainIsVideo && videoMode === "firstlast"` ⇒ **一张都不上传**。
+   后果不只是少一张图：它**顶掉**了「保持图片1人物身份、脸部、服装、发型、造型完全一致」这条唯一正确的身份锁。
+   🔴 **根因是 auto 的真源错**：旧 `reference_form(chat_key)` 按「有没有云端 key」判，而用云端 LLM 写剧情是常态
+   ⇒ 恒 cloud，把用户要的纯 ComfyUI 悄悄切成形态 B。
+   **后端**：`reference_form(override, disabled_slots)` 的 auto 改读 `shot_channels`（全开＝local）；
+   `chat_key` 形参删除（死参数）；shots 分支**不写** `spec["role_refs"]`，`bind_character_images` 降为备料诊断；
+   trace `illustration.reference_form` 增 `refs_wired=false`、`cast=N`（丢弃参考图必须留痕，不静默）。
+   **前端**：`MediaInsertModal` 的 auto 说明改按槽级开关表述；分镜序列下「云端」档与 auto 档**必须写明
+   参考图上传尚未接线、成片与纯 ComfyUI 一致**——实测 `shot_reference_form`/`shot_character_refs`/
+   `shot_missing_character_refs` 三字段全仓**只写不读** ⇒ 该档今天在 shots 下是**静默空操作**，不写明就是骗用户。
+   🔴 **红线一**：开形态 B 时必须**同一刀**接前端上传闸与此处声明，只改一侧就又不源了。
+   🔴 **红线二（空断言陷阱）**：`request["scene_spec"]` 与传给 `build_video_request` 的 spec 是两个 dict
+   （后者是 `dict(...)` 副本）⇒ `assert "role_refs" not in request["scene_spec"]` **恒真**；
+   断言必须打在**提示词原文**与 `shot_character_refs` 上。
+   回归：后端 `test_shot_sequence_dispatch.py` 32（+4 新锁；既有 establish 用例的形态 B 表达从
+   `chat_key:"k"` 改为 `template_disabled_slots:["text2img"]`，仍走 auto 不是 override）；前端
+   `MediaInsertModal.test.tsx` 34（+3）、`useIllustrationChain.test.tsx` 75（+1，**变异测试证明非空断言**：
+   临时放宽模式闸 ⇒ 该锁红、证据是两张底图被取走，逐字还原后复绿）。
+   （源：`C/13` §3.8e；`topic-video-chain.md` 第 135 刀）
+   **第 136 刀（已落，2026-11-20）：全局模式在真实对话里恒不出镜——生产接线鸡生蛋。**
+   21:16 真机回跑实锤 **0 镜 0 提示词**：trace 有
+   `illustration.shot_plan status=skipped reason=no_anchor_or_request`（证明 shots 分支进了）、
+   **零条** `illustration.anchor_intent`（判据没被调用）、`illustration.emit_ready illustrate_recs=0`。
+   闭合证明：`ctx["illustration_anchor_intents"]` 唯一写入者＝`_illustration_anchor_intent`，
+   其唯一生产调用点＝`agency_scene_comfy.py:597`（在 `_wb_comfy_scene_target` 的
+   `local_scene_fallback / missing_plan_fallback / first_story_reply and not plan` 分支内），
+   而该函数在 shots 模式下只可能由 `agent_agency.py:597` 调到——**已在 shots 分支
+   `:573-588` 两条 return 之后**；`build_shot_requests:1572` 却进门先读这个 key、空则
+   `return []` ⇒ **鸡生蛋**。非第 134/135 刀回归（`git diff HEAD -- agent_agency.py` 为空，
+   该顺序自 `a758bcb` 2026-11-09 引入全局模式起即如此）。
+   **修法**：`build_shot_requests` 空判之前，key 为空且 `sig["visible_story"]` 非空时自取一次
+   `_illustration_anchor_intent(ctx, clean, sig)` 再重读。**不套**那四个单图启发式闸——
+   它们与「全文覆盖」正交。落点选此函数而非 `agent_agency`：它已是「shots 需要锚点」的属主、
+   已 import 判据（`:20`）、签名与判据逐字一致，无需新接线。
+   🔴 **测试层教训（比缺陷本身更值钱）**：既有 shots 用例全部**预置**该 key
+   （`test_storyboard_production_wiring.py:220-224`）或直接调判据本体 ⇒ **预置中间产物的用例
+   只锁编译层，锁不了接线层**。新锁 `test_第136刀_生产shots分支必须自己拿到锚点` 驱动
+   `_agency_writeback` 全生产路径、**不预置** key，并先断言**无 `illustration.pipeline` error**
+   ——该函数 `:665` 的 `except Exception` 会把接线断掉伪装成「本缺陷」，不设这道闸就是假证据。
+   红→绿实证：修前 `1 failed, 10 passed`（红在 `anchor_intent == []`，pipeline 闸通过 ⇒ 桩可信）；
+   修后定向 137 / 0F、宽定向 24 文件 **1261 / 0F / 0E / 0S**。
+   展开见 `docs/handoff-2026-11-20-global-mode-slot-switch.md` §4.5。
+
+122. **失败绝不静默消失：消息流状态单一属主 + 失败槽只标记不删（2026-11-20，跨层，第 137 刀）**：
+   第 136 刀让 15 镜首次抵达前端，试跑把 15 槽几乎同时判失败，打满一条既有竞态：终态 `chat.json`
+   只剩 **13 槽（9 failed / 4 pending）**，「点重新生成用成稿直接出图」这条路是断的。
+   **主因不在后端删槽，在前端状态属主**——三个独立缺陷：
+   - **(D) 平值抹掉函数式更新**：`applyStreamEvent` 从 `messagesRef.current` 算出**平值**交
+     `setMessages`，插画链/持久化交**函数式** `setMessages(prev => …)`。React 更新队列里
+     **平值整队替换**先前排队的函数式结果，而 ref 只在 render 期同步 ⇒ 同一批里的
+     `markMediaSlotFailed` 静默蒸发。**修法＝ref 推进收归唯一属主**
+     `frontend/src/lib/messagesState.ts::useMessagesState`：平值与函数式都从 ref 计算并**立刻**
+     推进 ref，**删掉 render 期 `messagesRef.current = messages`**。导出名仍 `setMessages`
+     ⇒ 约 30 处写点 + 9 个子 hook **零调用点改动**；`useChatSession.ts` 1750 → **1743** 行。
+     ⛔ 红线：不得再在 render 期写 `messagesRef`，不得绕过属主直接 setState。
+     🔴 2026-09-01 那版「`applyStreamEvent` 先同步 ref 再 setState」**只治了一条写路径**，没治属主。
+   - **(A) 槽缺失时标记被吞**：插画链与 SSE 流**并发**（真机：认领 22:38:19.948 早于
+     `turn.completed` 22:38:21.521 约 1.4 s）⇒ 失败标记可能先于 `illustrate_request` 插槽落地。
+     `chatSessionEvents.markMediaSlotFailed:302` 旧实现 `findIndex === -1` 就原样返回。
+     现在**补一条 failed 槽**（`[stage] error` + `retryArgs`），只落目标楼层。
+   - **(B) 服务端删已认领的槽**：`remove_media_slot`（删槽 + 合并相邻 text）＝服务端替前端改布局，
+     而 `_merge_slot_state` 从不丢客户端 part ⇒ 两个属主互相打脸，且删掉的槽无从重试。
+     改 `chat_snapshot.mark_media_slot_failed`：原地落 `status:"failed"` + `error`，
+     pop `submissionClaim`/`promptId` **释放认领**，**不删槽不动正文**；槽不存在返回 False（不登记）。
+     `remove_media_slot` 已删（app/ 内无其它调用点）。trace `slot_removed` → `slot_marked`，
+     HTTP 响应 `removed` → `marked`（`ai_agent.py:850-876` / `api/ai/illustrationTelemetry.ts:9`）。
+     连带口径：第二次失败上报**不再 no-op** 而是覆写同一条 failed 槽；释放认领后该槽不再被
+     `_is_settled_server_media` 保护 ⇒ 客户端不提它时**可以**清掉。
+   - **(E) 恢复快照回退槽位终态**（2026-11-21 同日复跑取证，离线零成本定因）：`startAgentRecovery`
+     的快照 GET 在失败标记落地**前**发出、响应在落地**后**到达（浏览器每主机 6 连接上限，GET 排在
+     ~34 个保存/上报 POST 后面数百 ms）；旧 `upsertMessages` 用 `{...old, ...incoming}` **整条替换
+     `parts`** ⇒ 刚标 failed 的槽被打回 pending，客户端下一次 600ms 防抖保存再把 pending 写回服务端
+     （`_merge_slot_state` 保留客户端 part）。真机时间线：12:01:02.079 client `13:failed`；
+     12:01:03.065 client `13/14:pending` 而 server 17 槽全 failed。同族风险：快照缺的槽会被并掉。
+     **修法＝`chatSessionEvents.mergeSnapshotParts`**：按 `slotId` 逐槽合并，状态**单调不退**
+     （`pending(0) < failed(1) < ready(2)`，快照更高阶才推进；同阶以快照字段为主但保留本地 failed 的
+     `error`/`retryArgs`），**客户端已知的槽只增不删**；`upsertMessages` 仅在传入带 `parts` 数组时
+     走该合并。⛔ 红线：快照合并不得整条替换 `parts`、不得回退槽位终态。
+   **布局属主只有一个＝前端；服务端只改槽的状态。** 这是本刀的跨层合同。
+   ⚠ **已知偏差（本刀未收口，待拍板）**：`components/chat/ChatRoomView.tsx` 是另一个独立状态属主
+   （`:186` 自持 `useState`，不走 `useChatSession`），同样「render 期同步 ref（`:187-188`）＋平值写
+   （`:1518`）＋约 30 处函数式写」混用 ⇒ (D) 的机理在群聊视图同样成立。修法同形，但不在本刀批准范围。
+   （`ChatView.tsx:596-597`、`CanvasStageFlow.tsx:216-217` 的 render 期同步是**各自新建的只读镜像
+   ref**，只用于读 ⇒ 不是属主那个对象，不受影响。）
+   **确定性复现（不靠猜时序）**：`messagesState.test.tsx` 用生产 `reduceChatStreamEvent` 逐字口径，
+   在**一个 `act` 内**交替「流事件平值 + 函数式标记」15 轮 ⇒ 修前 15 槽都在但
+   `every(status==="failed")` 为假；修后 15 槽全 failed 带 error。
+   **观测缝**：`save_if_newer` 两条出口都 emit `chat_snapshot.save`——`stale_revision` 带
+   `client_slots`；`accepted` 带 `client_slots`/`server_slots`/`merged_slots`（`_slot_census:343`，
+   按楼层列 `slotId:status`，每层上限 60）。⚠ **第 7、14 镜那 2 槽为何从未进客户端布局仍未定因**：
+   文本跨度算术（1143 = 3318−2175、737 = 5302−4565）证明它们没被插进保存的客户端正文，
+   而合并侧结构上不丢客户端 part ⇒ 不是服务端弄丢；等真机复跑的普查留痕判，⛔ 别提前下结论。
+   🔴 **撤回一条误判**：「`mediaSlotReconcile.ts:30` 跳过 `raw.type === "media-slot"` 是缺陷」——错，
+   ready part 的 type 是 `image`/`video`/`audio`（`resolveMediaSlot:455-456`），既有锁已钉住。
+   回归：后端 `test_chat_snapshot.py` 51 例（+「标记 failed 保留布局」「不登记不存在的槽」
+   「普查留痕」）＋ `test_generation_store.py`（`slot_marked` 真/假两支）；前端
+   `messagesState.test.tsx` 4 例、`chatSessionEvents.test.ts`（补槽 + 别的楼层不受影响 + 快照合并不回退
+   槽位终态 4 例，含真机时间线与「15 槽只剩 13」同族）。
+   （源：`E/07` §3.1/§3.2/§6 条 7；`F/12` §3.1 ⑧/⑨、§3.2；`A/03` §21.3；`G/17` 两条新行；
+   `docs/handoff-2026-11-20-global-mode-slot-switch.md` §4.8/§4.9）
+
+123. **翻译工具六通道统一复用百度翻译开放平台 AppID＋密钥（2026-11-25，跨层）**：
+   用户已填的是百度**翻译开放平台**凭据，不是第二套百度智能云 API Key／Secret Key。合同＝通用／领域／语种识别走
+   `POST /api/translate/{text,detect}`，大模型／图片／语音／文档走 `{llm/text,image,speech,document}`；六条都在同一路由域，
+   不再保留 `/translate/cloud/*` 兼容别名。高级四通道的服务签名与响应形态各有真源（MD5／图片字节 MD5／HMAC 头／
+   文档 JSON 原始字节 HMAC），文档查询只读顶层 `data`。前端六个页签共用 `TranslationTool`；文本／识别可按设置选百度或 Google，
+   **高级页即使默认 Google 也必须用百度 AppID＋密钥**，不显示 provider 选择。旧 `baiduCloudApiKey/baiduCloudSecretKey`
+   从类型、默认值、凭证 UI、secret 清单移除，并在 `migrate` 中显式 `delete` 旧 localStorage 键——只从 `stripSecrets`
+   删字段不足以清理 `{...stored}` 保留下来的未知键。密钥只进后端 user_state 与请求体，不进 localStorage／日志／文档。
+   回归：后端 `test_translate.py` 16＋`test_translate_advanced.py` 15；前端相关 6 文件 74；真实六通道与生产 Edge 六页签、
+   三条 UI 实时调用均通过。展开见 `G/10` §3.2.1、`F/15` §3.6。
+
+124. **液态玻璃吉祥物拉绳＝两轴自由拖拽＋纵向下拉峰值决定回弹与控制台（2026-11-25，前端）**：
+   `ropeForm=mascot` 的位置由 `--lg-mascot-x`／`--lg-mascot-y` 唯一属主；pointer capture 拖动时两轴同时跟手，
+   松手语义必须按本次拖拽的**累计纵向下拉峰值**而不是最终位置判定：峰值 `>3px` 回顶部 `-7px`（380ms，
+   reduced-motion 1ms），峰值 `≥60px` 同时打开 portal 到 body 的控制台；横向或没有下拉的拖拽停在原处并持久化。
+   🔴 `mascotY` 不是可恢复状态：挂载一律从 `-7px` 开始，并把旧版遗留的正纵坐标归一化掉；否则重启后端只会重载页面，
+   会把旧版卡在 `63px` 的位置原样恢复。再次按下取消回弹动画。禁止为了修斜拖把 X 锁死、只跟一个轴，或把下拉当普通停留；
+   也不得把控制台挂回 `.app-dock` 破坏条目 77 的层叠合同。回归 `LiquidGlassDock.portal.test.tsx` 9 例；Edge 实测旧 `63px`
+   迁移、横拖、短下拉、斜向短拖、60px 竖拖与 70px 斜拖六路径通过。展开见 `F/11` §3.8 拉绳条。
+
+125. **快捷工具与后台活动展开面板必须 portal 到 `document.body`（2026-11-25，前端）**：
+   两面板原先由 `QuickToolsWidget` / `SupportWidget` 直接渲染在 `.app-dock` 内，桌面 fixed dock 形成层叠上下文，
+   面板的 z-51／z-50 无法与 `.chat-input-wrap`（z-2）比较；1280×800 实测面板底部 10px 的 `elementFromPoint`
+   返回 `textarea.rich-input`，快捷工具加载态与后台活动正文均复现。修法＝只把展开面板（含快捷工具 Suspense fallback）
+   portal 到 body，FAB 仍留 dock；不抬高 dock，也不改普通弹窗／阻塞确认弹窗既有层级。回归
+   `QuickToolsWidget.portal.test.tsx` 与 `SupportWidget.jobNav.test.tsx` 断言挂点；生产 Edge 1280×800、438×943
+   四组实测 panel parent=body、底部命中 panel 自身、翻译操作区可见，pageerror=0。展开见 `F/11` §3.11.19。
+
+126. **全局分镜统一单图参考 + 场景/角色状态物料接入图片阶段（2026-11-26，T175，跨层）**：
+   用户 2026-11-25 定案首尾帧搁置——不用云端图生图时，独立生成的首尾帧场景随机、无法保持一致，成片会跳；
+   维持首尾帧还要求每支视频额外准备两张分镜图与另一整套提示词，成本过高。全局 `cut` / `establish` /
+   `move` / `move_single` 均只生成一张分镜图，视频统一「图片1＝本镜分镜图、图片2+＝出场角色身份底图」；
+   `move` 保留正文窗口、运镜语义与独立时长档，但渲染路径等同 `move_single`，占本镜 `:video`，不再挂下一镜
+   `incoming_shot_index` 或产出双图首尾帧。场景图与角色**当前状态图只进图片阶段**：`shot_references` 按
+   `scene_key` 调既有 `scene_reference`、按演员调 `character_reference`（服装态走 `generate_wardrobe_image`），
+   复用各自 prompt/state 指纹缓存，不另建缓存；trace `illustration.scene_refs` / `character_refs` 逐 key 记
+   `generated|skipped|failed`。`local` 恒 `text2img`；`cloud` 物料齐且模板具备 `base_image` 或 reference 槽才
+   `img2img`，reference-only 模板按「场景图在前、角色状态图在后」提交，base-image 模板把场景图放 `baseImage`；
+   物料缺失/失败/模板无槽一律 `text2img` 并告警，且图片提示词不得声明不存在的参考图。视频 cloud 经 API
+   `images` 上传，不要求 ComfyUI 视频槽；ComfyUI 通道仍要求真实参考槽。角色身份底图只接受真实文件，
+   上传从失败图开始整组截断，后续不得前移顶位；cloud 图片阶段即使降级 `text2img`，视频仍保留身份底图。
+   `reference_wiring` 按实际形态/通道/槽位/角色底图判真，`move` 与 `move_single` 同口径，不再声明图片2=尾帧。
+   第一人称镜头元语言在 `image_prompt_profiles._pov_meta_repair` 确定性改写（如 back toward the camera→
+   back toward me），过 `replacement_readability_errors` 才采用，否则恢复原串并告警；`from behind` 等合法
+   方向词不误杀，MOSS JSON 早退分支同样过 `pov_finalize`。`video_beats` 新增逐字 `source`（判据要求≤40字；
+   代码不 strip、不截断，超长原文保留并标 `too_long`），`beat_source_report` 只验其是否落在本镜锚点→下一锚点窗口，
+   `out_of_scope` 进 warnings，缺 source 仍
+   `unknown`，不删拍、不判死；这是出处归属而非质量闸，真机给出率/误报若差应降级为观测，不反复调判据措辞。
+   旧 `compile_firstlast_video_prompt` / `_reference_binding_firstlast` / `_firstlast_beat_plan` / transition
+   桥保留供老作品兼容，⛔ 全局新功能不得再走 firstlast；恢复前必须先解决两张图的场景一致性。回归：
+   `test_t175_integration.py` / `test_shot_sequence_dispatch.py` / `test_shot_plan.py` / `test_scene_reference.py`、
+   `illustrationMedia.test.ts` / `MediaInsertModal.test.tsx` / `useShotMerge.test.tsx`。验收按用户改定口径：
+   不提交 ComfyUI 图片/视频任务，`probe_shot_plan.py --html-out` 交付逐镜提示词与诊断；禁止使用
+   `--scene-refs`。展开见手册 `A/03` §3.12e/§49.27、`docs/memory/topic-illustration-multimodal-register.md` T175。
+
+127. **内容型空镜只认判据 subjects，视频只认图片模型投影（2026-11-26，T176，跨层）**：
+   环境描写碰到角色具体位置＝人物镜，没碰到＝空镜，与是否同一空间无关；判据已在每个锚点给出
+   `subjects`（非空人物／空真空镜），作为内容型空镜唯一判据；既有 `shot_type=establish` 环境镜语义保留，
+   生产／审阅对 establish 清人物条件的差异不顺手统一。删除 `shot_plan.frame_is_environment()`、生产与审阅
+   两处内容分类调用及 `illustration.establish_by_content` trace；空 subjects 只环境化图片 actors／
+   frame_subjects，⛔ 不覆盖锚点 `shot_type`。`_has_person_signal()` 与 `脚(?!步声|步)` 仍服务图片拍位选择，
+   不得随分类器删除。
+   `shot_cut`／`shot_move_single`／`shot_establish`／`shot_establish_move`／兼容 `shot_move` 在清洗后统一走
+   `image_prompt_profiles._scene_for_model`，帧描述、视频 beats 与角色参考声明同投影；事实视图只供账本、
+   校验、覆盖度和真实参考绑定，视频侧不得复制匿名化，也不扩大 `_character_names`。旧 firstlast／transition／
+   climax 保持旧行为。先修空镜判据再验「图片空镜＋视频有人」：合成样本改前 `[0,1]`、改后 `[]`，T175 缓存
+   15 镜复验 0 例，故本轮不拆镜；仅当空 subjects＋人物 beats 仍错配时才允许环境→人物拆镜，环境镜 subjects
+   为空且 beats 无人物信号，禁止提示词兜底或单镜／题材特判。回归 `test_shot_sequence_dispatch.py`、
+   `test_probe_shot_plan_first_person.py`、`test_video_prompt.py`；离线证据与门禁见手册 `A/03` §3.12f/§49.28、
+   `docs/memory/topic-illustration-multimodal-register.md` T176。
+
+128. **`/w` 多节点选择＝单 iframe 内 N 个独立竖向节点框（2026-11-28 最终合同，跨层）**：
+    用户最终验收要求：选 N 个节点只冷启动一次，同一完整 ComfyUI 文档中呈现 N 个真正独立的节点框；
+    **每框只含一个所选节点、全部竖向排列、每框宽度与对话框一致、框高按该节点比例自适应**；框间至少
+    16px，任何框都不得看到其他节点。拖动、平移、滚轮不得造成错位或比例漂移，初始即对齐且可直接编辑。
+    `WorkflowCard` 对多选只渲染一个共享 `NodeCard`；laf_lock 在同一个 `app.graph` 上保留主 canvas，并动态
+    创建 N−1 个 `LGraphCanvas`。每个 canvas 只绘制自己的节点（patched `computeVisibleNodes([node])`）、
+    独立 `ds.scale/offset`、隐藏视觉连线与 group；完整 graph 的节点、连线和未选上下游均不删除。
+    canvas 宿主与 canvas 均按 `shared_layout` 回传的 y/width/height 绝对定位；top 必须用
+    `style.setProperty("top", ..., "important")` 压过 ComfyUI `.litegraph { inset:0 !important }`，否则多框
+    实际重叠在 iframe 顶部。创建 secondary canvas 后恢复 `app.graph.attachCanvas(primary)`。框宽取 host
+    `clientWidth`，框高由节点 `computedHeight + 30` 与 `size[0]` 的比例计算；尺寸或宽度变化时原地重排，
+    不重建 canvas。前端只画 N 个满宽边框与撑高 iframe；⛔ 不再用 SVG 遮罩、iframe `clip-path`、公共坐标
+    重排、截图切割、节点切换、N 个独立 iframe 或逐节点串行启动。单节点 legacy 路径保留。
+    body 级 DOM widget 按所属 canvas 的 rect/scale/offset 重定位并缩放。ComfyUI 的 `DomWidgets.vue` 只随
+    `canvasStore.canvas`（主 canvas）计算 `widgetState.size`，副 canvas 可见节点不会进入这次遍历，初始尺寸仍为
+    `0×0`；因此共享布局必须按 `(widget.width ?? node.size[0]) - margin*2` 与
+    `(widget.computedHeight ?? 50) - margin*2` 同步补全尺寸，并用 important 内联样式压过 Vue 的零尺寸回写。
+    非零矩形仍不等于可见：DOM widget 的父宿主若是 `isolation:isolate` 的独立堆叠层，只提升子元素
+    `z-index` 无法越过后创建的副 canvas；共享模式必须把宿主同时设为 `position:relative !important` 与
+    `z-index:2147483400 !important`，退出共享模式时恢复原 style。LoRA Manager 挂在 body 的
+    `.lm-popover`（Quick Picker／信息卡）必须进入隔离白名单并提升到画布之上，否则按钮能触发但面板被
+    `isolateCanvas()` 重新隐藏。Aaalice wrapper 自身 `pointer-events:none` 的设计保留，只放行其按钮/输入。
+    DOM widget 显隐必须区分所有权：`hideEl` 用 `__laf_isolated_display` 记录隔离逻辑写入前的 display
+    与优先级，`promotePopup` 只恢复带该标记且仍为本轮隐藏的元素；未选控件仍由
+    `positionSharedDomWidgets` 持续设为 `display:none`，不得因 MutationObserver 或弹层提权反复复活。
+    扩展 `setup()` 内发出 ready 不等于 Vue 画布已挂载：ComfyUI 要在 `app.setup()` 返回后才写
+    `canvasStore.canvas` 与 `window.app`，因此 `applyLoad` 必须先等待 `window.app === app` 再载图，
+    禁止用过滤 `getCanvas: canvas is null` 的方式掩盖提前载图竞态。
+    空白左键拖动与普通滚轮逐 canvas 拦截，节点和 widget 操作保持可用；Ctrl/Meta+wheel 只
+    `stopImmediatePropagation()` 阻止 LiteGraph 二次取消，不 `preventDefault()`，浏览器页面缩放必须保留。
+    「选择完毕」与 AI ops 直接复用该 DOM iframe，`reuseFrame=true` 时只发 `apply_ops`／`request_api_prompt`，
+    不重发 `load`、不卸载重建；捕获必须用原生 `app.graphToPrompt()`，完整拓扑校验失败不覆盖草稿。
+    右键边界：画布空白与节点结构菜单、中键菜单继续禁用；DOM widget 与 canvas-drawn widget 按事件
+    所属 canvas 的坐标 `getWidgetOnPos` 命中后放行。Aaalice 分辨率预设、rgthree Add Lora／LoRA 行菜单
+    必须可用。`processContextMenu(node, mouseEvent)` 两参数按实测透传；有效 slot 菜单创建后，EasyUse
+    以 `undefined` 创建无效结构菜单的兜底由短作用域构造器守卫忽略，原构造器在 finally 恢复。
+    保护：`WorkflowCard.test.tsx`、`WorkflowCard.lifecycle.test.tsx`、`workflowCapture.test.ts`、
+    `workflowNodeGuard.test.ts`、`lafLockLayers.test.ts` 及完整 8188＋系统 Edge 的
+    `e2e-manual/workflow-shared-canvas.spec.ts`。2026-11-29 定向 **68/68**；完整 spec **2 passed
+    （2.0m，`_tmp/e2e-shared-krita-wheel-r1/`）**，覆盖 1 iframe／3 canvas／3 个独立满宽竖向框／3 节点／2 连线、
+    比例对应、框距≥12px、逐框拖动与普通滚轮状态不变、Ctrl/Meta wheel 不取消默认动作、动态挂载后未选
+    Krita 控件仍隐藏、分辨率预设真实改值、LoRA Quick Picker 打开/关闭、rgthree Add Lora 与 Toggle On/Off、
+    结构右键拦截、抓参不换帧、0 pageerror。真实模板最终回放的四类关键控件均位于所属框内、
+    `elementFromPoint` 命中自身、宿主 z-index 为 2147483400、0 pageerror。`tsc --noEmit` 与生产构建通过；
+    全量 vitest **2979 passed / 2 failed（262 文件）**，两红均为未改动的 `ChatView.tsx` 既有行数闸。
+    生效面：桌面经 `LAF_FRONTEND_DIST` 读取 `frontend/dist`；本轮已重建 dist，并用独立生产预览核对 index 与
+    主 chunk 逐字节一致（主 chunk sha256 `9e3051ccf829529487f31b915eb5cf0aef39505ea79a0a3fe868f1aceb9fc349`）。
+    既有 8010 进程未设置该 env、根路径为 404，因此不把它冒充桌面静态入口证据；桌面重启须由 launcher 注入。
+    手册 C/13 §3.3/红线 30、G/17 §7.7.3、`docs/memory/topic-canvas-and-workflow.md` 为展开真源。
+
+129. **生成完成回填与语义索引解耦（2026-11-29，跨层）**：
+    用户实锤 ComfyUI 早已完成且 output 已有文件，对话却只显示后台生成提示，等待后资产库才更新、
+    对话随后才出图。根因不是 ComfyUI 完成检测，而是 `finalize_workflow_batch` 在响应路径同步执行
+    LLM 标签提取与 RAG 嵌入；资产主表原先又写在 `index_generation` 内，索引慢/失败会连带推迟
+    资产可见性。新合同＝**同步只负责留存、资产主表与对话快照/槽位回填**；整批标签只提取一次，
+    与向量写入一起进 `generation_index_queue` 串行后台任务，进度登记统一 jobs。finalize 响应
+    `indexed=false` 是正常态，`index_pending=true` 表示已交后台；`complete` 不由语义索引决定。
+    前端两处 `laf-generation-saved` 只认 `persisted || snapshotted`，不得等待 `indexed`。
+    `assets.indexed_at=0` 仍是待补真源，后台失败唤醒既有主表游标补齐；内存标签任务重启丢失
+    不复活、不承诺自动重打标签，但主表与向量可重建。后台同 doc_id 写向量必须 `replace=True`
+    先删后写，避免 Chroma 静默忽略重复 id 把旧标签钉死。#110 的本地模型配置所有权与回退规则不变。
+    回归：阻塞 `_extract_tags` 时 finalize 仍返回、主表与快照立即可见；后台异常不杀队列、整批只取
+    一次标签、向量覆盖写。隔离 `LAF_DATA_DIR`＋假 ComfyUI 的真实 HTTP 探针：标签仍阻塞时
+    finalize **0.38s / HTTP 200 / complete=true**，主表与对话图片均已就位。
+    展开真源＝手册 C/04 §4.3、C/13 §3.2.4/红线 6a、`docs/memory/topic-canvas-and-workflow.md`。
+
+130. **界面语言层：中文原文即键的三语 i18n +「设置→通用」语言首行（2026-11-29，前端）**：
+    用户定案：语言入口放「设置 → 通用」首行，支持 English / 日本語 / 한국어（zh 默认）。
+    合同四条：① 语言枚举单一属主在 `stores/settings.ts`（`UiLang` / `UI_LANGS` 原生名+htmlLang /
+    `normalizeUiLang` 非法回退 zh；`Settings.uiLang` 走 migrate 归一、persist 往返），面板与
+    `lib/i18n` 只引用不另抄清单（同主题登记的两处登记口径）；② `lib/i18n` 是纯逻辑层，
+    gettext 式**中文原文即键**——zh 直出键，en/ja/ko 查 `dictionaries/{en,ja,ko}.ts`，缺失自动
+    回退中文（渐进迁移不破界面）；`{name}` 插值只在传 params 时替换（键里 `{{user}}` 宏不受
+    影响）；运行时镜像 + `useSyncExternalStore`，组件一律 `useT()` 取 `t`，`setUiLang` 同步
+    `<html lang>`，`uiLocale()` 供 Intl 日期格式化（repoPresentation / VisualCiBadge 两处硬编码
+    zh-CN 已改为跟随）；③ 语言真源是 `Settings.uiLang`：`App.tsx` 同步进运行时镜像，设置页与
+    主题同款「草稿即时预览、未保存恢复」；写入只经 `settings.update`，禁直写 localStorage；
+    ④ 加载合同：字典当前静态导入，显著变大（数百键以上）须改动态 import + 缓存，不得让根
+    入口膨胀。首版覆盖＝应用壳（导航/顶栏/弹窗）+ 设置页框架 + 通用/外观两面板；后端中文
+    文案暂不迁移（跨语言合同测试钉住 detail 直达 toast，属后续跨层任务）。门禁：vitest
+    2993/2995（余 2 条既有失败＝useChatSession.ts 行数上界，属用户 WIP 域）+ tsc 0 +
+    `npm run build` 通过；`mobileShellLayout.contract` 源码形态锁随 t() 包裹同步更新（语义不变）。
+    展开真源＝手册 F/11 §3.12、`docs/memory/topic-frontend.md`。
+
+131A. **生成语言层：生成链路跟随语言开关（2026-11-29，跨层）**：
+    用户定案「底层也要变」：界面语言之外，生成工件也随语言走。合同六条：
+    ① **设置真源**：`Settings.genLang`（follow|zh|en|ja|ko，默认 follow=跟随界面语言），
+    单一属主 `stores/settings.ts`（`GEN_LANGS`/`normalizeGenLang`），面板只引用；镜像走
+    `pushSettings`（后端 user_state 透传，零 schema 改动）。② **输出语言属主**＝
+    `backend/app/services/output_lang.py`：`resolve_output_lang`（genLang 显式 > uiLang > zh）、
+    `output_lang_from_state`（user_state 读取，先例 shot_references）、`ctx_output_lang`、
+    `prose_lang_clause`；wire `output_lang`（agent-invocation.schema.json，前端发已解析
+    follow 的具体值，空/非法回退 state）→ `RunContext.output_lang`（`_legacy` 映射已同步，
+    形态锁生效）。③ **视频线三缝语言化**（zh 字节等价由语言包构造保证，`test_video_prompt`
+    225 例即字节锁）：编译器字面量 → `video_prompt_lang.py` 语言包（en/ja/ko，措辞纪律
+    同 zh：肯定式 Static Shot、无切镜触发词）；抽取指令 → `agency_scene_comfy.
+    _video_output_lang_rule`（zh ⇒ 空串）；分镜叙事字段 → `scene_illustration.
+    ANCHOR_LANG_CLAUSES`。对白引语/`source` 摘录永远剧情原文（引语逐字命中依赖）；
+    分镜稀疏守卫词表与 warnings（trace 域）不翻译。④ **剧情正文与智能体回答**：非 zh 追加
+    `prose_lang_clause`（覆盖预设「正文简体中文」类要求；zh ⇒ 一字不加），接
+    `agent_graph_roleplay` 收口与 answer 节点。⑤ **指令语言 ≠ 交付语言**（T172 不动）：
+    `PROFILE_DELIVERY` 交付语言表原样；内置图像模板新增**指令变体**
+    `image_prompt_profile_templates_i18n.py`（en/ja/ko 全量四档，krea2 不在模板商店不设变体；
+    各语红线锚集合齐备）；保存锁 `missing_redline_anchors` 改按
+    `ANCHOR_SETS_BY_LANG` 任一语言集合校验；`builtin_view(lang)` 随 user_state 语言投影，
+    前端 StylePanel/ChatView 语言变化重拉。⑥ zh 恒等改前行为（所有消费点 zh ⇒ 空串/原
+    字面量）。门禁：后端定向 621+332+707 例、ruff 0、import-linter 18 kept、mypy 15 文件
+    0 错、硬编码通过、check:wire 通过；前端 tsc 0 + build 通过、全量 3018/3021（3 条失败
+    均为用户 WIP 既有：rag.ts facade 符号锁 + useChatSession 行数闸 ×2）。
+    展开真源＝手册 F/11 §3.12、`docs/memory/topic-frontend.md`。
+
+131. **工作流 AI 编排必须有可终结的可见反馈（2026-11-29，前端）**：
+    对话工作流卡的「AI 编排」只预填 `/a <模板名> `，**不自动发送、不自动消耗模型额度**；
+    点击同时展开并聚焦输入栏，明确提示用户补充需求后按 Enter。用户发送 `/a` 后立即写入
+    「正在编排工作流输入口…」assistant 占位；成功以同一消息 id 替换为待确认计划卡，失败替换为
+    可读原因，非强制路径回退普通对话时删除占位，绝不留下假进度。`/ai/workflow-ports` 请求
+    180 秒超时，超时文案区分模型未配置、中转慢与节点结构过大。此合同只改编排反馈，不改变
+    `/w` 选节点、共享画布抓参、计划确认或 ComfyUI 提交语义。回归覆盖规划中→计划卡、模型错误、
+    无暴露字段回退；真实 Edge + mock API 验证点击提示、请求参数和成功/失败终态；生产 dist 再验
+    同一成功链路、0 pageerror，不调用真实 LLM。
+    展开真源＝手册 C/13 §3.5.4、`docs/memory/topic-canvas-and-workflow.md`。
+
+132. **资产记录路径口径必须单一真源：读回退 ≠ 记录真值（2026-11-29，后端＋前端）**：
+    用户实锤「资产库导入的内容在生成内容首页全是裂图、进组正常，点清理裂图没反应」；根因是
+    197 条历史记录 `image_url` 少一层 media 类型目录（`<作品>/x.png`，真实文件在
+    `<作品>/pictures/x.png`），导致**同一条记录被两套路径口径分别判定**：
+    `rag_store.local_path_of()` 带类型目录回退 ⇒ 判「文件还在」⇒ `prune_missing_generations`
+    一条不删（前端 `removed=0` 弹「没有发现裂图记录」＝用户看到的「没反应」）；而 `local-view`
+    端点按记录里的原路径直读、不做回退 ⇒ 404 ⇒ 永久裂图。
+    **合同**：① `rag_store.stale_media_path()` 是「记录路径写歪」的**唯一判据**，只认单层
+    pictures/videos/audios 回退，禁止跨目录模糊搜索（否则「真丢了」会被误判成「路径写歪」而漏清）；
+    ② 记录修正只能走 `asset_store.repair_media_path()`——改 URL 同时按 `generation_doc_id`
+    **重算 id**（id 是 sha1(repo_id|image_url)）、连带迁移 `asset_tags`、置 `indexed_at=0`；
+    新 id 已被占用则跳过，**绝不**制造两条指向同一文件的记录；③ 修正**只改路径字段**，不得删文件、
+    进回收站或改动提示词/标签；④ 对外入口 `POST /rag/repair-media-paths`（`dry_run` 只判定），
+    前端维护菜单「校正图片路径」先报数再让用户确认。
+    读回退只服务「还能不能读到文件」，**不得**被当作「记录是否有效」的证据——这是本例的根本教训。
+    回归＝`backend/tests/test_repair_media_paths.py`（6 例）；展开真源＝`docs/memory/topic-frontend.md`。
+
+133. **工作流本地命令必须先于忙态队列路由（2026-11-29，前端）**：
+    用户实锤：对话忙时发送 `/a <模板名> <需求>`，最终只收到 Supervisor 的普通文字回复，
+    没有「应用到画布」。根因是 `useChatSession.send()` 在斜杠命令路由前先判断 Agent 忙态，
+    把 `/a` 写入 SQLite 持久队列；该队列 worker 只会执行 multi-Agent，随后把命令原文当普通
+    对话交给 Supervisor。**合同**：`/a`、`/w`、`/s` 必须始终走前端本地命令路由，即使 Agent
+    正在生成也立即执行对应编排/选模板/运行工作流动作，禁止进入 `/ai/chat-queue/enqueue`；
+    普通自然语言忙时排队的持久化、取消与恢复语义不变。回归必须在同一浏览器场景同时证明
+    「忙时 `/a` 调 `/ai/workflow-ports` 且 `force=true`、入队次数为 0、出现计划卡」与
+    「随后普通对话仍入队」。展开真源＝手册 C/13 §3.5.4、`docs/memory/topic-canvas-and-workflow.md`。
+
+134. **图片容器不得只依赖 `height:auto`：加载前必须有占位（2026-11-29，前端）**：
+    用户实锤「资产库满屏裂图（扁条状）、进组正常」，报障指向的**作品甲**仓库经核验
+    2643 条资产的文件与缩略图 **100% 在位**、`local-view` 实测 200/image、并发 30 张全通
+    ⇒ 数据与服务无罪，病灶在渲染层。`.gallery-cell img` 当时只有 `width:100%; height:auto`，
+    **没有加载前占位**：图片未加载完成时无内在尺寸 ⇒ 元素高度塌成 0 ⇒ 整格被压成一条细线，
+    `alt` 文案与破图图标挤在缝里，视觉上就是「整页全是裂图」（视口内已加载的正常、下方一律扁条）。
+    详情弹窗 `<img>` 受 `maxWidth/maxHeight:100%` 约束，同样塌陷。
+    **合同**：网格/画布/任何以图片自身尺寸定高的容器，**必须**给加载前兜底（`min-height` 或
+    `aspect-ratio` 占位）；兜底须由 `onLoad` 打上的加载态类撤销（`.is-loaded{min-height:0}`），
+    否则超宽图被垫高留空档；**不得**用 `aspect-ratio` 做这个兜底——它会把已加载的真实比例锁成方形。
+    回归＝`frontend/src/lib/galleryImageFallback.contract.test.ts`（含反向验证：拆掉兜底必须红）。
+    展开真源＝`docs/memory/topic-frontend.md`。
+
+135. **明确工作流执行命令必须复用本地提交链，并绑定前文编译产物（2026-11-29，前端）**：
+    用户实锤：「帮我提交到工作流并运行工作流」没有运行已编译模板，反而进入 Supervisor 的
+    `generate` 路由、调用云端图片 API 并得到 `Invalid token`；随后用户进一步指出，只识别
+    「运行工作流」仍不够，必须把运行命令与前文编写请求、助手编译稿、所选工作流卡和模板
+    真实提示词输入节点联系起来。真实 Trace（`turn_id=232612546a4a4981aaf936f3d35631ed`）
+    证明错误请求到达了 `generate`。**合同**：明确的提交/运行/执行/启动工作流自然语言由
+    `workflowCommand` 在前端确定性识别，与 `/s` 共用 `runWorkflow()`，但仅自然语言运行
+    消费上下文；`/s` 与卡片按钮保持原行为。自然语言运行先选运行命令之前最近的工作流卡，
+    同卡待应用 `portsPlan` 必须完整成功后再提交；无计划时仅恢复该卡之后最新一轮提示词
+    编写请求的助手交付物（优先最后一个代码块）。编译稿只能写入模板 `exposed` 中显式
+    `binding=prompt`（旧数据才兼容 `semantic=prompt`）的唯一可写输入，不得写负面或视频
+    提示词；节点/字段缺失、仍是连线、绑定歧义均停止提交，禁止静默使用旧 `capturedGraph`。
+    更新后的图必须记 `promptSourceMessageId`，同一编译稿不得重复覆盖用户手工修改；新一轮
+    编译优先于旧计划，忽略计划后不得偷偷从旧正文恢复参数。路由必须先于
+    `planWorkflowOps(..., force=false)`、Supervisor 和忙态持久队列，经 `submitGraph()` →
+    `/api/comfyui/submit_graph` 提交。已选工作流下的明确提示词编写/编译请求强制进入节点
+    编排，模板或计划失败不得回退普通聊天/云端生成。回归＝`workflowCommand.test.ts`（15 例）、
+    `workflowRunContext.test.ts`（24 例）、`workflowOrchestration.plan.test.tsx`（4 例）与
+    `workflow-orchestration.spec.ts`（7 例，含代码块绑定、待应用计划自动应用与刷新中断恢复）。展开真源＝
+    `docs/tech-manual/C-comfyui-media/13-frontend-media-generation.md` §3.5.4、`docs/memory/topic-canvas-and-workflow.md`。
+
+136. **「无图记录」是资产的一种终态，维护必须能清理（2026-11-29，后端）**：
+    用户实锤：CSS 塌陷修好后资产库仍满屏破图，且「清理裂图」照旧报「没有发现裂图记录」，
+    并要求**别的用户也会遇到，维护里必须能清**。查明 956 条记录（全部集中在同一作品）
+    `image_url` 为**空字符串**、文件从未存在过（同期对话正报生图接口 401），`id` 为 UUID、
+    有完整 prompt/tags 但没有图片地址。`prune_missing_generations` 原只处理「有地址但文件没了」，
+    空地址会一路落到 `_probe_external_image("") ⇒ unreachable ⇒ 判不了⇒保留`，
+    于是**永久裂图 + 清理永远返回 0**。
+    **合同**：`kind=generation` 且 `image_url` 为空（含纯空白）的记录，等同「没有图片的资产」，
+    `prune_missing_generations` 必须**先于**三态存在性判定直接清理（连带删向量 doc 与主表行）。
+    安全性依据：空地址不指向任何磁盘位置，不存在「离线盘被误判为已删」的风险。
+    边界：该规则**只**对 `kind=generation` 生效；系统指令/文档类无图条目不得被误删；
+    有地址的条目继续沿用「文件在⇒保留 / 整棵树离线⇒保留 / ComfyUI 未起⇒保留」的保守三态。
+    回归＝`backend/tests/test_prune_no_url_records.py`（4 例，含外链/离线盘零误删锁）。
+    ⚠ 已知接口瑕疵（未修）：`/rag/prune-generations` 只读 `repo_id` 忽略 `repo_ids`，
+    传后者会静默落到默认 `"home"`，契约有歧义，待收口。
+    展开真源＝`docs/memory/topic-frontend.md`。
+
+137. **编排占位不是可恢复的进行时终态，重载后必须终结（2026-11-29，前端）**：
+    用户重启后端后长期看到「正在编排工作流输入口…」。真实证据＝`POST /api/ai/workflow-ports`
+    空节点结构探针 400/16ms，路由在线；归档快照停在占位，而同会话 16:32 已产出有效计划。
+    根因是占位先于异步请求完成就进入 localStorage 与后端快照，重载/重启后原 Promise 已消失，
+    页面却把它恢复成仍在运行。`useSessionLoad` 的本地缓存、快照及后台增长同步三条恢复路径
+    必须调用 `recoverInterruptedWorkflowPlans`，只匹配精确占位文本，改写为可重试的「编排已中断」
+    终态；后端快照恢复出变化时回写本地与快照，不能只改显示。正常在途请求仍由原 Promise 在
+    成功/失败时替换同一消息 id，不受恢复函数影响。回归＝`useSessionLoad.test.tsx`（+3）与
+    Playwright `workflow-orchestration.spec.ts`（7 例，刷新后不伪造新规划请求）。
+
+138. **受控 ComfyUI 首屏不得枚举全量节点 schema（2026-11-29，跨层）**：
+    用户再次实测载入要等几分钟。真机请求时序证明墙在 ComfyUI 官方 bootstrap 的首笔同步
+    `/api/object_info`：当前约 4704 类、10.7–11.36 MB，单笔 53.071s，settings/userdata/静态资源与
+    扩展初始化全部排队；不是模板 raw、React 启动或单个节点转换慢。父页 `lockUrl` 必须携带完整
+    工作流（UI/API 图与子图）去重后的 `laf_type`；`laf_lock` aiohttp middleware 只在受控根入口、
+    首个 module script 之前注入早期脚本，把全量请求改成最多 8 路单类型请求并合并。`@web.middleware`
+    不会自动注册，必须显式插入 `PromptServer.instance.app.middlewares`；普通入口与 `laf_full=1`
+    不注入、不收窄。单类型网络/HTTP 失败回 502，禁止静默回退全量；合法 `200 {}` 省略该类型，保持
+    官方清单对虚拟/未安装节点的语义。共享帧必须收完整拓扑类型，不能只收当前可见节点。
+    回归＝`lafLock.test.ts`、`lafLockLayers.test.ts`、`test_laf_lock_entry.py`（真实注册列表断言）与
+    不 mock schema 的 manual Edge。真实含 `Note`/`Reroute` 图 9.936s 就绪、全量请求 0；生产预览
+    10.752s、后端直托管入口 10.931s，3 节点/3 canvas/2 连线完整、0 pageerror、全量请求 0。
+    ⛔ 不得用抬超时、反复重挂或「预热一个类型」掩盖全量枚举。展开真源＝C/13 §3.3.3、
+    C/04 §3.2.1、`docs/memory/topic-canvas-and-workflow.md`。

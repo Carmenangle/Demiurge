@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.services.agent_contracts import ModelConfig, RunContext
+from app.services.output_lang import output_lang_from_payload
 
 
 def from_payload(payload: Mapping[str, Any]) -> RunContext:
@@ -140,8 +141,15 @@ def from_payload(payload: Mapping[str, Any]) -> RunContext:
         video_prompt_template_id=str(payload.get("video_prompt_template_id") or ""),
         video_template_id=str(payload.get("video_template_id") or ""),
         video_duration_hint=max(0, int(payload.get("video_duration_hint") or 0)),
+        # 生成输出语言（属主 output_lang.py）：wire 具体值优先，空/非法回退 user_state。
+        output_lang=output_lang_from_payload(dict(payload)),
         appearance_source=str(payload.get("appearance_source") or "worldbook"),
         illustration_viewpoint=str(payload.get("illustration_viewpoint") or ""),
+        reference_form_override=str(payload.get("reference_form_override") or ""),
+        template_disabled_slots=[
+            str(x) for x in (payload.get("template_disabled_slots") or [])
+            if str(x).strip()
+        ],
         illustration_batch_count=max(0, int(payload.get("illustration_batch_count") or 0)),
         character_base_images=dict(payload.get("character_base_images") or {}),
         illustration_actor_names=list(payload.get("illustration_actor_names") or []),

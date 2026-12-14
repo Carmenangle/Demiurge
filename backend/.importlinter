@@ -167,3 +167,19 @@ source_modules =
     app.routers
 forbidden_modules =
     app.routers
+
+[importlinter:contract:plugin-runtime-must-not-depend-on-services]
+name = 插件装载器只做装载与校验：不得依赖任何业务 service（装插件不该牵扯业务实现）
+type = forbidden
+source_modules =
+    app.plugin_runtime
+forbidden_modules =
+    app.services
+
+[importlinter:contract:services-must-not-import-plugin-runtime]
+name = 业务 services 不得依赖插件装载器（注册只由 app.builtin_plugins 单向进行）
+type = forbidden
+source_modules =
+    app.services
+forbidden_modules =
+    app.plugin_runtime

@@ -7,7 +7,7 @@ import pytest
 # 上收，落实「第二个 app.main 导入方出现前先抽公共 fixture」的约定）。
 #
 # app.main 在 import 期读取 LAF_COMFY_AUTOSTART 等常量，且 lifespan 装配（2026-10-24
-# 卫生刀从模块级搬入）的 `start_*_worker()` 会拉起三个**无停止 API** 的守护 worker：
+# 卫生刀从模块级搬入）的 `start_*_worker()` 会拉起四个**无停止 API** 的守护 worker：
 # 轻则与手动 `_claim_next()` 的用例抢任务（claim=None ⇒ TypeError），重则轮询真实
 # DATA_DIR 的计划队列执行用户真任务。conftest 先于一切测试模块导入 ⇒ 在这里换掉
 # start_worker（app.main 的 from-import 绑定的就是替身，lifespan 在测试进程里即使被
@@ -19,11 +19,12 @@ import pytest
 # ---------------------------------------------------------------------------
 os.environ.setdefault("LAF_COMFY_AUTOSTART", "0")
 
+import app.services.asset_index_queue as _aiq  # noqa: E402
 import app.services.chat_agent_queue as _caq  # noqa: E402
 import app.services.plan_tasks as _pt  # noqa: E402
 import app.services.workflow_build_tasks as _wbt  # noqa: E402
 
-for _m in (_pt, _caq, _wbt):
+for _m in (_pt, _caq, _wbt, _aiq):
     # setattr：循环变量跨三种模块类型，mypy 对属性赋值收窄不了；语义就是「无论谁有 start_worker 都换掉」
     setattr(_m, "start_worker", lambda *a, **k: None)  # noqa: E731 测试进程禁启 worker（理由见上）
 
@@ -36,6 +37,22 @@ def _isolate_process_local_model_leases():
     model_lease._reset_for_tests()
     yield
     model_lease._reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mcp_dynamic_capabilities(monkeypatch):
+    """MCP 动态能力面（2026-11-17；2026-11-18 安装点移至 main.lifespan）：provider 会读
+    真实 DATA_DIR 的 mcp_config.json 并真连服务器——测试进程一律卸载 provider + 清缓存
+    + no-op 掉 lifespan 里的 install()（防被触发的 lifespan 装上真 provider）；
+    需要动态面的用例自己 monkeypatch 装假 provider（见 test_mcp_capability.py）。"""
+    from app.services import capability_registry, mcp_capability, mcp_client
+
+    monkeypatch.setattr(mcp_capability, "install", lambda: None)
+    capability_registry.set_dynamic_provider(None)
+    mcp_client.invalidate_cache()
+    yield
+    capability_registry.set_dynamic_provider(None)
+    mcp_client.invalidate_cache()
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,10 @@
 """video_prompt 单测：两套提示词模板（climax 精简 / firstlast 七段式）+ 参数组装 dry-run。"""
 
+import json
+from copy import deepcopy
+
 from app.services import video_prompt
+from app.services.image_prompt_profiles import _scene_for_model
 
 
 def _spec(**overrides):
@@ -753,6 +757,60 @@ def test_shot_move_single_uses_one_continuous_path():
     assert "镜头从门口缓慢横移到沙发" in prompt
     assert "全片一条连续运镜" in prompt
     assert "全片一条固定镜头（Static Shot）" not in prompt
+
+
+def test_T176_all_shot_modes_use_image_model_projection_without_mutating_facts():
+    spec = _spec(
+        narrative="甲走到乙身旁，把茶杯放下。",
+        appearance="甲(黑发)、乙(长发)",
+        wardrobe="甲和乙都穿深色外套",
+        locale="甲与乙所在的旧仓库",
+        actors=["甲", "乙"],
+        subjects=["甲", "乙"],
+        frame_subjects=["甲", "乙"],
+        video_subject_scene="甲和乙站在旧仓库中央",
+        role_refs=["甲", "乙"],
+        role_ref_bindings=[
+            {"image_index": 2, "name": "甲", "base_image": "a.png", "has_base_image": True},
+            {"image_index": 3, "name": "乙", "base_image": "b.png", "has_base_image": True},
+        ],
+        shot_duration_s=6,
+        shot_video_beats=[{
+            "duration_s": 6, "framing": "中景", "camera_motion": "固定",
+            "description": "甲走到乙身旁，把茶杯放下。",
+        }],
+    )
+    original = deepcopy(spec)
+    model_scene = _scene_for_model(spec)
+    for name in ("甲", "乙"):
+        assert name not in json.dumps(model_scene, ensure_ascii=False)
+
+    for mode in (
+        "shot_cut", "shot_move_single", "shot_establish",
+        "shot_establish_move", "shot_move",
+    ):
+        request = video_prompt.build_video_request(
+            mode=mode, spec=spec,
+            video_config={"base_url": "http://x", "model": "h3"},
+            first_frame="http://x/a.png", last_frame="http://x/b.png",
+            first_frame_desc="甲站在旧仓库", last_frame_desc="乙走到甲身旁",
+        )
+        payload = json.dumps(request, ensure_ascii=False)
+        assert "甲" not in payload and "乙" not in payload, mode
+        assert "the primary adult character" in payload.lower(), mode
+        assert "the second adult character" in payload.lower(), mode
+        assert spec == original
+
+
+def test_T176_firstlast_keeps_legacy_true_name_fields():
+    request = video_prompt.build_video_request(
+        mode="firstlast", spec=_spec(),
+        video_config={"base_url": "http://x", "model": "h3"},
+        first_frame="http://x/a.png", last_frame="http://x/b.png",
+        first_frame_desc="纪含章抬眼", last_frame_desc="庄听澜举杯",
+    )
+    prompt = request["submit"]["prompt"]
+    assert "纪含章" in prompt and "庄听澜" in prompt
 
 
 def test_shot_move_binds_two_frames_and_one_path():
@@ -1895,6 +1953,66 @@ def test_frame_limb_facts_reads_only_the_tag_line():
     assert video_prompt.frame_limb_facts(prompt) == _POV_LIMBS
     assert video_prompt.frame_limb_facts("1girl, solo, kitchen") == []
     assert video_prompt.frame_limb_facts("") == []
+
+
+def test_frame_limb_facts_追加式方向tag不算事实_部位从冻结集取回():
+    """图片侧第 65 刀是**追加式**：方向限定独占一条 tag，部位本体在另一条 tag 里。
+
+    旧行为：按逗号切 tag ⇒ 只捞到 `entering from the lower frame edge`（光有方向、
+    没有部位）⇒ 与正文那一路合并后拼成「方向、部位，方向」。
+    """
+    from app.services import image_prompt_profiles as ipp
+
+    fact = "hands holding her hand"
+    assert fact in ipp._NARRATOR_LIMB_FACT_TEXTS
+    head = f"1girl, solo, industrial corridor, {fact}, entering from the lower frame edge"
+    assert video_prompt.frame_limb_facts(head) == [fact]
+    # 模型自写的整条 tag（部位＋方向同串）仍逐字取用、不补尾。
+    assert video_prompt.frame_limb_facts(f"1girl, {_POV_LIMBS[0]}") == [_POV_LIMBS[0]]
+    # 只有方向限定、首行没有任何冻结事实 ⇒ 空表（不凭空造部位）。
+    assert video_prompt.frame_limb_facts(
+        "1girl, solo, entering from the lower frame edge") == []
+    # 散文档里的 frame edge 仍不算（既有口径不变）。
+    assert video_prompt.frame_limb_facts(
+        f"1girl, {fact}\nthe moonlight across the frame edge of the balcony") == []
+
+
+def test_firstlast_pov_declaration_and_limb_facts_land_in_meta():
+    """整楼 firstlast 此前**完全不看人称** ⇒ 第一人称稿与第三人称稿结构上同构。
+
+    旧行为：① 只有机位锁＋景别/主体运动，0 处 POV 声明、0 处肢体归属。
+    """
+    spec = {**_spec(), "viewpoint": "first_person", "narrator_limbs": list(_POV_LIMBS)}
+    meta = _meta(video_prompt.compile_firstlast_video_prompt(
+        spec, first_frame_desc="首帧画面", last_frame_desc="尾帧画面"))
+    assert video_prompt._POV_VIEW_ANCHORED in meta
+    assert video_prompt._POV_LIMB_OWNER_CLAIM in meta
+    for limb in _POV_LIMBS:
+        assert limb in meta
+
+
+def test_firstlast_运镜档不绑图片1视点():
+    """全局模式 move 镜：机位沿路径连续移动 ⇒ 不得再说「与图片1共用同一视点位置」。"""
+    spec = {**_spec(), "viewpoint": "first_person", "narrator_limbs": list(_POV_LIMBS)}
+    meta = _meta(video_prompt.compile_firstlast_video_prompt(
+        spec, first_frame_desc="起始画面", last_frame_desc="结束画面",
+        camera_override="镜头跟着两人穿过侧门"))
+    assert video_prompt._POV_VIEW_PLAIN in meta
+    assert "共用同一视点位置" not in meta
+    assert video_prompt._POV_LIMB_OWNER_CLAIM in meta
+
+
+def test_firstlast_第三人称与缺人称逐字节不变():
+    """零回归锁：非第一人称 ⇒ ① 不添一句，且不做部位归属改写。"""
+    base = {**_spec(), "narrator_limbs": list(_POV_LIMBS)}
+    kwargs = {"first_frame_desc": "首帧画面", "last_frame_desc": "尾帧画面"}
+    missing = video_prompt.compile_firstlast_video_prompt(base, **kwargs)
+    third = video_prompt.compile_firstlast_video_prompt(
+        {**base, "viewpoint": "third_person"}, **kwargs)
+    assert third == missing
+    assert "第一人称视角" not in third
+    assert video_prompt._POV_LIMB_OWNER_CLAIM not in third
+    assert "镜头角色的" not in third
 
 
 def test_climax_pov_drops_the_whole_person_subject_prefix():
@@ -3107,6 +3225,32 @@ def test_cut_shot_binds_role_refs_from_image2():
     assert binding["图片3"].startswith("蛮啾")
 
 
+def test_cut_shot_shared_role_binding_keeps_real_image_index():
+    spec = _spec(role_refs=["甲", "乙", "丙"], role_ref_bindings=[
+        {"name": "甲", "image_index": 2, "base_image": "shared.png", "has_base_image": True},
+        {"name": "乙", "image_index": 2, "base_image": "shared.png", "has_base_image": True, "shared": True},
+        {"name": "丙", "image_index": 3, "base_image": "c.png", "has_base_image": True},
+    ])
+    req = _video_req("shot_cut", spec)
+    prompt = req["submit"]["prompt"]
+    assert "图片2=甲、乙 的角色参考图" in prompt
+    assert "图片3=丙 的角色参考图" in prompt
+    assert "图片4=" not in prompt
+    assert req["reference_binding"]["图片2"].startswith("甲、乙")
+    assert req["reference_binding"]["图片3"].startswith("丙")
+
+
+def test_cut_shot_shared_role_binding_limited_by_real_image_slot():
+    spec = _spec(role_refs=["甲", "乙", "丙"], role_ref_bindings=[
+        {"name": "甲", "image_index": 2, "base_image": "shared.png", "has_base_image": True},
+        {"name": "乙", "image_index": 2, "base_image": "shared.png", "has_base_image": True, "shared": True},
+        {"name": "丙", "image_index": 3, "base_image": "c.png", "has_base_image": True},
+    ])
+    prompt = _video_req("shot_cut", spec, caps={"duration": 6, "reference_slots": 1})["submit"]["prompt"]
+    assert "图片2=甲、乙 的角色参考图" in prompt
+    assert "图片3=丙" not in prompt
+
+
 def test_cut_shot_role_refs_limited_by_template_slots():
     """模板参考槽是天花板：只有 1 个槽时不得声明图片3。"""
     spec = _spec(role_refs=["甲", "乙"])
@@ -3142,7 +3286,8 @@ def test_cut_beats_with_role_refs_declare_appearance_only():
     prompt = _video_req("shot_cut", spec)["submit"]["prompt"]
 
     assert "角色外貌只按角色参考图锁定" in prompt
-    assert "图片2=腓特烈 的角色参考图" in prompt
+    assert "图片2=The primary adult character 的角色参考图" in prompt
+    assert "图片2=腓特烈" not in prompt
     assert "不参考底图的服装与姿势" in prompt
 
 
@@ -3170,3 +3315,148 @@ def test_appearance_by_actor_header_wins_over_parens_inside_profile():
     assert video_prompt._appearance_by_actor(
         "纪含章（米色针织开衫，栗色长发）", ["纪含章"],
     ) == {"纪含章": "米色针织开衫，栗色长发"}
+
+
+def test_第132刀_transition_third_person_is_byte_identical():
+    """零回归锁：`viewpoint` 缺失与 `third_person` 输出逐字节相同，且无任何 POV 字样。"""
+    base = video_prompt.compile_transition_video_prompt(_spec())
+    third = video_prompt.compile_transition_video_prompt(_spec(viewpoint="third_person"))
+    assert base == third
+    assert "第一人称" not in base
+    assert "POV" not in base
+
+
+def test_第132刀_transition_first_person_declares_pov_without_anchoring_image1():
+    """第一人称转场发 POV 声明；双图过渡机位在动 ⇒ 不写「与图片1共用同一视点」。"""
+    p = video_prompt.compile_transition_video_prompt(
+        _spec(viewpoint="first_person"),
+        prev_tail_desc="上尾帧：门口", first_frame_desc="当前首帧：床边",
+    )
+    meta = p.split("[元信息]：", 1)[1].split("\n\n", 1)[0]
+    assert "第一人称视角（POV，first person view）" in meta
+    assert "共用同一视点位置" not in p
+    assert "[转场分镜]" in p and "[转场终点]" in p
+
+
+def test_第132刀_transition_first_person_carries_limb_attribution():
+    """有叙事者肢体事实 ⇒ ① 补归属主句＋事实（与 climax／firstlast 同一批常量）。"""
+    spec = _spec(viewpoint="first_person", narrator_limbs=["hands holding her hand"])
+    p = video_prompt.compile_transition_video_prompt(spec)
+    assert video_prompt._POV_LIMB_OWNER_CLAIM in p
+    assert "hands holding her hand" in p
+
+
+def test_第132刀_transition_first_person_without_limbs_has_no_owner_claim():
+    """无肢体事实 ⇒ 不写归属主句（没有指代对象）。"""
+    p = video_prompt.compile_transition_video_prompt(_spec(viewpoint="first_person"))
+    assert video_prompt._POV_LIMB_OWNER_CLAIM not in p
+
+
+def test_第132刀_transition_first_person_sanitizes_third_person_camera():
+    """POV 下「机位在她右后方」与 POV 声明互斥 ⇒ 与逐拍 camera_position 同一守卫。"""
+    p = video_prompt.compile_transition_video_prompt(
+        _spec(viewpoint="first_person", camera="机位在她右后方上方"),
+    )
+    segment = p.split("[转场分镜]：", 1)[1]
+    assert "她右后方" not in segment
+    assert "摄像机" in segment
+
+
+def test_第132刀_transition_third_person_keeps_camera_verbatim():
+    """第三人称 ⇒ 机位逐字保留（守卫只在 POV 生效）。"""
+    p = video_prompt.compile_transition_video_prompt(
+        _spec(camera="机位在她右后方上方"),
+    )
+    assert "机位在她右后方上方" in p
+
+
+def test_第132刀_transition_first_person_binds_narrator_parts():
+    """叙事者裸部位名 ⇒ 编译期换成「镜头角色的X」（与 climax／firstlast 同口径）。"""
+    p = video_prompt.compile_transition_video_prompt(
+        _spec(viewpoint="first_person"),
+        first_frame_desc="当前首帧：肉棒贴着她的腰侧",
+    )
+    assert "镜头角色的肉棒" in p
+
+
+def test_第132刀_transition_pov_camera_known_gap_is_registered():
+    """已知缺口（11-13 登记、本刀刻意不治）：「机位在她身后上方」不被共享正则覆盖。
+
+    修它要动 `_POV_THIRD_PERSON_CAMERA_RE`（climax／firstlast 逐拍机位共用），
+    属共享契约，需单独裁决。此锁只保证现状不被悄悄改变，并提醒同步文档。
+    """
+    p = video_prompt.compile_transition_video_prompt(
+        _spec(viewpoint="first_person", camera="机位在她身后上方"),
+    )
+    assert "机位在她身后上方" in p
+
+# ── T176 补：旁观机位识别 + 空镜不锁视角（2026-11-27）──────────────────────
+
+def test_T176补_判据的旁观机位标记必须在POV段被归一():
+    """判据用「旁观机位」显式标注第三方视角，消费侧必须认得这个词。
+
+    真机 shot 12 拍 0：段首标「第一人称」，段内机位却是
+    `旁观机位·仓库侧上方俯视`——因为 `_POV_THIRD_PERSON_CAMERA_RE` 只认
+    「机位在她右后方」「肩后」「床尾」这类**位置描述**，不认判据自己的标记词，
+    而窗/墙类机位根本不含人称位置 ⇒ 走到末行原样保留。
+    """
+    assert video_prompt._pov_safe_camera_position("旁观机位·仓库侧上方俯视") == "叙事者视线·俯视"
+    assert video_prompt._pov_safe_camera_position("旁观机位·正对白纱墙平视") == "叙事者视线·平视"
+
+
+def test_T176补_合法机位不被误伤():
+    """叙事者站得住的机位必须原样保留（既有 KEEP 语义，零回归）。"""
+    kept = "叙事者视线·俯视（机位在门内三步，正对她）"
+    assert video_prompt._pov_safe_camera_position(kept) == kept
+
+
+def _t176_spec(*, actors, beats):
+    return {
+        "viewpoint": "first_person", "actors": actors, "narrator": "甲",
+        "shot_video_beats": beats,
+    }
+
+
+def test_T176补_空镜图片不锁定视角_尊重判据observer():
+    """空镜（actors 为空）没有叙事者眼位可言 ⇒ 图片所在拍不得强制成 pov。
+
+    否则与判据的 observer 打架：段首写「第一人称」、机位写「旁观机位」。
+    """
+    spec = _t176_spec(actors=[], beats=[
+        {"duration_s": 4, "framing": "远景，窗与墙",
+         "camera_position": "旁观机位·仓库侧上方俯视", "viewpoint": "observer"},
+        {"duration_s": 4, "framing": "中景", "cut": True,
+         "camera_position": "旁观机位·正对白纱墙平视", "viewpoint": "observer"},
+    ])
+    mode, per_beat = video_prompt._shot_viewpoint_plan(spec)
+    assert mode == "observer", f"空镜不该被锁成 pov：{mode}"
+    assert per_beat == ["observer", "observer"], per_beat
+
+
+def test_T176补_有出场角色的图片仍锁定视角():
+    """零回归：图片里真有角色时，图片所在拍仍以图片视角为准。"""
+    spec = _t176_spec(actors=["甲"], beats=[
+        {"duration_s": 4, "framing": "中景", "camera_position": "叙事者视线·平视",
+         "viewpoint": "observer"},
+        {"duration_s": 4, "framing": "近景", "camera_position": "叙事者视线·俯视"},
+    ])
+    mode, per_beat = video_prompt._shot_viewpoint_plan(spec)
+    assert mode == "pov", f"有角色的图片所在拍应锁 pov：{mode}"
+    assert per_beat[0] == "pov", per_beat
+
+
+# ── T177：空镜图片视角与视频同源 ────────────────────────────────────────────
+
+def test_T177_observer对视角条款不合法_因此图片拿到中性口径():
+    """空镜图片认判据 observer 的实现依赖：`observer` 不是 `_viewpoint_clause` 的合法值。
+
+    合法值只有 first_person / third_person，其它一律返回空串（中性口径）。
+    ⇒ 把空镜的 `scene_spec["viewpoint"]` 设成 `observer`，图片就不会再强行声明第一人称。
+    这条锁住前提：若将来有人给 `observer` 加了条款，空镜图片会突然拿到旁观措辞，
+    而视频侧走的是同一套标记——两边就又会分叉。
+    """
+    from app.services.image_prompt_profiles._base import _viewpoint_clause
+
+    assert _viewpoint_clause({"viewpoint": "observer", "narrator": "甲"}) == "", "observer 必须是中性"
+    assert _viewpoint_clause({"viewpoint": "", "narrator": "甲"}) == "", "缺省必须是中性"
+    assert _viewpoint_clause({"viewpoint": "first_person", "narrator": "甲"}) != "", "第一人称必须有条款"

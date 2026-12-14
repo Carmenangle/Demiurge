@@ -17,6 +17,44 @@ def test_assistant_message_preserves_shape_and_key_order():
     assert list(message) == ["id", "role", "text", "image", "interrupted"]
 
 
+def test_第150刀_同一slotId的成品与试跑失败槽合并成一条():
+    """2026-11-23 真机：ready image 与 prompt_only 失败槽同 slotId 并存 ⇒ 两个连续槽。
+
+    合并方向：成品优先（不覆盖图）；两边都不是成品时保留带 retryArgs/error 的那份。
+    """
+    client = [
+        {"type": "text", "text": "正文"},
+        {"type": "media-slot", "slotId": "s1", "status": "failed",
+         "kind": "image", "error": "[prompt_only] 试跑"},
+    ]
+    server = [
+        {"type": "text", "text": "正文"},
+        {"type": "image", "slotId": "s1", "status": "ready", "url": "a.png"},
+    ]
+
+    merged, changed = chat_snapshot._merge_slot_state(client, server)
+
+    assert changed is True
+    assert [p.get("slotId") for p in merged if p.get("slotId")] == ["s1"]
+    assert merged[1]["type"] == "image"
+    assert merged[1]["url"] == "a.png"
+
+
+def test_第150刀_重复失败槽合并保留retryArgs与错误():
+    client = [
+        {"type": "media-slot", "slotId": "s1", "status": "failed",
+         "kind": "image", "error": "[x] 旧", "retryArgs": {"prompt": "P"}},
+        {"type": "media-slot", "slotId": "s1", "status": "failed", "kind": "image"},
+    ]
+
+    merged, changed = chat_snapshot._merge_slot_state(client, [])
+
+    assert changed is True
+    assert len(merged) == 1
+    assert merged[0]["retryArgs"] == {"prompt": "P"}
+    assert merged[0]["error"] == "[x] 旧"
+
+
 def test_private_alias_points_to_public_message():
     # generation_store 已改用公共 assistant_message；别名仍在，保内部旧调用不破
     assert chat_snapshot._assistant_message is chat_snapshot.assistant_message
@@ -395,9 +433,10 @@ def test_试跑槽的认领只能由失败通道清除否则回位成生产中(m
     ]
 
     # ② 落定＝失败通道（illustration-failure 路由的实现就调这个函数）：
-    # 槽连同认领一起清除，客户端那份「不再提这条槽」的快照原样落地，回位不再发生
-    # （探针 .scratch/d88_probe_snapshot.py 逐字：E remove=True→parts=[text]、F save2→parts=[]）。
-    assert chat_snapshot.remove_media_slot("thread", "bot", "slot-1")
+    # 槽保留为 failed 但认领被清 ⇒ 不再是「已提交在途槽」⇒ 客户端那份「不再提这条槽」
+    # 的快照原样落地，回位不再发生（第 137 刀：删槽改成标记，布局属主交回前端）。
+    assert chat_snapshot.mark_media_slot_failed(
+        "thread", "bot", "slot-1", stage="prompt_only", error="试跑")
     assert chat_snapshot.save_if_newer("thread", lost, revision=2)
     assert chat_snapshot.load("thread")[0]["parts"] == []
     # 认领已释放 ⇒ 试跑之后同一槽仍可被真提交认领（否则同槽永远出不了图）
@@ -633,7 +672,10 @@ def test_重新生图按相同slot替换已有图片而不追加消息(monkeypat
     }
 
 
-def test_自动插画失败删除slot并保留正文(monkeypatch, tmp_path):
+def test_自动插画失败标记failed且保留正文布局(monkeypatch, tmp_path):
+    """第 137 刀：失败通道不得删槽——前端把失败槽保留为 failed + 错误 + 重试快照，
+    服务端删槽会让两端布局口径相反（真机实锤：15 槽只剩 13，文本切段被合并回整段）。
+    清认领仍必须发生，否则同槽永远无法被真提交重新认领。"""
     from app.services import repo_meta
     monkeypatch.setattr(chat_snapshot, "SNAP_DIR", tmp_path)
     monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: "")
@@ -641,17 +683,100 @@ def test_自动插画失败删除slot并保留正文(monkeypatch, tmp_path):
         "id": "bot", "role": "assistant", "text": "前文后文",
         "parts": [
             {"type": "text", "text": "前文"},
-            {"type": "media-slot", "slotId": "slot-1", "status": "pending"},
+            {"type": "media-slot", "slotId": "slot-1", "status": "pending",
+             "kind": "video", "submissionClaim": True},
             {"type": "text", "text": "后文"},
         ],
     }])
 
-    assert chat_snapshot.remove_media_slot("thread", "bot", "slot-1")
+    assert chat_snapshot.mark_media_slot_failed(
+        "thread", "bot", "slot-1", stage="prompt_only", error="试跑：只生成提示词")
     assert chat_snapshot.load("thread") == [{
         "id": "bot", "role": "assistant", "text": "前文后文",
-        "parts": [{"type": "text", "text": "前文后文"}],
+        "parts": [
+            {"type": "text", "text": "前文"},
+            {"type": "media-slot", "slotId": "slot-1", "status": "failed",
+             "kind": "video", "error": "[prompt_only] 试跑：只生成提示词"},
+            {"type": "text", "text": "后文"},
+        ],
     }]
-    assert not chat_snapshot.remove_media_slot("thread", "bot", "slot-1")
+    # 认领已释放 ⇒ 试跑之后同一槽仍可被真提交认领（否则同槽永远出不了图）
+    assert chat_snapshot.claim_media_slot_submission("thread", "bot", "slot-1")
+
+
+def test_失败上报带重试快照时落进槽位(monkeypatch, tmp_path):
+    """2026-11-23 用户实锤：失败上报先于前端防抖快照落盘 ⇒ 槽上没有 retryArgs，
+    刷新后「编辑提示词」消失、「重新生成」点了没反应。失败请求带快照时必须一并写入。"""
+    from app.services import repo_meta
+    monkeypatch.setattr(chat_snapshot, "SNAP_DIR", tmp_path)
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: "")
+    chat_snapshot.save("thread", [{
+        "id": "bot", "role": "assistant", "text": "正文",
+        "parts": [{"type": "media-slot", "slotId": "s1", "status": "pending"}],
+    }])
+
+    assert chat_snapshot.mark_media_slot_failed(
+        "thread", "bot", "s1", stage="prompt_only", error="试跑",
+        retry_args={"prompt": "原始P", "finalPrompt": "成稿P"},
+    )
+
+    part = chat_snapshot.load("thread")[0]["parts"][0]
+    assert part["status"] == "failed"
+    assert part["error"] == "[prompt_only] 试跑"
+    assert part["retryArgs"] == {"prompt": "原始P", "finalPrompt": "成稿P"}
+    # 服务端已有快照时，后续没带快照的失败不得把它抹掉
+    assert chat_snapshot.mark_media_slot_failed(
+        "thread", "bot", "s1", stage="submit", error="提交失败")
+    assert chat_snapshot.load("thread")[0]["parts"][0]["retryArgs"] == {
+        "prompt": "原始P", "finalPrompt": "成稿P",
+    }
+
+
+def test_失败标记不登记不存在的槽(monkeypatch, tmp_path):
+    """布局属主是前端：服务端没有这条槽时只回报 False，不得尾插一条新槽。"""
+    from app.services import repo_meta
+    monkeypatch.setattr(chat_snapshot, "SNAP_DIR", tmp_path)
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: "")
+    chat_snapshot.save("thread", [{
+        "id": "bot", "role": "assistant", "text": "正文",
+        "parts": [{"type": "text", "text": "正文"}],
+    }])
+    assert not chat_snapshot.mark_media_slot_failed(
+        "thread", "bot", "slot-x", stage="compile", error="编译失败")
+    assert chat_snapshot.load("thread")[0]["parts"] == [{"type": "text", "text": "正文"}]
+
+
+def test_存档普查留痕客户端与服务端槽位(monkeypatch, tmp_path):
+    """第 137 刀观测缝：必须能分清「客户端少交槽」与「服务端合并弄丢槽」。"""
+    from app.services import repo_meta, run_trace
+    monkeypatch.setattr(chat_snapshot, "SNAP_DIR", tmp_path)
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: "")
+    chat_snapshot._REVISIONS.clear()
+    traced: list = []
+    monkeypatch.setattr(run_trace, "emit",
+                        lambda ctx, event, **d: traced.append((event, d)))
+    chat_snapshot.save("thread", [{
+        "id": "bot", "role": "assistant", "text": "正文",
+        "parts": [{"type": "media-slot", "slotId": "s1", "status": "pending"}],
+    }])
+    client = [{
+        "id": "bot", "role": "assistant", "text": "正文",
+        "parts": [
+            {"type": "media-slot", "slotId": "s1", "status": "failed"},
+            {"type": "media-slot", "slotId": "s2", "status": "failed"},
+        ],
+    }]
+    assert chat_snapshot.save_if_newer("thread", client, revision=1)
+    assert not chat_snapshot.save_if_newer("thread", client, revision=1)
+
+    saves = [d for ev, d in traced if ev == "chat_snapshot.save"]
+    assert len(saves) == 2
+    assert saves[0]["outcome"] == "accepted" and saves[0]["revision"] == 1
+    assert saves[0]["client_slots"] == {"bot": ["s1:failed", "s2:failed"]}
+    assert saves[0]["server_slots"] == {"bot": ["s1:pending"]}
+    assert saves[0]["merged_slots"] == {"bot": ["s1:failed", "s2:failed"]}
+    assert saves[1]["outcome"] == "stale_revision" and saves[1]["previous"] == 1
+    assert saves[1]["client_slots"] == {"bot": ["s1:failed", "s2:failed"]}
 
 
 def test_append_helpers_preserve_existing_behavior(monkeypatch, tmp_path):

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 默认禁明文，只对本机回环（内嵌后端的唯一监听地址）放行 HTTP。
+     与 spike/android-spike 的同名配置同口径（F/11 §3.12「明文只回环」、
+     verify-apk-security.sh「仅一处域级放行」）；该配置只约束 Java/WebView
+     网络栈，不约束 Python socket。联机同库远程传输合同＝Tailscale Serve
+     （https），LAN 直连 http 不放行（2026-11-29 R2 审计把真机工程对齐此合同
+     ——此前 manifest 一直是 usesCleartextTraffic="true" 全放开）。
+     🔴 需真机回归：回环加载/探活、Tailscale https、LAN 直连 http 应失败并给出可读原因。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

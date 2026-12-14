@@ -11,6 +11,7 @@ import re
 import time
 from typing import Any
 from app.services import run_trace
+from app.services import output_lang
 from app.services import llm as _llm
 from app.services.agent_support import (  # noqa: F401  跨簇底座
     _proxy_kw,
@@ -380,11 +381,21 @@ def _profile_llm_fallback(
             [{"role": "system", "content": guarded}, {"role": "user", "content": user}],
             on_delta=_on_delta, temperature=0.4, retries=2, **_proxy_kw(ctx),
             provider_profile=ctx.get("provider_profile") or "openai_compatible",
+            # 成本观测（第 150 刀审计）：此前只落 strategy/耗时，不落 usage ⇒
+            # 逐镜 fallback 的 token 成本无法归因（真机一轮 13 次）。
+            on_usage=lambda stats: run_trace.emit(
+                ctx, "model.usage", agent="illustration_fallback",
+                model=str(ctx.get("chat_model") or ""), usage=stats,
+            ),
         )
 
     diagnostics: dict[str, object] = {}
     started_at = time.monotonic()
     try:
+        scene_spec = {
+            **scene_spec,
+            "output_lang": output_lang.ctx_output_lang(ctx),
+        }
         compiled = image_prompt_profiles.generate(
             profile, scene_spec, _generate, diagnostics,
             # ⚠ 2026-10-20 回退：曾在此传 allow_repair=False 省掉一次 LLM 往返（实测 93.5s→约58s），

@@ -27,7 +27,7 @@ describe("assistant recipe solidify card", () => {
     );
 
     expect(html).toContain("已生成套装文档");
-    expect(html).toContain("把这次流程固化为预设《套装文档流程》？");
+    expect(html).toContain("把这次做法保存为新 skill《套装文档流程》？");
     expect(html).toContain("保留");
     expect(html).toContain("不保留");
     expect(html).not.toContain("[[recipe:");
@@ -41,7 +41,7 @@ describe("assistant recipe solidify card", () => {
       />,
     );
 
-    expect(html).not.toContain("固化为预设");
+    expect(html).not.toContain("保存为新 skill");
     expect(html).not.toContain("不保留");
   });
 });

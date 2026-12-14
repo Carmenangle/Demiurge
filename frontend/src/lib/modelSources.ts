@@ -15,7 +15,9 @@ export function newChatModel(source: ChatModelSource): ChatModel {
     apiKey: "",
     baseUrl: "",
     modelName: "",
-    proxyMode: "on",
+    // 默认「继承全局」（2026-11-29 定案）：探测到可用代理就走代理，探测不到就直连。
+    // 旧默认 "on" 是"用户显式强制"，代理关掉后会照样往死地址上送，导致请求挂死。
+    proxyMode: "inherit",
     providerProfile: "openai_compatible",
   };
   if (source === "api") return { ...base, modelName: "新模型" };

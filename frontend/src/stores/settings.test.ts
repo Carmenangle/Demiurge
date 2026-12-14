@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   activeChatModel, activeVlmChat, addEmbedPreset, addVlmPreset, chatBgRenderOpacity, chatModelSource,
   DEFAULT_LIQUID_GLASS, exportSettings, importSettings, liquidGlassSceneSource, loadPersistedSettings,
-  modelDisplayName, normalizeContextBudgets, normalizeLiquidGlass, normalizeTheme, OLLAMA_DEFAULT_BASE_URL,
+  modelDisplayName, normalizeChatModelCatalog, normalizeContextBudgets, normalizeLiquidGlass, normalizeLoraStack,
+  normalizeStyleLoraGroups, normalizeTheme, normalizeGenLang, normalizeUiLang, OLLAMA_DEFAULT_BASE_URL,
   remoteModelSource, removeVlmPreset, renameVlmPreset, resolvedEmbedModel, resolveTheme,
   selectEmbedPreset, selectVlmPreset, stripSecrets, withEmbedPatch, withVlmPatch,
 } from "./settings";
@@ -220,7 +221,47 @@ describe("liquid glass standalone theme settings", () => {
     const settings = importSettings(JSON.stringify({ theme: "liquid-glass" }));
     expect(settings.theme).toBe("liquid-glass");
     expect(settings.liquidGlass.glassWindow).toBe(true);
-    expect(settings.liquidGlass.ropeForm).toBe("icon");
+    expect(settings.liquidGlass.ropeForm).toBe("mascot");
+  });
+
+  it("旧「徽记」拉绳迁移到吉祥物，光球档保留", () => {
+    expect(normalizeLiquidGlass({ ropeForm: "icon" }).ropeForm).toBe("mascot");
+    expect(normalizeLiquidGlass({ ropeForm: "orb" }).ropeForm).toBe("orb");
+  });
+});
+
+describe("翻译设置（2026-11-25）", () => {
+  it("缺字段回默认；非法服务回落百度，google 保留", () => {
+    const defaults = importSettings("{}");
+    expect(defaults.translateProvider).toBe("baidu");
+    expect(defaults.translateSource).toBe("auto");
+    expect(defaults.translateTarget).toBe("zh");
+    expect(importSettings(JSON.stringify({ translateProvider: "deepl" })).translateProvider)
+      .toBe("baidu");
+    expect(importSettings(JSON.stringify({ translateProvider: "google" })).translateProvider)
+      .toBe("google");
+  });
+});
+
+describe("风格 LoRA 组库（2026-11-25）", () => {
+  it("栈清洗：丢空名、同名去重、权重收敛、停用保留", () => {
+    expect(normalizeLoraStack([
+      { name: " a ", weight: 0.444 },
+      { name: "a", weight: 1 },
+      { name: "", weight: 0.5 },
+      { name: "b", weight: 9, enabled: false },
+    ])).toEqual([
+      { name: "a", weight: 0.44 },
+      { name: "b", weight: 2, enabled: false },
+    ]);
+  });
+
+  it("组清洗：空名/空成员的组丢弃，保留组的 id/name/成员", () => {
+    expect(normalizeStyleLoraGroups([
+      { id: "g1", name: " 手绘 ", loras: [{ name: "a", weight: 1 }] },
+      { id: "g2", name: "", loras: [{ name: "b", weight: 1 }] },
+      { id: "g3", name: "空组", loras: [] },
+    ])).toEqual([{ id: "g1", name: "手绘", loras: [{ name: "a", weight: 1 }] }]);
   });
 });
 
@@ -475,6 +516,14 @@ describe("localStorage 密钥剥离", () => {
     pixivRefreshToken: "px_x",
     danbooruLogin: "dan_login",
     danbooruApiKey: "dan_key",
+    translateProvider: "google",
+    baiduTranslateAppId: "baidu_app",
+    baiduTranslateKey: "baidu_key",
+    googleTranslateKey: "google_key",
+    baiduCloudApiKey: "legacy_cloud_api",
+    baiduCloudSecretKey: "legacy_cloud_secret",
+    translateSource: "en",
+    translateTarget: "zh",
     workflowDir: "D:/wf",
     outputDir: "D:/out",
   } as unknown as Settings;
@@ -495,6 +544,10 @@ describe("localStorage 密钥剥离", () => {
     expect(out.pixivRefreshToken).toBe("");
     expect(out.danbooruLogin).toBe("");
     expect(out.danbooruApiKey).toBe("");
+    // 翻译密钥同样只落后端设置档；AppID 不是密钥，保留
+    expect(out.baiduTranslateKey).toBe("");
+    expect(out.googleTranslateKey).toBe("");
+    expect(out.baiduTranslateAppId).toBe("baidu_app");
     // 非敏感字段逐字保留
     expect(out.workflowDir).toBe("D:/wf");
     expect(out.outputDir).toBe("D:/out");
@@ -531,6 +584,8 @@ describe("localStorage 密钥剥离", () => {
     const onDisk = JSON.parse(storage.getItem("demiurge_settings") || "{}");
     expect(onDisk.hfToken).toBe("");
     expect(onDisk.chatModels[0].apiKey).toBe("");
+    expect(onDisk).not.toHaveProperty("baiduCloudApiKey");
+    expect(onDisk).not.toHaveProperty("baiduCloudSecretKey");
     expect(onDisk.workflowDir).toBe("D:/wf");
   });
 });
@@ -590,5 +645,136 @@ describe("VLM / Embedding 模型存档", () => {
     expect(resolvedEmbedModel(s).proxyUrl).toBe(""); // 回环直连
     s = selectEmbedPreset(s, s.embedPresets![0].id);
     expect(resolvedEmbedModel(s).modelName).toBe("em-a");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 界面语言（2026-11-29）：uiLang 单一属主在 store；非法值回退 zh；persist 往返保留。
+// 真实失败路径：字典语言值写坏（如手改 localStorage）⇒ 启动即拿到非法语言，
+// lib/i18n 查不到字典也不会崩（回退中文），但设置页选择器会失去选中态。
+// ---------------------------------------------------------------------------
+describe("界面语言 uiLang", () => {
+  it("normalizeUiLang：四语合法、非法/缺失回退 zh", () => {
+    expect(normalizeUiLang("zh")).toBe("zh");
+    expect(normalizeUiLang("en")).toBe("en");
+    expect(normalizeUiLang("ja")).toBe("ja");
+    expect(normalizeUiLang("ko")).toBe("ko");
+    expect(normalizeUiLang("fr")).toBe("zh");
+    expect(normalizeUiLang("")).toBe("zh");
+    expect(normalizeUiLang(undefined)).toBe("zh");
+    expect(normalizeUiLang(null)).toBe("zh");
+    expect(normalizeUiLang(42)).toBe("zh");
+  });
+
+  it("importSettings（migrate）保留合法 uiLang、修正非法值", () => {
+    const good = importSettings(JSON.stringify({ uiLang: "ja" }));
+    expect(good.uiLang).toBe("ja");
+    const bad = importSettings(JSON.stringify({ uiLang: "xx" }));
+    expect(bad.uiLang).toBe("zh");
+    const missing = importSettings(JSON.stringify({}));
+    expect(missing.uiLang).toBe("zh");
+  });
+
+  it("persist/loadPersistedSettings 往返保留 uiLang（非密钥字段不剥离）", () => {
+    class MemoryStorage implements Storage {
+      private map = new Map<string, string>();
+      get length() { return this.map.size; }
+      clear() { this.map.clear(); }
+      getItem(k: string) { return this.map.get(k) ?? null; }
+      key(i: number) { return [...this.map.keys()][i] ?? null; }
+      removeItem(k: string) { this.map.delete(k); }
+      setItem(k: string, v: string) { this.map.set(k, String(v)); }
+    }
+    const storage = new MemoryStorage();
+    const s = importSettings(JSON.stringify({ uiLang: "ko" }));
+    storage.setItem("demiurge_settings", JSON.stringify(stripSecrets(s)));
+    expect(loadPersistedSettings(storage).uiLang).toBe("ko");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 生成语言 genLang（2026-11-29）：follow=跟随界面语言；非法回退 follow。
+// 生成工件（视频提示词/分镜/正文指令/智能体回答）输出语言；图像成稿固定英文交付。
+// ---------------------------------------------------------------------------
+describe("生成语言 genLang", () => {
+  it("normalizeGenLang：follow 与四语合法、非法回退 follow", () => {
+    expect(normalizeGenLang("follow")).toBe("follow");
+    expect(normalizeGenLang("zh")).toBe("zh");
+    expect(normalizeGenLang("en")).toBe("en");
+    expect(normalizeGenLang("ja")).toBe("ja");
+    expect(normalizeGenLang("ko")).toBe("ko");
+    expect(normalizeGenLang("fr")).toBe("follow");
+    expect(normalizeGenLang(undefined)).toBe("follow");
+    expect(normalizeGenLang(null)).toBe("follow");
+    expect(normalizeGenLang(42)).toBe("follow");
+  });
+
+  it("importSettings（migrate）保留合法 genLang、修正非法值、缺省 follow", () => {
+    expect(importSettings(JSON.stringify({ genLang: "ja" })).genLang).toBe("ja");
+    expect(importSettings(JSON.stringify({ genLang: "xx" })).genLang).toBe("follow");
+    expect(importSettings(JSON.stringify({})).genLang).toBe("follow");
+  });
+
+  it("persist/loadPersistedSettings 往返保留 genLang", () => {
+    class MemoryStorage implements Storage {
+      private map = new Map<string, string>();
+      get length() { return this.map.size; }
+      clear() { this.map.clear(); }
+      getItem(k: string) { return this.map.get(k) ?? null; }
+      key(i: number) { return [...this.map.keys()][i] ?? null; }
+      removeItem(k: string) { this.map.delete(k); }
+      setItem(k: string, v: string) { this.map.set(k, String(v)); }
+    }
+    const storage = new MemoryStorage();
+    const s = importSettings(JSON.stringify({ genLang: "en" }));
+    storage.setItem("demiurge_settings", JSON.stringify(stripSecrets(s)));
+    expect(loadPersistedSettings(storage).genLang).toBe("en");
+  });
+});
+
+// 卡内模型目录（2026-11-29 用户定案 A）：一张卡 = 一个渠道，卡内可挂多个模型。
+// 🔴 不变量：`modelName` 必须是"当前选中的那个"，与目录始终一致——对话链只读 modelName。
+describe("normalizeChatModelCatalog（卡内模型目录）", () => {
+  const base = { apiKey: "k", baseUrl: "http://127.0.0.1:18326/v1", modelName: "buddy:deepseek-v4.1-flash" };
+
+  it("旧卡（无 models）把 modelName 收成单项目录", () => {
+    const out = normalizeChatModelCatalog({ ...base });
+    expect(out.models).toEqual([{ id: "buddy:deepseek-v4.1-flash" }]);
+    expect(out.modelName).toBe("buddy:deepseek-v4.1-flash");
+  });
+
+  it("目录里没有当前模型时补进去，而不是丢掉用户正在用的模型", () => {
+    const out = normalizeChatModelCatalog({
+      ...base, models: [{ id: "hy4flash-free" }, { id: "glm-5.4" }],
+    });
+    expect(out.models?.map((m) => m.id)).toEqual(["hy4flash-free", "glm-5.4", "buddy:deepseek-v4.1-flash"]);
+    expect(out.modelName).toBe("buddy:deepseek-v4.1-flash");
+  });
+
+  it("modelName 为空而目录非空时选第一个（否则卡上有模型却不能用）", () => {
+    const out = normalizeChatModelCatalog({
+      ...base, modelName: "", models: [{ id: "a" }, { id: "b" }],
+    });
+    expect(out.modelName).toBe("a");
+  });
+
+  it("目录去重且剔除空 id", () => {
+    const out = normalizeChatModelCatalog({
+      ...base, modelName: "a", models: [{ id: "a" }, { id: "a" }, { id: "  " }, { id: "b" }],
+    });
+    expect(out.models?.map((m) => m.id)).toEqual(["a", "b"]);
+  });
+
+  it("保留 label 且幂等（跑两遍结果一致）", () => {
+    const once = normalizeChatModelCatalog({ ...base, modelName: "a", models: [{ id: "a", label: "A 模型" }] });
+    const twice = normalizeChatModelCatalog(once);
+    expect(once.models).toEqual([{ id: "a", label: "A 模型" }]);
+    expect(twice).toEqual(once);
+  });
+
+  it("完全没有模型时目录为空、modelName 为空（不编一个）", () => {
+    const out = normalizeChatModelCatalog({ apiKey: "", baseUrl: "", modelName: "" });
+    expect(out.models).toEqual([]);
+    expect(out.modelName).toBe("");
   });
 });

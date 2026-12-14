@@ -208,6 +208,48 @@ def test_delete_doc_moves_to_trash(db, fake_store):
     assert [i["id"] for i in asset_store.list_assets(["r1"], deleted=True)] == [doc_id]
 
 
+def test_delete_doc_remove_file只删作品根内媒体文件(db, fake_store, tmp_path, monkeypatch):
+    """审计 P2-1 收口回归（2026-11-18）：remove_file 不得构成任意文件删除原语——
+    只删「配置作品根之下 + 媒体扩展名」的文件；根外文件与非媒体文件条目照删、文件必须还在。"""
+    from PIL import Image
+
+    from app.services import repo_meta, thumbnail_store
+    works = tmp_path / "works"
+    (works / "r1" / "pictures").mkdir(parents=True)
+    inside = works / "r1" / "pictures" / "a.png"
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(inside, format="PNG")
+    outside = tmp_path / "outside.png"
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(outside, format="PNG")
+    inside_txt = works / "r1" / "pictures" / "note.txt"
+    inside_txt.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: str(works))
+    monkeypatch.setattr(thumbnail_store, "remove_thumb", lambda p: None)
+
+    def _gen(url: str) -> str:
+        rag_store.index_generation("r1", None, prompt="p", image_url=url)
+        return rag_store.generation_doc_id("r1", url)
+
+    # 作品根内的媒体文件 ⇒ 删
+    assert rag_store.delete_doc(_gen(f"local-view?path={inside}"), "r1", None,
+                                remove_file=True) is True
+    assert not inside.exists()
+    # 作品根外的文件 ⇒ 条目删了、文件必须还在（旧版会被 unlink）
+    assert rag_store.delete_doc(_gen(f"local-view?path={outside}"), "r1", None,
+                                remove_file=True) is True
+    assert outside.exists()
+    # 根内但非媒体扩展名 ⇒ 不删
+    assert rag_store.delete_doc(_gen(f"local-view?path={inside_txt}"), "r1", None,
+                                remove_file=True) is True
+    assert inside_txt.exists()
+    # 未配置作品根 ⇒ 一律不删（宁留孤儿，不动归属不明的文件）
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: "")
+    keep = works / "r1" / "pictures" / "b.png"
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(keep, format="PNG")
+    assert rag_store.delete_doc(_gen(f"local-view?path={keep}"), "r1", None,
+                                remove_file=True) is True
+    assert keep.exists()
+
+
 def test_set_doc_tags_and_description_sync_main_table(db, fake_store):
     url = "/api/local-view?path=/tmp/z.png"
     rag_store.index_generation("r1", None, prompt="p", image_url=url)
@@ -497,6 +539,40 @@ def test_move_to_other_group_is_one_step_and_unknown_ids_ignored(db):
     assert [i["id"] for i in asset_store.list_assets(["r1"], ungrouped=True)] == ["a1"]
 
 
+def test_attach_group_paths_group_first_then_repo_fallback(db):
+    """首页来源标签合同（2026-11-18）：归组资产给 group_id + 根→叶组名路径，
+    未归组/孤儿组引用不动（前端回落仓库·作品标签）。"""
+    asset_store.upsert_asset(_mk("a1", "r1", 1000))
+    asset_store.upsert_asset(_mk("a2", "r2", 2000))
+    asset_store.upsert_asset(_mk("a3", "r1", 3000))
+    asset_store.upsert_asset(_mk("a4", "r1", 4000))
+    # 两级组：炼丹素材 > 厚涂精致
+    asset_store.insert_group("grp-parent", "炼丹素材", 1)
+    asset_store.insert_group("grp-child", "厚涂精致", 2, parent_id="grp-parent")
+    asset_store.move_assets(["a1"], "grp-child")
+    asset_store.move_assets(["a2"], "grp-parent")
+    # 孤儿组引用（组已删，历史脏数据）：直接落一条 membership
+    conn = app_db.get_connection()
+    try:
+        with conn:
+            conn.execute("insert into asset_group_items (asset_id, group_id, added_at) values (?,?,?)",
+                         ("a3", "grp-gone", 1))
+    finally:
+        conn.close()
+
+    items = asset_store.list_assets(["r1", "r2"])
+    asset_store.attach_group_paths(items)
+    by_id = {it["id"]: it for it in items}
+    assert by_id["a1"]["group_id"] == "grp-child"
+    assert by_id["a1"]["group_path"] == ["炼丹素材", "厚涂精致"]  # 根→叶
+    assert by_id["a2"]["group_path"] == ["炼丹素材"]
+    # 未归组与孤儿组引用：不附加组键（前端回落仓库·作品标签）
+    assert "group_id" not in by_id["a3"] and "group_path" not in by_id["a3"]
+    assert "group_id" not in by_id["a4"] and "group_path" not in by_id["a4"]
+    # 就地修改不改变既有键（list_assets 形状合同不受影响）
+    assert set(by_id["a1"].keys()) >= {"id", "repo_id", "image_url", "created_at"}
+
+
 def test_folder_summaries_count_ungrouped_and_latest_cover(db):
     asset_store.upsert_asset(_mk("a1", "r1", 1000, thumb_url="thumb://a1"))
     asset_store.upsert_asset(_mk("a2", "r1", 2000, thumb_url="thumb://a2"))
@@ -533,6 +609,29 @@ def test_group_list_counts_and_delete_releases_members(db):
     assert asset_store.list_groups() == []
     # 图本身还在，且回到仓库文件夹
     assert asset_store.count_assets(["r1"], deleted=False, ungrouped=True) == 2
+
+
+def test_group_list_repo_ids_prefers_earliest_member_repo(db):
+    """组摘要带成员仓库（去重、按组内最早成员排序、只算未软删）。
+
+    2026-11-20 用户报障：组的图在「原创」，重拖却按最近使用存进别的仓库，按文件夹
+    去重扫不到原仓库那份 ⇒ 组内同名两份。导入选组要靠 repo_ids 存回组已有图所在仓库。
+    """
+    asset_store.insert_group("grp-1", "厚涂精致", 1)
+    asset_store.upsert_asset(_mk("old1", "r_orig", 1000))
+    asset_store.upsert_asset(_mk("old2", "r_orig", 1500))
+    asset_store.upsert_asset(_mk("new1", "r_other", 2000))
+    asset_store.move_assets(["old1", "old2", "new1"], "grp-1")
+    assert asset_store.list_groups()[0]["repo_ids"] == ["r_orig", "r_other"]
+
+    # 回收站成员不算：软删跨仓库那份后只剩原仓库
+    asset_store.soft_delete("new1")
+    assert asset_store.list_groups()[0]["repo_ids"] == ["r_orig"]
+
+    # 空组 ⇒ 空列表（前端据此回退最近使用仓库）
+    asset_store.insert_group("grp-empty", "空组", 2)
+    by_id = {g["id"]: g for g in asset_store.list_groups()}
+    assert by_id["grp-empty"]["repo_ids"] == []
 
 
 def test_nested_groups_persist_parent_and_delete_reparents_children(db):
@@ -584,6 +683,37 @@ def test_group_names_unique_per_sibling_only(db):
         asset_library.rename_group(child_a, "收藏")           # 兄弟层已有同名
 
 
+def test_create_group_same_name_repo_auto_home(db, monkeypatch):
+    """顶层组名与仓库同名 ⇒ 自动挂到该仓库（同名融合）；显式 repo_id/子组不受影响。
+
+    2026-12-01 用户定案：资产库里创建同名组应和仓库同级融合显示，
+    但组仍不进对话仓库选择器（那只列 repos.json 的真实仓库）。
+    """
+    from app.services import asset_library, repo_meta
+
+    monkeypatch.setattr(repo_meta, "load_user_state", lambda: {
+        "repos": [
+            {"id": "repo-anima", "name": "Anima"},
+            {"id": "repo-other", "name": "别的作品"},
+        ]})
+
+    # 同名 ⇒ 自动归属该仓库
+    g = asset_library.create_group("Anima")["group"]
+    assert g["repo_id"] == "repo-anima"
+
+    # 显式归属优先，不被同名覆盖
+    g2 = asset_library.create_group("Anima", repo_id="repo-other")["group"]
+    assert g2["repo_id"] == "repo-other"
+
+    # 不同名 ⇒ 仍落根目录
+    g3 = asset_library.create_group("随便建的组")["group"]
+    assert g3["repo_id"] == ""
+
+    # 子组忽略同名匹配，继承父组归属
+    child = asset_library.create_group("Anima", parent_id=g["id"])["group"]
+    assert child["parent_id"] == g["id"] and child["repo_id"] == "repo-anima"
+
+
 def test_group_scope_maintenance_targets_subtree(db):
     """维护批处理的作用区间：当前组 + 全部子组；不叠仓库范围（组可跨仓库）。"""
     from app.services import vlm_batch
@@ -633,6 +763,82 @@ def test_db_migration_adds_group_parent_id(tmp_path, monkeypatch):
         conn.close()
     assert "parent_id" in columns
     assert old == ("",)
+
+
+def test_db_migration_adds_group_repo_id(tmp_path, monkeypatch):
+    """老库（asset_groups 有 parent_id、没有 repo_id）升级补列——加列不升档。
+
+    2026-11-25：组的归属仓库用于「挂在某仓库视图下显示」；存量组一律回空串（根目录），
+    不能让老组因为缺列消失。
+    """
+    import sqlite3
+
+    from app import db as dbmod
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """create table asset_groups (
+               id text primary key,
+               name text not null,
+               parent_id text not null default '',
+               created_at integer not null default 0)""")
+    conn.execute("insert into asset_groups (id, name) values ('grp-old', '旧组')")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(dbmod, "DB_PATH", path)
+    dbmod._wal_ready = False
+    dbmod.init_db()
+    conn = sqlite3.connect(path)
+    try:
+        columns = {r[1] for r in conn.execute("pragma table_info(asset_groups)")}
+        old = conn.execute(
+            "select repo_id from asset_groups where id='grp-old'").fetchone()
+    finally:
+        conn.close()
+    assert "repo_id" in columns
+    assert old == ("",)
+
+
+def test_route_asset_groups_home_repo_scoping(db):
+    """组挂仓库（2026-11-25）：同名按归属分区、子组继承父组归属、rename 只看同归属。"""
+    from fastapi import HTTPException
+
+    from app.routers import rag as rag_router
+
+    scoped = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+        name="素材", repo_id="repo-a"))
+    other = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+        name="素材", repo_id="other"))
+    root = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(name="素材"))
+    assert scoped["group"]["repo_id"] == "repo-a"
+    assert other["group"]["repo_id"] == "other"
+    assert root["group"]["repo_id"] == ""
+    # 同归属仓库下同名仍拒
+    with pytest.raises(HTTPException) as ei:
+        rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+            name="素材", repo_id="repo-a"))
+    assert ei.value.status_code == 400
+    # 子组一律继承父组归属：即使入参给了别的仓库也不生效（避免一棵子树跨仓库显示）
+    child = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+        name="子组", parent_id=scoped["group"]["id"], repo_id="other"))
+    assert child["group"]["repo_id"] == "repo-a"
+    listed = {g["id"]: g for g in rag_router.asset_groups()["items"]}
+    assert listed[child["group"]["id"]]["repo_id"] == "repo-a"
+    # rename 的同名判定只看同归属：other 下的组改名成「素材」撞自己 → 先建「素材2」再改名
+    spare = rag_router.create_asset_group(rag_router.AssetGroupNameRequest(
+        name="素材2", repo_id="other"))
+    with pytest.raises(HTTPException) as ei:
+        rag_router.rename_asset_group(rag_router.AssetGroupNameRequest(
+            group_id=spare["group"]["id"], name="素材"))
+    assert ei.value.status_code == 400
+    # 根目录组改回「素材」不撞 repo-a/other 的同名组（先改成别的名字再改回来）
+    rag_router.rename_asset_group(rag_router.AssetGroupNameRequest(
+        group_id=root["group"]["id"], name="根素材"))
+    renamed = rag_router.rename_asset_group(rag_router.AssetGroupNameRequest(
+        group_id=root["group"]["id"], name="素材"))
+    assert renamed["ok"] is True
 
 
 def test_purge_and_clear_trash_clean_group_members(db):
@@ -717,3 +923,110 @@ def test_route_generations_and_search_respect_group_scope(db):
     res = rag_router.search_assets(rag_router.SearchAssetsRequest(
         repo_ids=["r1"], tags=["solo"], limit=0, ungrouped=True))
     assert [i["id"] for i in res["items"]] == ["a2"]
+
+
+def test_ids_tagged_with_same_model_only(db, fake_store):
+    """批量打标预检：只有「同 model 快照」才算已打过标；不同方式＝新快照版，不拦。
+
+    空 model 查询无法与历史快照可靠对齐 ⇒ 宁可多打一版也不误跳过（返回空）。
+    """
+    url = "/api/local-view?path=/tmp/preflight.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=url)
+    doc_id = rag_store.generation_doc_id("r1", url)
+    other_url = "/api/local-view?path=/tmp/preflight2.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=other_url)
+    other_id = rag_store.generation_doc_id("r1", other_url)
+
+    rag_store.add_tag_snapshot(doc_id, "r1", None, ["a"], model="wd-swinv2-v3", label="WD14")
+    rag_store.add_tag_snapshot(other_id, "r1", None, ["b"], model="pixai-tagger-v1", label="PixAI")
+
+    assert asset_store.ids_tagged_with([doc_id, other_id], "wd-swinv2-v3") == [doc_id]
+    assert asset_store.ids_tagged_with([doc_id, other_id], "pixai-tagger-v1") == [other_id]
+    # 不同方式（如 gbc/vlm）不在列 ⇒ 前端不弹窗，重打直接再存一版
+    assert asset_store.ids_tagged_with([doc_id, other_id], "gbc") == []
+    # 空 model / 空 ids：不误跳过
+    assert asset_store.ids_tagged_with([doc_id], "") == []
+    assert asset_store.ids_tagged_with([], "wd-swinv2-v3") == []
+
+
+def test_route_tag_preflight_maps_ids_and_model(db, fake_store):
+    from app.routers import rag as rag_router
+
+    url = "/api/local-view?path=/tmp/pf3.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=url)
+    doc_id = rag_store.generation_doc_id("r1", url)
+    rag_store.add_tag_snapshot(doc_id, "r1", None, ["a"], model="gbc")
+
+    out = rag_router.tag_preflight(rag_router.TagPreflightRequest(
+        ids=[doc_id, "gen-missing"], model="gbc"))
+    assert out == {"tagged": [doc_id], "asked": 2}
+
+
+def test_ids_tagged_with_分片越过IN参数上限(db, fake_store, monkeypatch):
+    """2026-11-18 分片回归：ids 数超过片长也全量命中——旧版单条 IN 超 SQLite 变量
+    上限（整批预检/回收站全清可达上万条）直接 too many SQL variables。"""
+    from fastapi import HTTPException
+
+    from app.routers import rag as rag_router
+    monkeypatch.setattr(asset_store, "_CHUNK", 3)   # 逼出分片路径（小片长即可，不必造千行）
+    ids: list[str] = []
+    for i in range(8):
+        u = f"/api/local-view?path=/tmp/chunk{i}.png"
+        rag_store.index_generation("r1", None, prompt=f"p{i}", image_url=u)
+        ids.append(rag_store.generation_doc_id("r1", u))
+        rag_store.add_tag_snapshot(ids[-1], "r1", None, ["t"], model="wd14")
+    assert asset_store.ids_tagged_with(list(reversed(ids)), "wd14") == list(reversed(ids))
+
+    # 端点上限：>5000 直接 400（放大 IN 面的请求进不来）
+    with pytest.raises(HTTPException) as exc:
+        rag_router.tag_preflight(rag_router.TagPreflightRequest(
+            ids=["x"] * 5001, model="wd14"))
+    assert exc.value.status_code == 400
+
+
+def test_add_tag_snapshot_keep_active_preserves_current(db, fake_store):
+    """「新建快照并存」：keep_active=True 时新版只入库、当前版保持生效（tags 不被顶掉）；
+    首次打标（无当前版）时新版照常成为当前——否则标签会落空。"""
+    url = "/api/local-view?path=/tmp/ka.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=url)
+    doc_id = rag_store.generation_doc_id("r1", url)
+
+    s1 = rag_store.add_tag_snapshot(doc_id, "r1", None, ["old", "tags"], model="qwen3vl")
+    assert s1
+    s2 = rag_store.add_tag_snapshot(doc_id, "r1", None, ["new", "gem", "tags"],
+                                    model="gemma4", keep_active=True)
+    assert s2
+    state = rag_store.list_tag_snapshots(doc_id, "r1", None)
+    assert len(state["snapshots"]) == 2 and state["active"] == s1["id"]
+    # 当前版标签仍是旧版（并存 ≠ 顶掉）
+    assert set(asset_store.list_assets(["r1"])[0]["tags"]) == {"old", "tags"}
+    # 切到新版后才是新标签
+    rag_store.set_active_tag_snapshot(doc_id, "r1", None, s2["id"])
+    assert set(asset_store.list_assets(["r1"])[0]["tags"]) == {"new", "gem", "tags"}
+
+    # 首次打标（无当前版）：keep_active=True 也要激活，否则标签落空
+    url2 = "/api/local-view?path=/tmp/ka2.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=url2)
+    doc2 = rag_store.generation_doc_id("r1", url2)
+    s3 = rag_store.add_tag_snapshot(doc2, "r1", None, ["first"], model="m", keep_active=True)
+    assert rag_store.list_tag_snapshots(doc2, "r1", None)["active"] == s3["id"]
+    assert set(asset_store.list_assets(["r1"])[0]["tags"]) == {"first"}
+
+
+def test_sync_active_snapshot_tags_edits_persist_across_switch(db, fake_store):
+    """手工编辑标签必须写进当前版快照：否则切走再切回，删除被旧快照顶回来（2026-11-18 实测）。"""
+    url = "/api/local-view?path=/tmp/edittag.png"
+    rag_store.index_generation("r1", None, prompt="p", image_url=url)
+    doc_id = rag_store.generation_doc_id("r1", url)
+    s1 = rag_store.add_tag_snapshot(doc_id, "r1", None, ["keep", "drop-me"], model="m1")
+    s2 = rag_store.add_tag_snapshot(doc_id, "r1", None, ["other"], model="m2")
+    rag_store.set_active_tag_snapshot(doc_id, "r1", None, s1["id"])   # 用户切回 v1 后编辑
+
+    assert rag_store.sync_active_snapshot_tags(doc_id, "r1", None, ["keep", "added"]) is True
+    # 当前版（s1）的标签已被编辑；切到 v2 再切回 v1，编辑仍在
+    rag_store.set_active_tag_snapshot(doc_id, "r1", None, s2["id"])
+    rag_store.set_active_tag_snapshot(doc_id, "r1", None, s1["id"])
+    state = rag_store.list_tag_snapshots(doc_id, "r1", None)
+    cur = next(s for s in state["snapshots"] if s["id"] == s1["id"])
+    assert set(cur["tags"]) == {"keep", "added"}
+    assert set(asset_store.list_assets(["r1"])[0]["tags"]) == {"keep", "added"}

@@ -23,10 +23,21 @@ def _stub_deps(monkeypatch):
     # 检索恒有结果（避免走「知识库为空」的 ValueError 分支）
     monkeypatch.setattr(wb.node_index, "search",
                         lambda cfg, need, k=10: [{"content": "pack", "node_names": ["Save"]}])
+    # 正确路径：知识库目录给候选名，按类型取 schema；禁止回退全量 /object_info。
+    monkeypatch.setattr(wb.workflow_build_turn.node_candidates.node_index,
+                        "catalog_names", lambda cfg: ["Save", "Bad"])
     monkeypatch.setattr(
         wb.workflow_build_turn.node_candidates.comfyui_client,
-        "fetch_object_info",
-        lambda url: _OBJECT_INFO,
+        "fetch_object_info_types",
+        lambda url, types: {name: _OBJECT_INFO.get(name) for name in types},
+    )
+
+    def _no_full_fetch(*_args, **_kwargs):
+        raise AssertionError("正确路径不应调用全量 fetch_object_info")
+
+    monkeypatch.setattr(
+        wb.workflow_build_turn.node_candidates.comfyui_client,
+        "fetch_object_info", _no_full_fetch,
     )
     monkeypatch.setattr(wb.node_index, "suggest_alternatives", lambda *a, **k: {})
 
@@ -104,20 +115,23 @@ def test_build_graph_empty_search_uses_object_info(monkeypatch):
     assert out["ok"] is True
 
 
-def test_candidate_resolution_checks_inventory_before_rag(monkeypatch):
+def test_candidate_resolution_reads_catalog_before_rag(monkeypatch):
     calls = []
-    oi = {
-        "UNETLoader": {"display_name": "UNET 加载器", "category": "loaders"},
-        "VAELoader": {"display_name": "VAE 加载器", "category": "loaders"},
-    }
-    monkeypatch.setattr(wb.workflow_build_turn.node_candidates.comfyui_client, "fetch_object_info",
-                        lambda _url: calls.append("inventory") or oi)
+    catalog = ["UNETLoader", "VAELoader"]
+    monkeypatch.setattr(
+        wb.workflow_build_turn.node_candidates.node_index, "catalog_names",
+        lambda _cfg: calls.append("catalog") or catalog,
+    )
+    monkeypatch.setattr(
+        wb.workflow_build_turn.node_candidates.comfyui_client, "fetch_object_info_types",
+        lambda _url, types: calls.append("schemas") or {name: {} for name in types},
+    )
     monkeypatch.setattr(wb.node_index, "search",
                         lambda *_args, **_kwargs: calls.append("rag") or [])
 
     resolved = wb.workflow_build_turn.node_candidates.resolve(_cfg(), "Anima 模型", "c")
 
-    assert calls == ["inventory", "rag"]
+    assert calls == ["catalog", "rag", "schemas"]
     assert "UNETLoader" in resolved.names
     assert "VAELoader" in resolved.names
 
@@ -138,7 +152,7 @@ def test_build_plan_only_calls_chat_model_once():
     assert len(calls) == 1
     assert "不能据此断言本机未安装" in calls[0][0][3]
     assert "1200 个中文字符以内" in calls[0][0][3]
-    assert "【安装状态事实】ComfyUI object_info 共返回 2 个节点" in calls[0][0][4]
+    assert "本轮已从 ComfyUI 按需求取到 1 个节点 schema（子集" in calls[0][0][4]
 
 
 # ============ build_direct ============

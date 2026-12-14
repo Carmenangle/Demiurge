@@ -198,6 +198,68 @@ def test_无本帧主体信号时scene_spec不得凭空生成该键():
     )
     assert "frame_subjects" not in aag._wb_comfy_scene_spec(*_scene_spec_args())
 
+
+# ---------------------------------------------------------------------------
+# 第 150 刀（2026-11-23 审计 §48）：判据英文事实的**唯一写入口**
+#
+# 旧实现只有 `build_shot_requests` 自己写 `scene_spec["image_facts"]` ⇒ 高潮点单图的
+# 判据算了却丢掉，两链内容事实主路径不同。现在统一由 `_wb_comfy_scene_spec` 从 target
+# 写入；判据没给 ⇒ 不写键（零回归）。
+# ---------------------------------------------------------------------------
+def test_第150刀_scene_spec写判据英文事实():
+    spec = aag._wb_comfy_scene_spec(*_scene_spec_args(
+        image_facts=["milk squirting from the breast", "kneeling on all fours"],
+    ))
+
+    assert spec["image_facts"] == [
+        "milk squirting from the breast", "kneeling on all fours",
+    ]
+
+
+def test_第150刀_无判据英文事实时不凭空生成该键():
+    assert "image_facts" not in aag._wb_comfy_scene_spec(*_scene_spec_args())
+    assert "image_facts" not in aag._wb_comfy_scene_spec(
+        *_scene_spec_args(image_facts=[]),
+    )
+
+
+def test_第150刀_高潮单图链路_筛分与判据事实共存():
+    """高潮点单图的真实顺序：scene_spec（含判据 image_facts）→ 第一人称筛分 → Profile。
+
+    锁「链路仍正常」：上半身帧筛掉 image_facts 里的下半身短语，账本补全不再写回；
+    第一人称/第三人称口径与判据事实并存，不是二选一。
+    """
+    from app.services import image_prompt_profiles
+
+    narrative = "他压在她唇角，低声说了一句。"
+    spec = aag._wb_comfy_scene_spec(
+        {"prompt_profile": "anima_tags", "appearance_source": "character_card"},
+        "repo", {}, narrative,
+        {"character_encounter": False, "encounter_narrative": "", "wardrobe": "",
+         "locale": "", "image_rating": "nsfw"},
+        {"scene_text": narrative, "known": ["甲"]},
+        {
+            "request_prompt": "kneeling, reaching out",
+            "requested_anchor": narrative, "plan_retargeted": False,
+            "scene_narrative": narrative, "motion": 0,
+            "request_actors": ["甲"], "request_appearance": "",
+            "viewpoint": "first_person",
+            "image_facts": ["white silk stockings", "her lips parted"],
+        },
+    )
+
+    assert spec["viewpoint"] == "first_person"
+    assert spec["image_facts"] == ["white silk stockings", "her lips parted"]
+
+    aag._wb_first_person_frame_filter({}, spec)
+
+    assert spec["image_facts"] == ["her lips parted"]
+    prompt = "masterpiece, solo female, close-up, 8k\nShe looks up, lips parted."
+    patched, _ = image_prompt_profiles.complete_field_coverage(
+        "anima_tags", prompt, spec,
+    )
+    assert "stockings" not in patched.lower()
+
 # ---------------------------------------------------------------------------
 # 接线锁：正文 <status> 块必须走「引擎真源」对账（2026-09-22 用户实锤）
 #
@@ -491,3 +553,35 @@ def test_判据本体没被这一刀接上台账():
     ratchet_src = inspect.getsource(prose_style.term_ratchet_report)
     assert "if set_texts:" in ratchet_src                # 存量闸门仍是「有设定才闸」
     assert "arm_participation" not in ratchet_src
+
+
+def test_音频槽被显式关闭_跳过并留痕不静默(monkeypatch):
+    """第 134 刀：关 audio 槽 ⇒ 前端把 comfy_audio 置 false ⇒ 后端零 LLM 跳过。
+
+    但「跳过」必须留痕：用户显式关了开关，trace 要能回答「本轮为什么没有音频」。
+    ⛔ 不得静默返回空 dict（改造前 comfy_audio=false 无任何 trace）。
+    """
+    from app.services import agency_scene_state as ass
+
+    emitted: list[tuple] = []
+    monkeypatch.setattr(ass.run_trace, "emit",
+                        lambda _ctx, event, **kw: emitted.append((event, kw)))
+    ctx = {"comfy_audio": False, "template_disabled_slots": ["audio"], "turn_id": "t"}
+    assert ass._wb_build_audio_request(ctx, {}, "她说了句话。") == {}
+    assert any(
+        event == "audio.request" and kw.get("status") == "skipped"
+        and kw.get("reason") == "slot_disabled"
+        for event, kw in emitted
+    )
+
+
+def test_音频从未开启_不额外留痕_逐字节零回归(monkeypatch):
+    """没配音频模板（不是显式关槽）⇒ 与改造前一样静默返回空 dict，不新增 trace。"""
+    from app.services import agency_scene_state as ass
+
+    emitted: list[tuple] = []
+    monkeypatch.setattr(ass.run_trace, "emit",
+                        lambda _ctx, event, **kw: emitted.append((event, kw)))
+    ctx = {"comfy_audio": False, "turn_id": "t"}
+    assert ass._wb_build_audio_request(ctx, {}, "她说了句话。") == {}
+    assert emitted == []

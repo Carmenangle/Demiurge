@@ -28,6 +28,14 @@ const wfShardCode = readFileSync(new URL("./useWfProgressShard.ts", import.meta.
 const audioCode = readFileSync(new URL("./useAudioTracks.ts", import.meta.url), "utf-8")
   .replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 
+describe("generation asset refresh", () => {
+  it("刷新资产库不等语义索引完成", () => {
+    expect(code.match(/result\.durable && result\.images\.some\(\(image\) => image\.persisted \|\| image\.snapshotted\)/g)).toHaveLength(2);
+    expect(code).not.toMatch(/image\.indexed/);
+  });
+});
+
+
 describe("isolation of illustration submit params", () => {
   it("no positional-shape magic index and no positional snapshot array", () => {
     expect(code).not.toMatch(/args\[\d+\]/);          // 不得按位置下标取字段
@@ -64,7 +72,25 @@ describe("isolation of illustration submit params", () => {
       // 2026-11-09 全局模式分镜序列：镜头顺序/归属随提交对象走，重试仍认同一镜。
       "shotSequenceId", "shotIndex", "shotTotal", "shotType", "shotDurationS",
       "imageKey", "incomingShotIndex", "incomingShotType",
+      // 第 134 刀：槽级模板开关 → 提交通道（后端逐镜标记，缺省＝ComfyUI）。
+      // 随快照落盘 ⇒「重新生成」仍走用户选的那条通道，不被悄悄切回 ComfyUI。
+      "imageChannel", "videoChannel",
+      // T175：场景/角色状态物料与真实身份底图随提交对象和重试快照走。
+      "shotReferenceForm", "shotReferenceFormSource", "shotSceneReference",
+      "shotImageReferences", "shotCharacterReferences", "shotCharacterRefs",
+      "shotMissingCharacterRefs",
     ]);
+  });
+
+  it("三闸只从 lib 属主派生，视图不得自己 AND 槽级开关（第 134 刀）", () => {
+    // 🔴 comfyIllustrate/comfyVideo 决定「后端要不要编译分镜序列」（agent_agency:573）。
+    //   把 slotTemplates 的图片/视频开关 AND 进去 ⇒ 关一个槽整条 37 镜序列消失、
+    //   退化成聊天单图。它们的通道由后端逐镜标记，前端只在提交出口分流。
+    //   布尔拼装的属主是 lib/illustrationMedia.resolveComfyGates（那里有行为测）。
+    expect(code).toContain("resolveComfyGates(settings.illustrate, mediaPreset);");
+    expect(code).toContain("const { comfyIllustrate, comfyAudio, comfyVideo, videoTemplateId: resolvedVideoTemplateId } =");
+    expect(code).not.toMatch(/const comfy(Illustrate|Audio|Video) = /);
+    expect(code).not.toMatch(/slotTemplates\?\./);
   });
 
   it("事件→提交对象逐字段接线（字段清单锁不住漏接线）", () => {
@@ -72,6 +98,10 @@ describe("isolation of illustration submit params", () => {
     // 整行删掉，形状锁照样绿，而段桥视频从此退化成「拿上一楼层尾帧图」——**接线错要在出口断言**。
     const count = (re: RegExp) => (code.match(re) || []).length;
     expect(count(/bridgePrevSlotId:\s*event\.bridgePrevSlotId,/g)).toBe(1);
+    // 第 134 刀：通道标记必须逐字从事件接线。漏掉 ⇒ 形状锁照样绿，而云端开关整条失效
+    //（用户关了 ComfyUI 模板，成图仍从 ComfyUI 出来）。
+    expect(count(/imageChannel:\s*event\.imageChannel,/g)).toBe(1);
+    expect(count(/videoChannel:\s*event\.videoChannel,/g)).toBe(1);
     // 首尾帧多批次的另两键只属于**视频槽那次递归**，自动派发侧不该出现（出现即形状漂移）。
     expect(code).not.toMatch(/bridgeVideo:/);
     expect(code).not.toMatch(/bridgePrevImageUrl:/);
@@ -79,6 +109,15 @@ describe("isolation of illustration submit params", () => {
 
   it("submitIllustration 只吃一个对象参数", () => {
     expect(chainCode).toMatch(/const submitIllustration = async \(input: IllustrationSubmit\)/);
+  });
+
+  // T13（2026-11-24）：云端视频单图能力边界提示必须在本轮提交入口**聚合**——
+  // 逐镜 emit 会变成刷屏噪音（10 镜常有 3–4 个 move 镜），用户三秒后就学会无视它。
+  it("T13：move 镜提示只在本轮聚合后 emit 一次，不得逐镜", () => {
+    expect(code).toMatch(/noteCloudMoveShot\(cloudMoveRounds\.current,/);
+    expect(code).toMatch(/if \(cloudMoveNotice\) emitCloudVideoNotice\(cloudMoveNotice\);/);
+    // 事件分支里只允许这一处 emit；多一处＝有人又按镜直接提示了。
+    expect((code.match(/emitCloudVideoNotice\(/g) || []).length).toBe(1);
   });
 
   it("入参 prompt 与可变局部 prompt 分离（编译链要重写它）", () => {
@@ -472,9 +511,10 @@ describe("试跑后重试出图：失败槽按钮 → retryIllustration 接线",
     expect(chatView).toContain("onRetryIllustration={retryIllustration}");
   });
 
-  it("retryIllustration 读槽位 retryArgs 快照、按名翻 manual 重调（无快照静默返回）", () => {
+  it("retryIllustration 读槽位 retryArgs 快照、按名翻 manual 重调（无快照明确提示，不静默）", () => {
     expect(code).toMatch(/const snapshot = found\?\.retryArgs as IllustrationSubmit \| undefined;/);
-    expect(code).toMatch(/if \(!found \|\| !snapshot\) return;/);
+    expect(code).toMatch(/if \(!found\) return;/);
+    expect(code).toMatch(/if \(!snapshot\) \{[\s\S]{0,300}?window\.alert\(/);
     expect(code).toMatch(/submitIllustration\(\{\s*\.\.\.retryArgsWithPrompt\(snapshot, found, promptOverride\),\s*source:\s*"manual"\s*\}\)/);
   });
 

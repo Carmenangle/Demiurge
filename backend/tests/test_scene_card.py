@@ -228,3 +228,55 @@ def test_build_scene_prompt_skips_blank_fields():
 
     assert prompt.startswith("unpopulated interior, no people, no characters, bedroom")
     assert ", ," not in prompt
+
+
+# ── T4：actors_present（第 162 刀）──────────────────────────────────────────
+
+def test_actors_present三态_名字_代词_无人物():
+    """只认**被点名**的人：只有代词 ⇒ 空（宁缺勿猜），无人物 ⇒ 空。"""
+    roster = ["腓特烈", "向阳", "蛮啾"]
+    # ① 窗口里点名
+    named = scene_card.extract_scene_card(
+        "腓特烈从侧门走进来，蛮啾停在横梁上。", known_actors=roster)
+    assert named["actors_present"] == ["腓特烈", "蛮啾"]
+    # ② 只有代词（正文里她/我/他）⇒ 空
+    pronoun = scene_card.extract_scene_card(
+        "她的背整个塌下去，手指抓进床单里，我把手放上去。", known_actors=roster)
+    assert pronoun["actors_present"] == []
+    # ③ 纯环境 ⇒ 空
+    env = scene_card.extract_scene_card(
+        "仓库的木门被拆掉了一半，海风从缺口灌进来。", known_actors=roster)
+    assert env["actors_present"] == []
+
+
+def test_actors_present收在场括注与判据subjects():
+    """`[在场]` 括注（先剥「（白色婚纱）」再切）与判据 subjects 都是本场证据。"""
+    bracket = scene_card.extract_scene_card(
+        "红毯从门口铺到中央。[在场] 腓特烈（白色婚纱、丝袜）、向阳（西装）",
+        known_actors=[],
+    )
+    assert bracket["actors_present"] == ["腓特烈", "向阳"]
+    # 判据 subjects：真机正文只写「她」，名字只出现在判据里
+    subjects = scene_card.extract_scene_card("她的背整个塌下去。", scene_subjects=["腓特烈"])
+    assert subjects["actors_present"] == ["腓特烈"]
+    # 去重且保序
+    both = scene_card.extract_scene_card(
+        "腓特烈走进来。", known_actors=["腓特烈"], scene_subjects=["腓特烈"])
+    assert both["actors_present"] == ["腓特烈"]
+
+
+def test_场景卡抽取不改scene_anchor字符串且仍解析地标尾巴():
+    """回归锁（T4 最容易误伤的一处）：卡片是 scene_anchor 的**解析产物**，只能读不能改。
+
+    `；同场景地标：` 尾巴既被反向解析成 `landmarks`，又是提示词的交付形态 ⇒ 字符串必须逐字不变。
+    """
+    anchor_text = "旧仓库的木门被拆掉了一半。；同场景地标：侧门、走廊"
+    before = anchor_text
+
+    card = scene_card.extract_scene_card(anchor_text, scene_key="scene-0")
+
+    assert anchor_text == before, "extract 不许改写输入串"
+    assert card["landmarks"] == ["侧门", "走廊"], "尾巴仍要被解析成地标"
+    # 尾巴不是正文事实：不能因为地标出现在尾巴里就把角色算成在场
+    assert card["actors_present"] == []
+    assert "同场景地标" not in card["window"]

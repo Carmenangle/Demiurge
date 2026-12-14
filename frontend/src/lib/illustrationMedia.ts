@@ -1,6 +1,7 @@
 import type { ImageTemplateMode, MediaInsertPreset, VideoTemplateMode } from "../stores/settings";
 import { illustrationTemplateValues, workflowFieldBinding } from "./imagePromptProfiles";
 import type { SemanticField } from "./imagePromptProfiles";
+import { illustrationStyleLoras } from "./loraStack";
 
 export interface IllustrationLora {
   name: string;
@@ -54,6 +55,31 @@ export function resolveIllustrationTemplateId(
   };
 }
 
+/** 三条异步媒体链的编译闸：后端据此决定要不要编译请求、要不要花 LLM token。
+ *
+ *  🔴 槽级模板开关只能闸 `audio`。`comfyIllustrate`/`comfyVideo` 决定的是「要不要编译分镜
+ *    序列」，把图/视频开关 AND 进去会让全局模式整条序列消失、退化成聊天单图；它们的通道
+ *    由后端逐镜标记（`image_channel`/`video_channel`），前端在提交出口分流。
+ *  音频没有云端 TTS 通道 ⇒「关」＝本轮不出音频，后端零 LLM 跳过并留痕。 */
+export function resolveComfyGates(
+  illustrate: boolean | undefined,
+  preset: MediaInsertPreset | undefined,
+): {
+  comfyIllustrate: boolean; comfyAudio: boolean; comfyVideo: boolean; videoTemplateId: string;
+} {
+  // 2026-11-12：图片模板按能力分槽；旧预设只有 templateId，仍视为已配文生图。
+  const hasImageTemplate = !!preset?.templateId
+    || Object.values(preset?.imageTemplates || {}).some(Boolean);
+  const videoTemplateId = resolveVideoTemplateId(preset, undefined).id;
+  return {
+    comfyIllustrate: !!(illustrate && (hasImageTemplate || videoTemplateId)),
+    comfyAudio: !!(illustrate && preset?.enableAudio && preset?.audioTemplateId
+      && preset?.slotTemplates?.audio !== false),
+    comfyVideo: !!(illustrate && videoTemplateId),
+    videoTemplateId,
+  };
+}
+
 /** 逐镜选择视频模板：首尾帧/图生视频/文生视频各走各的槽，未填回落 `videoTemplateId`。 */
 export function resolveVideoTemplateId(
   preset: Pick<MediaInsertPreset, "videoTemplateId" | "videoTemplates" | "firstlast"> | undefined,
@@ -91,8 +117,9 @@ export function illustrationLoraConfigurationError(
 ): string {
   if (preset.appearanceSource === "character_card" || preset.loraMode === "none") return "";
   const mode = preset.loraMode || "single";
-  const styleName = preset.styleLora || preset.loraName || "";
-  if (mode === "multi" && !styleName) return "多 LoRA 模式尚未配置默认风格 LoRA";
+  // 风格 LoRA 组（2026-11-25）：多枚风格 LoRA 同组加载；single 仍只在角色未命中时整组兜底。
+  const styleLoras = illustrationStyleLoras(preset);
+  if (mode === "multi" && styleLoras.length === 0) return "多 LoRA 模式尚未配置默认风格 LoRA";
   if (mode === "single" && !media.characterLora && media.loras.length === 0) {
     return "当前场景未命中角色 LoRA，且尚未配置兜底风格 LoRA";
   }
@@ -113,10 +140,15 @@ export function resolveIllustrationImageMode(
   return hasCharacterBase || !!preset?.styleBaseImage ? "img2img" : "text2img";
 }
 
-export function illustrationRequestMedia(preset: MediaInsertPreset | undefined, cardNames: string[]) {
+export function illustrationRequestMedia(
+  preset: MediaInsertPreset | undefined,
+  cardNames: string[],
+  options: { includeCharacterIdentity?: boolean } = {},
+) {
   const useCharacterCards = preset?.appearanceSource === "character_card";
   const characterLoras = useCharacterCards ? {} : preset?.characterLoras || {};
   const useBaseImages = resolveIllustrationImageMode(preset) === "img2img";
+  const includeCharacterIdentity = useBaseImages || options.includeCharacterIdentity === true;
   // 2026-10-20 实锤（用户：「总不能因为我只绑定了兜底的风格 LoRA 这个功能就失效了吧」）：
   // 演员池此前**只**取 `characterLoras` 的键 ⇒ 只绑风格 LoRA（兜底）时映射为空
   // ⇒ `illustrationActorNames=[]` ⇒ 后端 `known=[]` ⇒ `actor_count=0`
@@ -126,7 +158,7 @@ export function illustrationRequestMedia(preset: MediaInsertPreset | undefined, 
   // 「没有角色 LoRA」不等于「没有角色」，外貌描述本就不该依赖 LoRA 绑定。
   const loraNames = Object.keys(characterLoras);
   return {
-    characterBaseImages: useBaseImages ? Object.fromEntries(
+    characterBaseImages: includeCharacterIdentity ? Object.fromEntries(
       Object.entries(characterLoras)
         .filter(([, binding]) => binding.baseImage)
         .map(([name, binding]) => [name, binding.baseImage as string]),
@@ -156,15 +188,16 @@ export function illustrationWorkflowMedia(
       if (binding.baseImage) { baseImage = binding.baseImage; break; }
     }
   }
-  const styleName = preset.styleLora || preset.loraName || "";
-  const styleWeight = preset.styleLoraWeight ?? preset.loraWeight ?? 0.8;
+  const styleLoras = illustrationStyleLoras(preset);
   const loras: IllustrationLora[] = [];
   const addLora = (item: IllustrationLora) => {
     if (item.name && !loras.some((existing) => existing.name === item.name)) loras.push(item);
   };
   if (mode !== "none") {
-    if (mode === "multi" && styleName) {
-      addLora({ name: styleName, weight: styleWeight, character: false });
+    if (mode === "multi") {
+      for (const style of styleLoras) {
+        addLora({ name: style.name, weight: style.weight, character: false });
+      }
     }
     for (const name of candidates) {
       const binding = characterLoras[name];
@@ -175,8 +208,10 @@ export function illustrationWorkflowMedia(
         character: true,
       });
     }
-    if (mode === "single" && loras.length === 0 && styleName) {
-      addLora({ name: styleName, weight: styleWeight, character: false });
+    if (mode === "single" && !loras.some((lora) => lora.character)) {
+      for (const style of styleLoras) {
+        addLora({ name: style.name, weight: style.weight, character: false });
+      }
     }
   }
   if (useBaseImages && !baseImage) baseImage = preset.styleBaseImage || "";
@@ -500,6 +535,68 @@ export function planFirstlastReferenceImages(
     refs.push({ name, source });
   }
   return { refs, missing };
+}
+
+export interface ShotReferencePlan {
+  refs: { name: string; image_index: number; source: string }[];
+  missing: string[];
+}
+
+/** 全局分镜视频：图片1 由本镜成图占据，图片2+ 只接受后端逐镜绑定的角色底图。 */
+export function planShotReferenceImages(
+  bindings: readonly { name: string; image_index: number; base_image: string; has_base_image?: boolean; shared?: boolean }[],
+): ShotReferencePlan {
+  const refs: ShotReferencePlan["refs"] = [];
+  const missing: string[] = [];
+  const seenIndexes = new Set<number>();
+  let nextIndex = 2;
+  for (const binding of bindings) {
+    if (seenIndexes.has(binding.image_index)) continue;
+    const source = binding.base_image.trim();
+    if (binding.image_index !== nextIndex || binding.has_base_image === false || !source) {
+      missing.push(binding.name);
+      break;
+    }
+    seenIndexes.add(binding.image_index);
+    refs.push({ name: binding.name, image_index: binding.image_index, source });
+    nextIndex += 1;
+  }
+  return { refs, missing };
+}
+
+export function trimShotRoleReferencePrompt(prompt: string, successfulIndexes: readonly number[]): string {
+  const available = new Set(successfulIndexes);
+  let removedAll = false;
+  const trimmed = prompt.split("\n").map((line) => {
+    const marker = "视频角色参考：";
+    const start = line.indexOf(marker);
+    if (start < 0) return line;
+    const prefix = line.slice(0, start);
+    const clauses = line.slice(start + marker.length).split("；");
+    const kept = clauses.filter((clause) => {
+      const match = /图片(\d+)=/.exec(clause);
+      return !!match && available.has(Number(match[1]));
+    });
+    removedAll = kept.length === 0;
+    return kept.length ? `${prefix}${marker}${kept.join("；")}` : "";
+  }).filter((line, index, lines) => line !== "" || lines[index - 1] !== "").join("\n");
+  return removedAll
+    ? trimmed.replace(/^只按角色参考图锁定外貌[^\n]*\n?/gm, "")
+    : trimmed;
+}
+
+export function planShotImageReferenceInputs(
+  sceneImage: string,
+  characterImages: readonly string[],
+  useBaseImage: boolean,
+): { baseImage: string; referenceImages: string[] } {
+  if (useBaseImage) {
+    return { baseImage: sceneImage, referenceImages: [...characterImages] };
+  }
+  return {
+    baseImage: "",
+    referenceImages: sceneImage ? [sceneImage, ...characterImages] : [...characterImages],
+  };
 }
 
 /** W3 转场视频 values：图片1=上尾帧图（转场起点）、图片2=当前首帧图（终点）。

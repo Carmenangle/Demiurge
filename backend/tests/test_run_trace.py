@@ -38,6 +38,64 @@ def test_emit达到上限时轮转(tmp_path, monkeypatch):
     assert json.loads(target.read_text(encoding="utf-8"))["event"] == "turn.started"
 
 
+def test_脱敏覆盖camelCase密钥键与hf令牌(tmp_path, monkeypatch):
+    """P3-4（2026-11-29 审计 R4）：旧黑名单是全小写 snake_case，camelCase 键一律漏网。
+
+    这里按「落盘行**不含明文**」判，而不是只看字段值等于 "***"——前者才是安全断言
+    （键名换了写法、值混进别的字段都逃不掉这条）。
+    """
+    target = tmp_path / "agent-trace.jsonl"
+    monkeypatch.setattr(run_trace, "TRACE_FILE", target)
+    monkeypatch.setattr(run_trace, "ENABLED", True)
+    ctx = RunContext(thread_id="t", message="m")
+
+    # 🔴 `hf_` 后必须恰好 16–19 个字符：`run_trace._HF_RE` 是 `{16,}`（要被盖掉），
+    # 而 `scripts/release_preflight.py` 的密钥闸是 `{20,}`（长得像真 key 就会被判红）。
+    # 加长到 20+ 会让本文件永久卡住发布前检查——这不是"更像真令牌"，是自伤。
+    secrets = {
+        "hfToken": "hf_abcdefghijklmnop",
+        "civitaiToken": "civitai-plain-1",
+        "smitheryKey": "smithery-plain-2",
+        "pixivRefreshToken": "pixiv-plain-3",
+        "danbooruApiKey": "danbooru-plain-4",
+        "someNewVendorAuthToken": "vendor-plain-5",  # 未登记的新字段，靠词尾通配兜住
+        "nested": {"baiduTranslateKey": "baidu-plain-6"},
+    }
+    # 值里混入字符串形态令牌：没有键名可依，只能按取值特征盖
+    inline = "key=hf_abcdefghijklmnop and sk-1234567890abcdefgh done"
+
+    run_trace.emit(ctx, "model.request", **secrets, note=inline)
+
+    line = target.read_text(encoding="utf-8")
+    for plain in ("civitai-plain-1", "smithery-plain-2", "pixiv-plain-3",
+                  "danbooru-plain-4", "vendor-plain-5", "baidu-plain-6",
+                  "hf_abcdefghijklmnop", "sk-1234567890abcdefgh"):
+        assert plain not in line, f"明文 {plain!r} 落盘了"
+
+    item = json.loads(line)
+    assert item["data"]["hfToken"] == "***"
+    assert item["data"]["nested"]["baiduTranslateKey"] == "***"
+    assert "[hf-redacted]" in item["data"]["note"]
+
+
+def test_脱敏不误伤普通字段(tmp_path, monkeypatch):
+    """词尾通配的边界：token/key/secret 出现在**词中**的普通字段必须原样保留。"""
+    target = tmp_path / "agent-trace.jsonl"
+    monkeypatch.setattr(run_trace, "TRACE_FILE", target)
+    monkeypatch.setattr(run_trace, "ENABLED", True)
+    ctx = RunContext(thread_id="t", message="m")
+
+    run_trace.emit(ctx, "model.request", prompt="正常内容", token_budget=4096,
+                   key_points=["a"], keyframes=3, secret_santa="x")
+
+    item = json.loads(target.read_text(encoding="utf-8"))
+    # tokenBudget/keyPoints 归一后不以 token/apiKey 结尾；keyframes/secretSanta 同理
+    assert item["data"]["token_budget"] == 4096
+    assert item["data"]["key_points"] == ["a"]
+    assert item["data"]["keyframes"] == 3
+    assert item["data"]["prompt"] == "正常内容"
+
+
 def test_测试期TRACE必须已重定向出真实日志目录():
     """契约守卫（2026-09-15 P2）：**本测试不自己 monkeypatch**。
 

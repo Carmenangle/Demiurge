@@ -135,7 +135,13 @@ export interface RecipeInfo {
   status?: "draft" | "saved";   // 缺省按 saved（旧配方无此字段）
   origin?: "plan" | "fabric";
   created_at?: number;
-  plan?: { steps?: { operation: string }[] };
+  // 后端列表附加的重放分类（属主 recipe_match.replay_safety）：hard=可整条重放，
+  // skeleton=含内容型参数、仅骨架复用。旧后端不带此字段 → 不显示徽章。
+  replay_safety?: "hard" | "skeleton";
+  plan?: {
+    steps?: { operation: string; params?: Record<string, unknown> }[];
+    approval_required?: string[];
+  };
 }
 
 export function listRecipes() {

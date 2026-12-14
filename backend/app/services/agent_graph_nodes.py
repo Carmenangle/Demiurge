@@ -11,6 +11,7 @@ from app.services.agent_contracts import CtxLike
 import logging
 
 from app.services import llm as _llm, agent_context, generation_approval, run_trace, generation_store, tool_agent_adapter, edit_agent, builtin_agents, roleplay_turn
+from app.services import output_lang
 from app.services.agent_agency import _builtin, _builtin_sampling, _next_story_turn
 from app.services.agent_context_assembly import _agent_system, _apply_regex, _temperature
 from app.services.agent_graph_state import AgentState
@@ -172,6 +173,11 @@ def answer_node(state: AgentState) -> dict:
         system = _agent_system(
             ctx, _builtin(ctx, "answer", "systemPrompt", builtin_agents.ANSWER_SYSTEM),
         )
+        # 生成输出语言（2026-11-29）：内置回答默认「请用简洁中文回答」，非 zh 用户
+        # 追加输出语言条款；zh ⇒ 空串 ⇒ 逐字节等于旧文案。
+        _lang_clause = output_lang.prose_lang_clause(output_lang.ctx_output_lang(ctx))
+        if _lang_clause:
+            system = system + "\n\n" + _lang_clause
         # 2026-11-09 1:1 聊天＝通用 Agent + 人设。
         # 2026-11-10：聊天人设块放到通用助手提示**之后**（最靠近生成）——实测内置
         # 「你是通用 AI 助手…请用简洁中文回答」放在末尾会压过角色口吻，连聊天动作

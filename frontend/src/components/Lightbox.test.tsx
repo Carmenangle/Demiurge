@@ -175,7 +175,7 @@ describe("生成溯源元数据链路（模板 / 模型 / LoRA 能真的显示�
     expect(src).toContain('<DetailKV label="作品">');
     // 其余区块也各成分区
     expect(src).toContain('title="提示词"');
-    expect(src).toContain('<DetailSection title="视觉描述">');
+    expect(src).toContain('title="视觉描述"');   // 2026-11-18 起 extra 槽挂版本 pill，不再单行闭合
     expect(src).toContain('<DetailSection title="标签">');
     expect(src).toContain('<DetailSection title="派生来源">');
     expect(src).toContain('<DetailSection title="偏好比较">');

@@ -140,6 +140,25 @@ describe("凭证面板 · 上网素材源鉴权（P2-1）", () => {
   });
 });
 
+describe("凭证面板 · 翻译接口鉴权（2026-11-25）", () => {
+  it("TokensPanel 提供百度 AppID/密钥与 Google API Key", () => {
+    expect(tokens).toContain("翻译接口鉴权");
+    expect(tokens).toContain("baiduTranslateAppId");
+    expect(tokens).toContain("baiduTranslateKey");
+    expect(tokens).toContain("googleTranslateKey");
+    expect(tokens).toContain("translateProvider");
+  });
+
+  it("settings 贯通翻译字段，密钥在 stripSecrets 中清空", () => {
+    expect(settings).toContain("baiduTranslateKey: string");
+    expect(settings).toContain("googleTranslateKey: string");
+    expect(settings).toContain('baiduTranslateKey: ""');
+    expect(settings).toContain('googleTranslateKey: ""');
+    expect(settings).toContain("out.baiduTranslateKey = \"\"");
+    expect(settings).toContain("out.googleTranslateKey = \"\"");
+  });
+});
+
 describe("画廊修复（2026-10-16）", () => {
   it("编辑信息面板用 portal 置顶（修「点了没反应」＝被市场弹窗盖住）", () => {
     expect(modal).toContain("createPortal");
@@ -437,6 +456,14 @@ describe("素材反推 · 五档与资产库对齐（2026-11-07 用户需求）"
     expect(view).toContain("loadMaterialTagView");
     expect(view).toContain("generateMaterialMossLayout");
     expect(view).toContain('localStorage.getItem("demiurge.tagMode")');
+  });
+
+  it("自动补布局：busy 在飞不叠加第二发；请求收尾必须复位 busy（弹窗中途关掉也不能卡死）", () => {
+    // 2026-11-18 实测卡死形状：finally 里 `if (alive)` 跳过复位 ⇒ mossBusy[id] 永远 true，
+    // 重开详情一直「官方布局生成中…」且 autoMossFor 挡住不再触发重试。
+    expect(view).toContain("autoMossFor.current === id || mossBusy[id]");
+    expect(view).toContain("setMossBusy((cur) => ({ ...cur, [id]: false }));");
+    expect(view).not.toContain("if (alive) setMossBusy");
   });
 
   it("编排 lib：五档端点 + 打标后自动生成官方布局（GBC 不再自写整图描述）", () => {

@@ -14,7 +14,7 @@
 - DENY（远程 403）：进程控制（comfyui start/stop/restart）、PC 路径配置
   （comfyui/config）、节点管理（node-manager，含 clone+pip 安装面）、模型下载
   （models）、GGUF 导入（gguf）、visual-ci（PC 开发工具）、离线资源包导出/导入
-  （config）。
+  （config）、输出路径审计/迁移（assets/output-path，任意目录枚举 + 整树拷贝原语）。
 - ALLOW-EXACT（DENY 前缀里的唯一例外）：`config/pull`——联机同库的在线同步源。
   路由体内恒 `include_secrets=False`，签名不接受 include_secrets，密钥不出 PC。
 - SCOPE（远程时收敛到数据根）：任意路径读写端点——`comfyui/local-view`（读，query
@@ -56,6 +56,11 @@ _DENY_PREFIXES = (
     "/api/visual-ci",
     # 离线资源同步：导出会把 PC 的模型密钥、作品与素材打进 zip，属 PC 独占能力。
     "/api/config",
+    # 输出路径审计/迁移（2026-11-29 审计 R4 P3-2）：old_dir/new_dir 每请求任意，
+    # audit 枚举「任意含 _repo.json 标记的子树」全部文件（清单+字节数）＝远程目录枚举
+    # oracle，migrate 则等于任意目录间整树拷贝原语。属 PC 独占的路径配置操作，
+    # 与 comfyui/config 同类：不收敛到允许根，直接不给远程。
+    "/api/assets/output-path",
 )
 # DENY 前缀里的唯一例外：在线同步拉包（恒不含密钥）。精确匹配，不做前缀放行。
 ALLOW_EXACT = ("/api/config/pull",)
@@ -125,3 +130,19 @@ def ensure_write_scope(client_host: str, output_dir: str) -> None:
     if not path_in_scope(output_dir):
         raise ValueError(
             "远程保存仅允许写入数据目录与作品根（remote_gate path scope）")
+
+
+def ensure_path_scope(client_host: str, *raw_paths: str) -> None:
+    """任意路径参数端点的远程域闸（2026-11-29 审计 R2 P3；读/写通用，本机回环 no-op）。
+
+    与 `ensure_write_scope` 同一允许根（DATA_DIR ＋ 已配置作品根）：远程请求携带的
+    每请求路径参数（如 wallpapers upload 的 `dir`、store/migrate 的 from/to）resolve 后
+    必须落在允许根内，否则远程客户端可向/从任意目录写读。空串跳过（＝未指定，走默认）。
+    抛 ValueError（路由层转 403）；本机不做任何收敛——PC 任意路径红线不受影响。
+    """
+    if not is_remote(client_host):
+        return
+    for raw in raw_paths:
+        if raw and not path_in_scope(raw):
+            raise ValueError(
+                "远程仅可访问数据目录与作品根内的路径（remote_gate path scope）")

@@ -5,8 +5,10 @@ import { apiPost } from "../client";
 export function reportIllustrationFailure(payload: {
   threadId: string; repoId: string; messageId: string; slotId: string;
   stage: string; error: string; promptId?: string; comfyuiUrl?: string;
+  /** 重试快照（不透明）：随失败一起落库，避免防抖快照晚到导致「编辑提示词/重新生成」失效。 */
+  retryArgs?: unknown;
 }) {
-  return apiPost<{ ok: boolean; removed: boolean; cancelled?: { deleted: boolean; interrupted: boolean } }>("/ai/image-agent/illustration-failure", {
+  return apiPost<{ ok: boolean; marked: boolean; cancelled?: { deleted: boolean; interrupted: boolean } }>("/ai/image-agent/illustration-failure", {
     thread_id: payload.threadId,
     repo_id: payload.repoId,
     message_id: payload.messageId,
@@ -15,6 +17,7 @@ export function reportIllustrationFailure(payload: {
     error: payload.error,
     prompt_id: payload.promptId || "",
     comfyui_url: payload.comfyuiUrl || "",
+    retry_args: payload.retryArgs ?? null,
   });
 }
 

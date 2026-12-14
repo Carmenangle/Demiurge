@@ -100,9 +100,31 @@ def encode_event(event: Mapping[str, object]) -> ChatStreamEvent | None:
         if isinstance(req, Mapping):
             for _field in ("video_mode", "first_frame_desc", "last_frame_desc",
                            "prev_tail_desc", "last_frame_url", "video_prompt",
-                           "transition", "transition_video_prompt"):
+                           "transition", "transition_video_prompt", "shot_reference_form",
+                           "shot_reference_form_source"):
                 _value = req.get(_field)
                 if isinstance(_value, str) and _value:
+                    req_data[_field] = _value
+            for _field in (
+                "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type",
+                "image_channel", "video_channel", "bridge_prev_slot",
+            ):
+                _value = req.get(_field)
+                if isinstance(_value, str) and _value:
+                    req_data[_field] = _value
+            for _field in (
+                "shot_index", "shot_total", "shot_duration_s", "incoming_shot_index", "batch_index",
+            ):
+                _value = req.get(_field)
+                if isinstance(_value, (int, float)):
+                    req_data[_field] = _value
+        if isinstance(req, Mapping) and isinstance(req.get("shot_scene_reference"), Mapping):
+            req_data["shot_scene_reference"] = dict(req["shot_scene_reference"])
+        if isinstance(req, Mapping):
+            for _field in ("shot_image_references", "shot_character_references",
+                           "shot_character_refs", "shot_missing_character_refs"):
+                _value = req.get(_field)
+                if isinstance(_value, list) and _value:
                     req_data[_field] = _value
         # V1.5 默认开放：透传结构化视频参数（dry-run 组装结果，供测试核对参数是否上传）
         if isinstance(req, Mapping) and isinstance(req.get("video_params"), Mapping):

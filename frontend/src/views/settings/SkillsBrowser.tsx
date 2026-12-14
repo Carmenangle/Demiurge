@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { X, Search, Plus, BadgeCheck, LayoutGrid, Globe, Code2, GraduationCap, TrendingUp, Sparkles } from "lucide-react";
-import { searchSmitherySkills, addSmitherySkill, type SmitherySkill, type Skill } from "../../api/skills";
+import { searchSmitherySkills, addSmitherySkill, type SmitherySkill, type SmitheryAddResult } from "../../api/skills";
 
 const CATEGORIES = [
   { id: "all", label: "全部", icon: LayoutGrid, q: "" },
@@ -12,10 +12,10 @@ const CATEGORIES = [
 ];
 
 // Smithery 技能市场：左筛选 + 右卡片列表（与 MCP 市场同款布局）。
-// 添加技能取其 prompt 存为本地技能；若依赖 MCP 服务器则回调提示。
+// 添加技能取其 prompt 存为本地技能；依赖的 MCP 服务器由后端真实绑定（只添加不启用）。
 export function SkillsBrowser({ onClose, onAdded }: {
   onClose: () => void;
-  onAdded: (skills: Skill[], dependsServers: string[], skillName: string) => void;
+  onAdded: (result: SmitheryAddResult, skillName: string) => void;
 }) {
   const [keyword, setKeyword] = useState("");
   const [cat, setCat] = useState("all");
@@ -56,7 +56,7 @@ export function SkillsBrowser({ onClose, onAdded }: {
     setAdding(s.slug);
     try {
       const r = await addSmitherySkill(s.namespace, s.slug, s.displayName);
-      if (r.ok) onAdded(r.skills, r.dependsServers || [], s.displayName || s.slug);
+      if (r.ok) onAdded(r, s.displayName || s.slug);
       else setErr(r.error || "添加失败");
     } catch (e) {
       setErr((e as Error).message);

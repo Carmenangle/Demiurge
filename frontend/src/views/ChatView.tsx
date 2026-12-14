@@ -20,6 +20,8 @@ import {
   Send,
   Sparkles,
   Film,
+  // 音频生成按钮的图标（2026-12-01 用户要求新增 music 选项）。
+  AudioLines,
   GripHorizontal,
   Trash2,
   Download,
@@ -32,6 +34,11 @@ import {
 import { type Repo, type RepoBinding } from "../stores/repos";
 import { type WorkMode } from "../lib/viewRouting";
 import { modelDisplayName, resolvedEmbedModel, useSettings, activeUserPersona, OLLAMA_DEFAULT_BASE_URL, type MediaInsertPreset } from "../stores/settings";
+import {
+  entryValue, expandChatModelCards, groupChatModels, parseEntryValue,
+} from "../lib/modelGrouping";
+// 类别识别（2026-12-01）：在每个模型条目旁边标出它属于哪一类。
+import { canReadImages } from "../lib/modelKind";
 import { effectiveGlobalProxyUrl, globalProxyAddress, resolveEndpointProxy } from "../lib/modelProxy";
 import { ChatArchiveModal } from "../components/ChatArchiveModal";
 import { KnowledgeModal } from "../components/KnowledgeModal";
@@ -74,7 +81,7 @@ import {
 import { resolveImageSize, supportsImageQuality } from "../lib/viewRouting";
 import { resolveComfyUrl } from "../lib/comfyMachines";
 import { useGenerationPreferences } from "../lib/generationPreferences";
-import { useWorkflowTemplatePicker } from "../lib/workflowTemplatePicker";
+import { useWorkflowTemplatePicker, templateRefreshState } from "../lib/workflowTemplatePicker";
 import { useResizableChatInput } from "../lib/useResizableChatInput";
 import { assistantAvatarState } from "../lib/assistantAvatar";
 import { resolveCharacterPortrait } from "../lib/characterPortrait";
@@ -223,6 +230,11 @@ export function ChatView({
   const [chatModelId, setChatModelId] = useState(
     settings.activeChatModelId || settings.chatModels[0]?.id || "",
   );
+  // 当前卡里选中的模型名（2026-12-01）：选择器摊开后是「卡 + 模型」两级，
+  // 高亮要用两者一起算，否则同卡内换模型后高亮不会跟着走。
+  const activeChatModelName = (
+    settings.chatModels.find((one) => one.id === chatModelId) || settings.chatModels[0]
+  )?.modelName || "";
   const generationPreferences = useGenerationPreferences(threadId);
   const [showPromptTemplates, setShowPromptTemplates] = useState(false);  // 提示词模版工作台弹窗
   const [promptTemplateItems, setPromptTemplateItems] = useState<PromptTemplate[]>([]);
@@ -257,17 +269,24 @@ export function ChatView({
   // 当前视频模型（videoModels）：选中的或第一个，传给 agent 的视频工具
   const vm = (settings.videoModels || []).find((m) => m.id === settings.activeVideoModelId) || (settings.videoModels || [])[0];
   const videoModel = { baseUrl: vm?.baseUrl || "", apiKey: vm?.apiKey || "", modelName: vm?.modelName || "", proxyMode: vm?.proxyMode };
+  // 当前音频模型（audioModels，2026-12-01 新增）：选中的或第一个。
+  const am = (settings.audioModels || []).find((m) => m.id === settings.activeAudioModelId) || (settings.audioModels || [])[0];
   // ComfyUI 节点面板
   const [showComfy, setShowComfy] = useState(false);
   const [comfyRunning, setComfyRunning] = useState(false);
   const [comfyMsg, setComfyMsg] = useState("");
-  // Toast 队列：系统消息（LoRA 应用、ComfyUI 提交、报错等）用 2s 自动消失悬浮窗
+  // Toast 队列：系统消息（LoRA 应用、ComfyUI 提交、报错等）自动消失悬浮窗。
+  // 停留时间随内容长度自适应（2026-11-30）：多行明细如「已更新参数 1/1 项」若也 2.2s
+  // 就消失，用户根本读不完——但它又不该因此重回对话流占上下文。
   const [toasts, setToasts] = useState<Array<{ id: number; msg: string; kind: "info" | "error" | "success" }>>([]);
   const toastIdRef = useRef(0);
   const showToast = useCallback((msg: string, kind: "info" | "error" | "success" = "info") => {
     const id = ++toastIdRef.current;
     setToasts((prev) => [...prev, { id, msg, kind }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 2200);
+    const lines = msg.split("\n").length;
+    // 基线 2.2s；每多一行加 0.9s；上限 9s（再长就是该进对话的内容了）
+    const ttl = Math.min(9000, 2200 + Math.max(0, lines - 1) * 900);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), ttl);
   }, []);
   // 工作流工具卡：ChatView 始终挂载，兜底监听 laf-canvas-workflow-tool，
   // 避免 Canvas 未挂载时事件丢失（Canvas 是 lazy 加载的）。
@@ -722,8 +741,14 @@ export function ChatView({
       .finally(() => setIndexingDoc(false));
   };
 
+  // /w 浮层右上角刷新：模板在别处保存后这里能即时跟上，不必重开对话。
+  // 刷新内核走纯函数 templateRefreshState：失败保留旧列表，用户可重试。
+  const reloadTemplates = useCallback(async () => {
+    const state = await templateRefreshState(listTemplates, templates, setTemplates);
+    if (!state.ok) pushBot("刷新模板列表失败，请稍后重试。");
+  }, [templates, pushBot]);
   useEffect(() => {
-    listTemplates().then((r) => setTemplates(r.items)).catch(() => {});
+    void templateRefreshState(listTemplates, [], setTemplates);
   }, []);
 
   // 提示词模版（2026-10-25）：内置只读 + 我的模版；工作台/选择器共用同一份。
@@ -732,7 +757,9 @@ export function ChatView({
       .then((r) => { setPromptTemplateItems(r.items); setPromptTemplateBuiltins(r.builtins); })
       .catch(() => {});
   }, []);
-  useEffect(() => { void reloadPromptTemplates(); }, [reloadPromptTemplates]);
+  // 语言变化 ⇒ builtin 模版投影重取（后端按 user_state 语言出稿）
+  const langKey = (settings.uiLang ?? "zh") + "/" + (settings.genLang ?? "follow");
+  useEffect(() => { void reloadPromptTemplates(); }, [reloadPromptTemplates, langKey]);
 
   // 旧「生图风格存档」一次性迁移（2026-10-25）：内容原样搬进自定义模版的追加段，
   // 选中关系跟着搬；失败保留旧数据下轮再试（不丢用户资产）。
@@ -1225,8 +1252,9 @@ export function ChatView({
                   onRun={() => runWorkflow(m.id)}
                   onNotify={showToast}
                   onOrchestrate={() => {
-                    // 「AI 编排」：往输入框填入 /a 模板名 ，用户补充需求后发送即走编排
+                    setCanvasInputFolded(false);
                     richRef.current?.insertText(`/a ${m.workflow!.templateName} `);
+                    showToast("已填入编排命令，请补充需求后按 Enter 发送");
                   }}
                 />
               ) : m.portsPlan ? (
@@ -1235,6 +1263,7 @@ export function ChatView({
                   onApply={() => applyWorkflowOps(m.id)}
                   onIgnore={() => ignoreWorkflowOps(m.id)}
                   onEditOp={(opIndex, value) => editWorkflowOp(m.id, opIndex, value)}
+                  onDelete={() => handleDeleteMessage(m.id)}
                 />
               ) : m.inspiration ? (
                 <InspirationCard
@@ -1312,11 +1341,16 @@ export function ChatView({
               <span className="chat-message-end" data-message-end={m.id} aria-hidden="true" />
               </div>
             ))}
-          {/* Toast 悬浮层 */}
+          {/* Toast 悬浮层：多行明细（含换行）用 multi 样式，左对齐并停留更久 */}
           {toasts.length > 0 && (
             <div className="canvas-toast-container">
               {toasts.map((t) => (
-                <div key={t.id} className={`canvas-toast ${t.kind === "info" ? "" : t.kind}`}>{t.msg}</div>
+                <div
+                  key={t.id}
+                  className={`canvas-toast ${t.kind === "info" ? "" : t.kind}${t.msg.includes("\n") ? " multi" : ""}`}
+                >
+                  {t.msg}
+                </div>
               ))}
             </div>
           )}
@@ -1370,13 +1404,24 @@ export function ChatView({
               <div className="tpl-picker">
                 <div className="tpl-picker-head">
                   <span>选择工作流模板</span>
-                  <button
-                    className="icon-btn"
-                    style={{ background: "transparent", color: "var(--text)" }}
-                    onClick={() => setShowPicker(false)}
-                  >
-                    <X size={15} />
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                    <button
+                      className="icon-btn"
+                      title="刷新模板列表"
+                      aria-label="刷新模板列表"
+                      style={{ background: "transparent", color: "var(--text)" }}
+                      onClick={() => { void reloadTemplates(); }}
+                    >
+                      <RefreshCw size={14} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      style={{ background: "transparent", color: "var(--text)" }}
+                      onClick={() => setShowPicker(false)}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
                 </div>
                 {templates.length === 0 ? (
                   <p style={{ color: "var(--text-muted)", fontSize: 13, padding: "8px 12px" }}>
@@ -1544,10 +1589,55 @@ export function ChatView({
           <ModelSwitcher
             icon={<MessagesSquare size={18} />}
             label="对话模型"
-            items={settings.chatModels.map((m) => ({ id: m.id!, name: modelDisplayName(m) }))}
-            activeId={chatModelId}
+            // 🔴 把渠道卡摊开成"每模型一项"（2026-12-01 用户报障）：
+            // 号池一张卡挂多个模型，早先在选择器里只显示一个卡名，
+            // 用户根本选不到里面的具体模型。
+            items={expandChatModelCards(settings.chatModels).map((m) => ({
+              id: m.id ? entryValue(m.id, m.modelName) : m.modelName,
+              name: m.name,
+              // 只标「视觉」：这个选择器本身就是选对话模型，
+              // 每条再标「对话」是噪声；能不能看图才是需要一眼看到的差异。
+              vision: canReadImages(m.modelName, {
+                kind: (m as { kind?: string }).kind,
+                supportsImage: (m as { supportsImage?: boolean }).supportsImage,
+              }),
+            }))}
+            // 🔴 按渠道分组（2026-12-01 用户要求）：
+            // 「地址一致但模型名不一致的帮忙放在一起」——分组规则见
+            // `lib/modelGrouping.ts` 的文档。先摊开再分组，
+            // 否则组里仍然只有一个卡名。
+            groups={groupChatModels(expandChatModelCards(settings.chatModels)).map((group) => ({
+              title: group.title,
+              subtitle: group.subtitle,
+              items: group.items.map((m) => ({
+                id: m.id ? entryValue(m.id, m.modelName) : m.modelName,
+                name: m.name,
+                vision: canReadImages(m.modelName, {
+                  kind: (m as { kind?: string }).kind,
+                  supportsImage: (m as { supportsImage?: boolean }).supportsImage,
+                }),
+              })),
+            }))}
+            activeId={chatModelId
+              // 当前选中的是"卡 + 模型"；没摊开时退回卡 id。
+              ? entryValue(chatModelId, activeChatModelName)
+              : ""}
             emptyHint="未配置对话模型（去设置添加）"
-            onPick={(id) => { setChatModelId(id); update({ activeChatModelId: id }); }}
+            onPick={(value) => {
+              // 取值形如 `卡片id::模型名`：既要切卡，也要切卡内当前模型。
+              const { cardId, modelName } = parseEntryValue(value);
+              setChatModelId(cardId);
+              if (modelName) {
+                // 卡内换模型 = 改这张卡的 `modelName`（对话链只读它）。
+                update({
+                  activeChatModelId: cardId,
+                  chatModels: settings.chatModels.map((one) =>
+                    one.id === cardId ? { ...one, modelName } : one),
+                });
+              } else {
+                update({ activeChatModelId: cardId });
+              }
+            }}
           />
           <ModelSwitcher
             icon={<Sparkles size={18} />}
@@ -1556,6 +1646,17 @@ export function ChatView({
             activeId={modelId}
             emptyHint="未配置生图模型（去设置添加）"
             onPick={(id) => { setModelId(id); update({ activeImageModelId: id }); }}
+          />
+          {/* 🔴 生成音频（2026-12-01 用户要求）：
+              位置明确要求「生图和生成视频按钮的中间」。
+              以前没有这一类，`audioModels` 是这次新加的设置项。 */}
+          <ModelSwitcher
+            icon={<AudioLines size={18} />}
+            label="音频模型"
+            items={(settings.audioModels || []).map((m) => ({ id: m.id, name: modelDisplayName(m) }))}
+            activeId={am?.id || ""}
+            emptyHint="未配置音频模型（去设置添加）"
+            onPick={(id) => update({ activeAudioModelId: id })}
           />
           <ModelSwitcher
             icon={<Film size={18} />}
@@ -1798,7 +1899,7 @@ export function ChatView({
             embed,
           }}
           promptTemplateBuiltins={promptTemplateBuiltins}
-          promptTemplateItems={promptTemplateItems}
+          promptTemplateItems={promptTemplateItems} styleLoraGroups={settings.styleLoraGroups || []} onStyleLoraGroupsChange={(groups) => update({ styleLoraGroups: groups })}
           onPersist={(preset) => {
             // 面板开着才即时落盘；面板关着时由 onPortraitReady 暂存并弹确认窗。
             if (mediaInsertOpenRef.current) applyMediaInsertPreset(preset, false);

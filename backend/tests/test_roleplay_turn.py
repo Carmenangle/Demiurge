@@ -2429,3 +2429,24 @@ def test_link_shot_moves_marks_previous_rec_in_text_order():
     assert recs[1]["bridge_prev_slot"] == "a"
 
     assert recs[2]["bridge_prev_slot"] == "b"
+
+
+def test_shot_rec_carries_channel_markers():
+    """第 134 刀出口锁：通道标记若漏拷，前端永远拿不到 ⇒ 关槽静默失效（仍提交 ComfyUI）。"""
+    rec = roleplay_turn._illustrate_rec({
+        "prompt": "p", "motion": 1, "actors": [], "anchor": "锚点",
+        "video_mode": "shots", "shot_sequence_id": "seq", "shot_index": 0,
+        "image_channel": "cloud", "video_channel": "cloud",
+    }, repo_id="r", turn=2, turn_id="t", anchor_offset=10, index=0)
+    assert rec["image_channel"] == "cloud"
+    assert rec["video_channel"] == "cloud"
+
+
+def test_shot_rec_without_channel_markers_stays_byte_identical():
+    """槽全开 ⇒ 不写通道键 ⇒ rec 与改造前逐字节相同（零回归锁）。"""
+    rec = roleplay_turn._illustrate_rec({
+        "prompt": "p", "motion": 1, "actors": [], "anchor": "锚点",
+        "video_mode": "shots", "shot_sequence_id": "seq", "shot_index": 0,
+    }, repo_id="r", turn=2, turn_id="t", anchor_offset=10, index=0)
+    assert "image_channel" not in rec
+    assert "video_channel" not in rec

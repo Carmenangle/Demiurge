@@ -13,6 +13,7 @@
 纯字符串构造，无副作用，可直接单测。
 """
 import re
+from collections.abc import AsyncIterator, Iterable, Iterator
 from urllib.parse import quote, urlencode
 
 from app import config
@@ -65,3 +66,65 @@ def normalize_wire(text: str) -> str:
 def normalize_wire_bytes(raw: bytes) -> bytes:
     """`normalize_wire` 的字节口径，供 JSON 响应出口直接改写（省掉解码再编码）。"""
     return _WIRE_BYTES.sub(rb"\1", raw)
+
+
+# ── 流式改写（2026-11-29 审计 P3） ────────────────────────────────────────────
+# 中间件逐块透传改写 JSON 响应的属主。回拖窗口必须 ≥ 最长完整匹配（上界 48B：
+# "https://localhost:65535/api/comfyui/local-view?"），保证结尾的「半条匹配」
+# （会被后续字节补全的前缀，长度 < 完整匹配上界）整体落在回拖区、绝不把半条
+# 发射出去。改动正则要一起核这个数。
+STREAM_WITHHOLD_BYTES = 64
+
+
+def _rewrite_head(data: bytes) -> tuple[bytes, int]:
+    """改写 data 的「已定」前缀，返回 (改写输出, 未定起点 cut)。
+
+    `finditer` 找到的都是**完整匹配＝终态**（本模式无可变尾，后续字节不会把它
+    接长），即使末尾落在回拖区内也照发，cut 前移到它的末尾；cut 之后留给下一轮。
+    """
+    cut = len(data) - STREAM_WITHHOLD_BYTES
+    out = bytearray()
+    pos = 0
+    for m in _WIRE_BYTES.finditer(data):
+        if m.end() > cut:
+            cut = m.end()
+        out += data[pos:m.start()]
+        out += m.group(1)
+        pos = m.end()
+    out += data[pos:cut]
+    return bytes(out), cut
+
+
+def rewrite_stream(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """`normalize_wire_bytes` 的流式口径：逐块透传改写，内存 O(窗口+单块)。
+
+    与整块口径逐字节等价（含跨块匹配）——test_view_urls 的任意切块穷举锁住。
+    """
+    tail = b""
+    for chunk in chunks:
+        data = tail + chunk
+        if len(data) <= STREAM_WITHHOLD_BYTES:
+            tail = data                      # 窗口未满不发射（小块流内存仍以单块为界）
+            continue
+        out, cut = _rewrite_head(data)
+        if out:
+            yield out
+        tail = data[cut:]
+    if tail:
+        yield normalize_wire_bytes(tail)     # 收尾：不会再有后续字节，回拖区整体定案
+
+
+async def arewrite_stream(achunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """`rewrite_stream` 的异步口径（响应 body_iterator 直接喂），语义逐字一致。"""
+    tail = b""
+    async for chunk in achunks:
+        data = tail + chunk
+        if len(data) <= STREAM_WITHHOLD_BYTES:
+            tail = data
+            continue
+        out, cut = _rewrite_head(data)
+        if out:
+            yield out
+        tail = data[cut:]
+    if tail:
+        yield normalize_wire_bytes(tail)

@@ -3,8 +3,8 @@
 把判据选出的锚点数组转成**按正文序的镜头清单**：
 
 - `cut`：本锚点单图动态延伸，下一锚点硬切进入；
-- `move`：本锚点到下一锚点的双图运镜（下一锚点必须存在、原文相邻、同场景、
-  `transition_desc` 非空）；
+- `move`：本锚点到下一锚点的单图连续运镜（下一锚点必须存在、原文相邻、同场景、
+  `transition_desc` 非空）；首尾帧已搁置，旧实现仅供老作品兼容；
 - `move_single`：本锚点单图运镜（`transition_desc` 必填），下一锚点硬切进入。
 
 降级一律向 `cut` 收（硬切最多是少一次运镜；错误的 move 会把单图空间逼成乱晃）。
@@ -24,7 +24,7 @@ _MIN_SHOT_S = 3
 _MAX_SHOT_S = 15
 # 2026-11-09 离线模拟定案：不同镜头能承受的时长不同——
 # cut＝单图固定机位动态延伸，过长必然让模型在单图空间里自造运动（用户 8s 样片即此症），
-# 故上限收到 6s；move_single＝单图一条连续运镜，4–10s；move＝双图首尾帧，5–15s。
+# 故上限收到 6s；move_single＝单图一条连续运镜，4–10s；move＝跨锚点单图运镜，5–15s。
 _SHOT_LIMITS: dict[str, tuple[int, int]] = {
     # 环境镜要沿主动线走完空间，太短会像「原地抖一下」⇒ 下限 5s。
     "establish": (5, 10),
@@ -77,13 +77,25 @@ def _beat_score(anchor: str, beat: dict) -> tuple[int, int]:
 
 
 _PERSON_SIGNAL_RE = re.compile(
-    r"她|他|你|我|姑娘|女人|男人|女子|男子|身影|人影|背影|孩童|孩子|蛮啾|人物",
+    r"她|他|你|我|姑娘|女人|男人|女子|男子|身影|人影|背影|孩童|孩子|人物",
 )
-_BODY_SIGNAL_RE = re.compile(r"手|脸|肩|眼|瞳|眸|唇|脚|腿|臂|腕|指|发|耳")
+_BODY_SIGNAL_RE = re.compile(r"手|脸|肩|眼|瞳|眸|唇|脚(?!步声|步)|腿|臂|腕|指|发|耳")
 
 
 def _has_person_signal(text: str) -> bool:
-    """粗判一段文字里有没有人物/身体局部；用来防止纯环境段抢走人物镜的图片位置。"""
+    """粗判一段文字里有没有人物/身体局部；用来防止纯环境段抢走人物镜的图片位置。
+
+    🔴 T174-3（2026-11-25）：**不得把作品专名写进本词表**。此前表里混进了一个群演/
+    吉祥物专名，于是「仓库的窗子被<那个群演>用旧帆布蒙了一半…」这种纯环境锚点被判成
+    "有人物" ⇒ `environment_only_establish` 返回 False ⇒ 空镜出人。
+    词表只收**通用**人称与身体部位；专名属于作品数据，不进代码。
+
+    ⚠ T175（2026-11-26）：`脚` 单字会把**听觉**信号判成身体入画（「脚步声」整句被判
+    "有人物"）⇒ 声音类锚点永远排不进环境帧 ⇒ 模型画出不存在的人。现在只排除
+    「脚步声/脚声」，真·身体入画（脚踝/赤脚/脚尖）照旧算。
+    ⚠ 这只是**粗判**（服务于「防抢位」与「环境帧判定」），不是语义理解；单字匹配必然
+      有假阳性/假阴性，宁可漏判也不要凭空造人。
+    """
     return bool(_PERSON_SIGNAL_RE.search(text or "") or _BODY_SIGNAL_RE.search(text or ""))
 
 
@@ -101,6 +113,50 @@ def _beat_seconds(beat: dict) -> int:
         return 2
 
 
+def _beat_index_at(beats: list[dict], second: int) -> int:
+    """第 `second` 秒落在哪一段：段界按 `_beat_seconds` 累加（与视频 ④ 同源）。"""
+    cursor = 0
+    for index, beat in enumerate(beats):
+        duration = _beat_seconds(beat)
+        if cursor <= second < cursor + duration:
+            return index
+        cursor += duration
+    return max(0, len(beats) - 1)
+
+
+def _pick_image_beat(start_anchor: str, beats: list[dict],
+                     image_timing: str) -> tuple[int, int, str]:
+    """图片锁定在哪一拍：返回 (拍下标, 秒数, timing)。
+
+    ⚠ 这是「图片＝视频第 N 秒」的**唯一选拍口**：`resolve_image_position`（元信息秒数）
+    与 `image_beat`（该拍画面要件）必须共用它，否则秒数与拍内容各算一遍会漂移。
+    """
+    total = sum(_beat_seconds(beat) for beat in beats)
+    timing = str(image_timing or "start").strip().lower()
+    if timing == "end":
+        return max(0, len(beats) - 1), total, "end"
+    if timing == "mid":
+        second = max(1, total // 2)
+        return _beat_index_at(beats, second), second, "mid"
+    best_index, best_score = 0, (-1, -1)
+    for index, beat in enumerate(beats):
+        score = _beat_score(start_anchor, beat)
+        if score > best_score:
+            best_index, best_score = index, score
+    # 尾句没有动作命中、锚点里有人物 ⇒ 纯环境段不能占图片位（用户 2026-11-10 实锤：
+    # 神权镜0/4/5 图片是人物，却被 0s 的空院/货车段抢走）。找第一段有人物信号的 beat。
+    if (best_score[0] == 0 and _has_person_signal(start_anchor)
+            and not _has_person_signal(_beat_text(beats[0]))):
+        for index, beat in enumerate(beats):
+            if _has_person_signal(_beat_text(beat)):
+                best_index = index
+                break
+    if best_index <= 0:
+        return 0, 0, "start"
+    second = sum(_beat_seconds(beat) for beat in beats[:best_index])
+    return best_index, second, "at"
+
+
 def resolve_image_position(item: "ShotPlanItem") -> tuple[int, str]:
     """图片在本镜里的**实际秒数**与位置。
 
@@ -109,35 +165,285 @@ def resolve_image_position(item: "ShotPlanItem") -> tuple[int, str]:
     不能塞进视频的第 1 段）。这里用锚点与 beats 的二元组匹配选段：
     - end ⇒ 末段；mid ⇒ 中点；start ⇒ 与锚点最匹配的那一段（通常是第 2 段）。
     """
-    # move 是双图首尾帧：两张图分别是起点/终点，不存在「图片落在中段」。
-    if item.shot_type == "move":
-        return 0, "start"
     beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
     if not beats:
         return image_time_second(item.duration_s, item.image_timing), item.image_timing
-    total = sum(_beat_seconds(beat) for beat in beats)
-    timing = str(item.image_timing or "start").strip().lower()
-    if timing == "end":
-        return total, "end"
-    if timing == "mid":
-        return max(1, total // 2), "mid"
-    best_index, best_score = 0, (-1, -1)
+    _index, second, timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+    return second, timing
+
+
+def image_beat(item: "ShotPlanItem") -> dict | None:
+    """图片所在那一拍的 beat（与 `resolve_image_position` 同一套选拍）。
+
+    图片已锁在视频第 N 秒，那一拍的景别/画面细节就该是本帧的构图与场景依据。
+    `move` 已与 `move_single` 同为单图运镜，按本镜 beats 选图；无 beats ⇒ 空。
+    """
+    beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
+    if not beats:
+        return None
+    index, _second, _timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+    if index < 0 or index >= len(beats):
+        return None
+    return beats[index]
+
+
+# 景别核心词（**最长优先**：大远景/中近景/大特写必须先于 远景/近景/特写 命中）。
+# 只用于判断「该拍与整镜是不是换了一个景别」，不参与渲染。
+_SHOT_SIZE_CORES = (
+    "大远景", "大特写", "中远景", "中近景", "远景", "全景", "中景", "近景", "特写", "全身", "半身",
+)
+
+
+def framing_core(text: str) -> str:
+    """景别核心词（判据的 framing 常把姿态/光源/机位混在同一串里）。取不到 ⇒ 空串。"""
+    src = str(text or "")
+    for core in _SHOT_SIZE_CORES:
+        if core in src:
+            return core
+    return ""
+
+
+def image_beat_framing(item: "ShotPlanItem") -> str:
+    """图片所在拍**应当生效**的景别（空＝不覆盖锚点整镜 framing）。
+
+    ⚠ 只在「该拍与整镜的核心景别不同」时返回——同一景别的措辞细化（`中景，侧身偏头` →
+      `中景，侧身`、`中景` → `中景，两人交叠姿势`）不覆盖：那串里混的是姿态/光源，不是
+      景别，拿它当构图会把「两人交叠姿势」写进构图槽。锚点没有景别词时照常采用该拍值。
+    """
+    beat = image_beat(item)
+    if not isinstance(beat, dict):
+        return ""
+    value = str(beat.get("framing") or "").strip()
+    if not value:
+        return ""
+    anchor_core = framing_core(getattr(item, "framing", ""))
+    beat_core = framing_core(value)
+    if anchor_core and beat_core and anchor_core == beat_core:
+        return ""
+    return value
+
+
+def environment_only_establish(shot_type: object, anchor: str) -> bool:
+    """T171 不变量：`establish` + 锚点**没有人物/身体信号** ⇒ 本帧人物清单必须为空。
+
+    ⚠ 不是「所有 establish 都清人」：判据会把「她把剑搁在门后」也标成 establish，
+      那种锚点点名了角色，2026-11-11 用户定案要保留条目外貌（否则只剩 A woman）。
+      只有**纯环境锚点**才清——这也是 T171 验收的原话（「锚点纯环境的 establish 镜」）。
+    """
+    return (
+        scene_illustration.normalize_shot_type(shot_type) == "establish"
+        and not _has_person_signal(str(anchor or ""))
+    )
+
+
+def frame_scope_for_item(item: "ShotPlanItem") -> dict:
+    """本帧取材窗口（**图片与视频节拍同源同界**的唯一计算口，T171）。
+
+    窗口＝图片所锁那一拍：`_pick_image_beat` 与视频 ④ 的拍窗口共用 `_beat_seconds`
+    累加口径，因此这里给出的 `beat_start_s/beat_end_s` 就是视频提示词里「[Xs–Ys｜…]」
+    那一行；自检见 `frame_scope_alignment_errors`。无 beats ⇒ 窗口＝整镜。
+    """
+    beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
+    second = max(0, int(item.image_time_s or 0))
+    if not beats:
+        return {
+            "source": "anchor",
+            "second": second,
+            "beat_index": None,
+            "beat_start_s": 0,
+            "beat_end_s": max(1, int(item.duration_s or 1)),
+        }
+    index, _second, timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+    start = sum(_beat_seconds(beat) for beat in beats[:index])
+    return {
+        "source": "beat",
+        "second": second,
+        "beat_index": index,
+        "beat_start_s": start,
+        "beat_end_s": start + _beat_seconds(beats[index]),
+        "timing": timing,
+    }
+
+
+def frame_scope_alignment_errors(item: "ShotPlanItem", scope: dict) -> list[str]:
+    """窗口自检（T171 验收「可断言同一组偏移量」）：空表＝图片落在自己那一拍内。"""
+    errors: list[str] = []
+    start = int(scope.get("beat_start_s") or 0)
+    end = int(scope.get("beat_end_s") or 0)
+    second = int(item.image_time_s or 0)
+    if second != int(scope.get("second") or 0):
+        # 窗口是**这一镜**算出来的：秒数不同源 ⇒ 手上拿的是别人的窗口（或已过期）。
+        errors.append(
+            f"镜 {item.shot_index}：窗口秒数 {scope.get('second')} 与图片秒数 {second} 不同源"
+        )
+    if end <= start:
+        errors.append(f"镜 {item.shot_index}：节拍窗口非法（{start}s–{end}s）")
+    elif not start <= second <= end:
+        errors.append(
+            f"镜 {item.shot_index}：图片锁定第 {second} 秒不在本拍窗口 {start}s–{end}s 内"
+        )
+    beat = image_beat(item)
+    if beat is not None and scope.get("source") == "beat":
+        beats = [b for b in (item.video_beats or []) if isinstance(b, dict)]
+        index = scope.get("beat_index")
+        if isinstance(index, int) and 0 <= index < len(beats) and beats[index] is not beat:
+            errors.append(f"镜 {item.shot_index}：窗口与 image_beat 选拍结果不是同一拍")
+    return errors
+
+# T174-1（2026-11-25）：节拍落点观测。
+# 判据被要求写「本关键帧内部时间轴」，实际给的是**整段**的时间轴 ⇒ 跨镜铺垫被塞进各镜
+# 第 0 拍（实测某镜第 0 拍的动作发生在锚点之前 40+ 字处，属上一镜）。代码侧**无法可靠
+# 判定归属**：beats 是改写文本、不是原文引用，片段命中率实测约 50% —— 严阈值会漏报、
+# 宽阈值会误报。⇒ 这里**只产观测**，绝不据此删改任何一拍（误判丢内容比「看得出问题」更坏）。
+# 完整解法需要判据为每拍给出正文出处（见交接任务书 T174-1 的后续方向）。
+_BEAT_SCOPE_MIN_SEGMENT = 5     # 片段最短字数：短于此会大面积误命中通用词
+_BEAT_SCOPE_CONFIRM_HITS = 2    # 至少这么多片段命中才认为落点可判读
+
+
+def _beat_scope_segments(beat: dict) -> list[str]:
+    """一拍里可用于正文定位的片段（描述＋主体动作，按标点切开后取够长的）。"""
+    blob = f"{beat.get('description') or ''}；{beat.get('subject_motion') or ''}"
+    parts = re.split(r"[，。；、：,.;:！？!?（）()\[\]]", blob)
+    return [part.strip() for part in parts if len(part.strip()) >= _BEAT_SCOPE_MIN_SEGMENT]
+
+
+def beat_scope_report(text: str, item: "ShotPlanItem") -> list[dict]:
+    """每拍在正文里的**近似落点**（T174-1 · 只观测，不改产物）。
+
+    `verdict` 取值：
+    - `before_anchor`：命中的片段**全部**落在锚点偏移之前 ⇒ 该拍疑似演上一镜的内容；
+    - `inside`：命中片段全部落在本镜区间（锚点 → 下一锚点）；
+    - `after_scope`：命中片段全部落在本镜区间之后；
+    - `straddles`：命中片段横跨区间边界；
+    - `unknown`：命中不足 `_BEAT_SCOPE_CONFIRM_HITS`（低命中率是常态，宁缺勿猜）。
+
+    ⚠ 本函数**不修改** `item`、不返回"应删除哪拍"。调用方只能把它当 trace 观测写出去。
+    """
+    body = str(text or "")
+    start = item.start_offset
+    end = item.end_offset
+    out: list[dict] = []
+    beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
     for index, beat in enumerate(beats):
-        score = _beat_score(item.start_anchor, beat)
-        if score > best_score:
-            best_index, best_score = index, score
-    # 尾句没有动作命中、锚点里有人物 ⇒ 纯环境段不能占图片位（用户 2026-11-10 实锤：
-    # 神权镜0/4/5 图片是人物，却被 0s 的空院/货车段抢走）。找第一段有人物信号的 beat。
-    if (best_score[0] == 0 and _has_person_signal(item.start_anchor)
-            and not _has_person_signal(_beat_text(beats[0]))):
-        for index, beat in enumerate(beats):
-            if _has_person_signal(_beat_text(beat)):
-                best_index = index
-                break
-    if best_index <= 0:
-        return 0, "start"
-    second = sum(_beat_seconds(beat) for beat in beats[:best_index])
-    return second, "at"
+        segments = _beat_scope_segments(beat)
+        offsets = [pos for pos in (body.find(seg) for seg in segments) if pos >= 0]
+        entry: dict = {
+            "beat_index": index,
+            "hits": len(offsets),
+            "segments": len(segments),
+            "offset": min(offsets) if offsets else -1,
+            "verdict": "unknown",
+        }
+        if len(offsets) >= _BEAT_SCOPE_CONFIRM_HITS and start is not None:
+            lowest, highest = min(offsets), max(offsets)
+            if end is not None and lowest >= start and highest < end:
+                entry["verdict"] = "inside"
+            elif highest < start:
+                entry["verdict"] = "before_anchor"
+            elif end is not None and lowest >= end:
+                entry["verdict"] = "after_scope"
+            else:
+                entry["verdict"] = "straddles"
+        out.append(entry)
+    return out
+
+
+def beat_source_report(text: str, item: "ShotPlanItem") -> list[dict]:
+    """逐字 source 的本镜窗口校验；缺 source 保持 unknown，不拒绝旧数据。"""
+    body = str(text or "")
+    start = item.start_offset
+    end = item.scope_end_offset
+    if start is not None and item.start_anchor:
+        start = max(0, start - len(item.start_anchor))
+    report: list[dict] = []
+    for index, beat in enumerate(item.video_beats or []):
+        sources = scene_illustration.beat_sources(beat) if isinstance(beat, dict) else []
+        checks = []
+        for source in sources:
+            offset = body.find(source)
+            if start is None or end is None:
+                verdict = "unknown"
+            else:
+                inside = body.find(source, start, end)
+                if inside >= 0:
+                    offset = inside
+                    verdict = "inside"
+                else:
+                    verdict = "out_of_scope"
+            checks.append({
+                "source": source, "offset": offset, "verdict": verdict,
+                "too_long": len(source) > 40,
+            })
+        report.append({
+            "beat_index": index, "source_count": len(checks), "sources": checks,
+            "verdict": (
+                "out_of_scope" if any(check["verdict"] == "out_of_scope" for check in checks)
+                else "inside" if checks and all(check["verdict"] == "inside" for check in checks)
+                else "unknown"
+            ),
+        })
+    return report
+
+
+# 生成输出语言（2026-11-29）：「本拍画面」注记进图片提示词，非 zh 用对应语言
+# （zh 包 = 改前字面量，字节等价）。景别值本身来自判据/骨架（zh 数据），保持原样。
+_BEAT_NOTE_PACKS: dict[str, dict[str, str]] = {
+    "zh": {
+        "where_s": "第 {second} 秒", "where_first": "首帧",
+        "note": (
+            "【本拍画面】图片1＝视频{where}这一拍：景别 {value}；"
+            "这一拍景别只用于本帧构图，人物姿态与动作结果仍只取上面的本帧落点，不写运镜与过程"
+        ),
+    },
+    "en": {
+        "where_s": "second {second}", "where_first": "the opening frame",
+        "note": (
+            "[This beat's frame] image 1 = the beat at {where} of the video: shot size {value}; "
+            "this size is for this frame's composition only — pose and action outcome still follow "
+            "this frame's landing note above; no camera motion, no process"
+        ),
+    },
+    "ja": {
+        "where_s": "{second} 秒", "where_first": "冒頭フレーム",
+        "note": (
+            "【この拍の画面】画像1＝動画の {where} のこの拍：ショットサイズ {value}。"
+            "このサイズは本フレームの構図だけに使う。人物のポーズと動作の結果は上の本フレーム"
+            "ランディング注記に従い、カメラワークと過程は書かない"
+        ),
+    },
+    "ko": {
+        "where_s": "{second}초", "where_first": "첫 프레임",
+        "note": (
+            "[이 비트의 화면] 이미지 1 = 영상의 {where} 비트: 숏 크기 {value}. "
+            "이 크기는 이 프레임 구도에만 사용하며, 인물 포즈와 동작 결과는 위의 본 프레임 "
+            "랜딩 노트를 따르고 카메라 워크와 과정은 쓰지 않는다"
+        ),
+    },
+}
+
+
+def image_beat_note(beat: dict | None, second: int, framing: str | None = None,
+                    lang: str = "zh") -> str:
+    """图片所在拍的**画面依据**：只补景别与场景/道具/光线，不补动作过程。
+
+    图片是定格（`with_frame_focus` 已限定只取锚点这一句的静止结果），所以这里只搬
+    「这一拍用哪个景别、画面里有什么」；机位/运镜是时间维度的语言，⛔ 不进图片提示词。
+
+    `framing`：显式生效值。`None`（默认）＝回落到 beat 自身的 framing；传空串＝**明确不生效**
+    ⇒ 不产注（调用方传 `image_beat_framing()` 的结果，空即「同景别不覆盖」，此时写注会与
+    构图槽自相矛盾）。
+    """
+    if not isinstance(beat, dict):
+        return ""
+    value = (
+        str(framing).strip() if framing is not None
+        else str(beat.get("framing") or "").strip()
+    )
+    if not value:
+        return ""
+    pk = _BEAT_NOTE_PACKS.get(lang, _BEAT_NOTE_PACKS["zh"])
+    where = pk["where_s"].format(second=int(second)) if int(second or 0) > 0 else pk["where_first"]
+    return pk["note"].format(where=where, value=value)
 
 
 def image_position_for_anchor(anchor: dict) -> tuple[int, str]:
@@ -223,6 +529,52 @@ def beat_cast_text(beats: list[dict] | tuple[dict, ...] | None) -> str:
     return "\n".join(parts)
 
 
+# ── 主体人物性判定（第 115 刀 · 2026-11-14 用户实锤）──────────────────────────
+# 判据/状态稿会把「戒指（魔戒/粉戒/誓约戒）」这类**物件**与「蛮啾」这类**生物群像**
+# 点名成人物：戒指进了 characters 槽（参考绑定把一枚戒指锁成角色身份），蛮啾占了
+# 出场名单。人物槽（出场名单/角色绑定/参考绑定）只收人物；物件与群像保留在叙事与
+# 分镜拍里作画面内容。数据驱动：仓库出现新的非人实体时往集合/正则里补一行即可。
+NON_PERSON_SUBJECT_NAMES = frozenset({"蛮啾", "戒指", "魔戒"})
+NON_PERSON_SUBJECT_RE = re.compile(r"(?:戒|环|圈|绳|链)$")
+
+
+def is_person_subject(name: str) -> bool:
+    """主体名是否指向可绑定的**人物**（物件/群像 ⇒ False）。空名不是人物。"""
+    value = str(name or "").strip()
+    if not value:
+        return False
+    if value in NON_PERSON_SUBJECT_NAMES or NON_PERSON_SUBJECT_RE.search(value):
+        return False
+    return True
+
+
+def filter_person_subjects(names) -> list[str]:
+    """保序剔除非人物主体；其余逐字保留（零回归：人物名单不变）。"""
+    return [name for name in (names or []) if is_person_subject(name)]
+
+
+def narrator_subject_names(narrator: str) -> list[str]:
+    """叙事者的全部画面名（本名＋元语言别名），供第一人称主体剔除共用。"""
+    name = str(narrator or "").strip()
+    ordered = ([name] if name else []) + sorted(scene_illustration._NARRATOR_ALIASES)
+    return list(dict.fromkeys(ordered))
+
+
+def filter_narrator_subjects(
+    names, *, narrator: str = "", viewpoint: str = "",
+) -> list[str]:
+    """第一人称 ⇒ 叙事者（本名＋别名）不占画面主体；第三人称/未指明 ⇒ 原样保留。
+
+    与生产 `filter_anchor_subjects` 的第 2 步同口径，但只做剔除不做吸附/收敛——
+    供审阅 `_spec_for` 与生产各自的主体列表共用同一剔除口径（第 115 刀）。
+    """
+    values = [str(name).strip() for name in (names or []) if str(name).strip()]
+    if str(viewpoint or "") != "first_person":
+        return values
+    drop = set(narrator_subject_names(narrator))
+    return [name for name in values if name not in drop]
+
+
 def shot_cast_names(
     actors: list[str] | tuple[str, ...],
     subjects: list[str] | tuple[str, ...],
@@ -240,7 +592,9 @@ def shot_cast_names(
     known_set = set(known_names)
     scan = "\n".join([str(anchor_text or ""), beat_cast_text(beats)])
     named = [name for name in known_names if name and name in scan]
-    return list(dict.fromkeys([
+    # 第 115 刀：物件/群像（戒指/蛮啾）即便进了配置或点名也不占出场名单——
+    # 人物槽只收人物，画面内容留给叙事与分镜拍。
+    return filter_person_subjects(list(dict.fromkeys([
         *[str(name).strip() for name in (actors or []) if str(name).strip()],
         *[str(name).strip() for name in (subjects or []) if str(name).strip() in known_set],
         *[
@@ -248,7 +602,7 @@ def shot_cast_names(
             if str(name).strip() in known_set
         ],
         *named,
-    ]))
+    ])))
 
 
 # ── 分镜动作归属守卫（2026-11-11）────────────────────────────────────────────
@@ -351,13 +705,132 @@ def ownership_errors(
     return list(dict.fromkeys(errors))
 
 
-def with_frame_focus(narrative: str, anchor: str, second: int = 0) -> str:
+# 姿势可用性（第 146 刀续，2026-11-22 用户定案）：趴/跪/伏 + 臀呈现的姿势，
+# 双手必须留在臀部上，不能撑地/枕臂——手被占住，下一拍的掰开/进入/拉扯就接不上。
+_PRESENTING_SUPPORT_TERMS = ("趴", "跪", "伏", "膝", "俯身")
+_PRESENTING_HIP_TERMS = (
+    "臀肉翘", "臀翘", "翘臀", "撅臀", "臀部朝", "臀朝", "臀肉朝向", "臀肉亮出", "掰开臀",
+)
+_HANDS_OCCUPIED_TERMS = ("双手被绑", "反绑", "反剪", "被按住双手", "双手被按住")
+_PRESENTING_POSE_CONTRACT = (
+    "双手放在臀部上（可扶着/掰开臀瓣），不得撑地、枕在臂弯或占用双手；"
+    "膝/小腿着地，臀抬起，保持下一拍可直接进入/掰开的姿势"
+)
+
+
+def presenting_pose_contract(text: str) -> str:
+    """趴/跪/伏 + 臀呈现 ⇒ 返回手部姿势合同；否则空串（零回归）。
+
+    只做**姿势结构**判定（封闭词表：支撑面 + 臀呈现），不判断剧情语义；
+    明确写了双手被绑/被按住 ⇒ 不覆盖（手确实不在臀上）。
+    """
+    source = str(text or "")
+    if any(term in source for term in _HANDS_OCCUPIED_TERMS):
+        return ""
+    if not any(term in source for term in _PRESENTING_SUPPORT_TERMS):
+        return ""
+    if not any(term in source for term in _PRESENTING_HIP_TERMS):
+        return ""
+    return _PRESENTING_POSE_CONTRACT
+
+
+def _result_instant(anchor: str) -> str:
+    """锚点的**结果瞬间**＝尾句（与 `_beat_score` 同口径：动作通常在锚点最后一个分句）。
+
+    图片是定格（用户 2026-11-17：图片仅针对视频第几秒的分镜）：锚点本身常是连续动作
+    （「推到指上→粉光爬过→然后睁开眼」），本帧只定格其**最终既成状态**。这里取末句的
+    最后一个分句、剥掉「然后/接着」等先后连接词，作为本帧定格焦点交给模型收敛成静止结果。
+    ⚠ 只做**结构定位**（封闭：句读切分），不做开放域语义改写（过程→结果由 LLM 链完成）；
+    ⚠ 不依赖 beats（beats 会漂移成通用入场模板，锚点才是本帧画面的真源）。
+    """
+    text = (anchor or "").strip().strip("。！？!? ")
+    if not text:
+        return ""
+    last_sentence = re.split(r"[。！？!?]", text)[-1]
+    tail = re.split(r"[，,]", last_sentence)[-1].strip()
+    return re.sub(r"^(?:然后|接着|随后|于是|紧接着|继而|而后|最后)\s*", "", tail).strip()
+
+
+def _clean_scope_text(value: str) -> str:
+    """切分后的清理：折叠重复标点、压缩空行、去掉首尾分隔符。
+
+    T175 修（2026-11-26）：锚点从段落中间被挖掉后，拼接处会留下**重复标点**
+    （实测 `，，` 与 `。，`）。上下文是喂给模型读的，畸形标点会打断断句、
+    让上下文读起来像两件事混在一起。
+    """
+    cleaned = re.sub(r"([，,。！？!?；;])\s*(?=[，,。！？!?；;])", "", value or "")
+    cleaned = re.sub(r"\n{2,}", "\n", cleaned)
+    return cleaned.strip(" ，,。;；")
+
+
+def frame_scope_blocks(narrative: str, anchor: str) -> tuple[str, str, str]:
+    """把段落摘录切成「本帧入画 / 锚点之前 / 锚点之后」三块（T171 窗口 · T177 拆分）。
+
+    T171（2026-11-24）的根因不是提示词写得不够狠，而是**数据里没有窗口**：载荷里只有
+    「锚点句 + 整段叙事」的一锅粥，模型分不清「这是要画的」还是「这是上下文」，
+    于是按整段出画（`establish` 空镜出人、本帧带上下一镜独有细节都是这一条）。
+
+    🔴 T177（2026-11-27）：原来把锚点**前**和锚点**后**拼成一个字符串，统一贴
+    「不得画进本帧」。可这两块的语义相反：
+    - 前面是**已经发生过的动作**（不该画，只用于推断既成状态/服装/光线/位置）；
+    - 后面**可能是同一个画面的另一半**（该画）。
+    真机实测：锚点是「仓库外面的天彻底黑下来，帆布缝漏进的那一线光也没了」，
+    而紧接着的「灯把两个人的影子投在堆着白纱的墙上」被一起禁掉 ⇒ 模型只剩「墙变黑」可画，
+    上一镜的动作却被留成上下文。同理，空镜锚点后的人物细节（她跪在长椅前、肩带、颈圈）
+    也被禁，而判据的 `subjects` 明明说她在画面里。
+
+    ⚠ 只切分、不删字（2026-11-10 用户定案「不截成单句」仍然成立）：三块合起来一个字都没丢。
+    """
+    text = (narrative or "").strip()
+    needle = (anchor or "").strip()
+    if not text:
+        return needle, "", ""
+    if not needle:
+        return text, "", ""
+    index = text.find(needle)
+    if index < 0:
+        # 锚点被模糊定位/判据改写过：入画用锚点本身，整段退为锚点之前。
+        return needle, text, ""
+    before = _clean_scope_text(text[:index])
+    after = _clean_scope_text(text[index + len(needle):])
+    return needle, before, after
+
+
+def frame_scope_note(narrative: str, anchor: str) -> str:
+    """取材窗口的**载荷形态**（进模型 prompt 的唯一写法）：三块带显式标题。
+
+    ⚠ 「锚点之后」不做时间切分（试过取第一句，结果把「她走到石案边坐下」这种**后续动作**
+    也归成同一瞬间）。改为**按内容类型**约定：静态可见内容（光影/倒影/陈设/人物位置）
+    可用于补全本帧，其中的**动作过程**不得写入——这样「灯把两个人的影子投在墙上」可用，
+    「她走到石案边坐下」不用。
+    """
+    in_frame, before, after = frame_scope_blocks(narrative, anchor)
+    lines = [f"【本帧入画（只画这一块）】{in_frame}"]
+    if after:
+        lines.append(
+            "【锚点之后的同段补充（可据其补全本帧的静态可见内容：光影、倒影、陈设、"
+            "人物位置；⛔ 不得写入其中的动作过程，也不得画成动作序列）】" + after
+        )
+    if before:
+        lines.append(
+            "【锚点之前（已经发生，不得画进本帧；只用于推断既成状态、服装、光线与人物位置）】"
+            + before
+        )
+    return "\n".join(lines)
+
+
+def with_frame_focus(
+    narrative: str, anchor: str, second: int = 0, *, carry: str = "",
+    pose_contract: str = "",
+) -> str:
     """段落摘录**保持全文**，只在末尾追加「本帧落点」一行。
 
     用户 2026-11-10 定案：图片输入与高潮点生图同口径（锚点所在段落附近 +
     条目/状态事实），不截成单句；同段多镜靠这一行锚点定位各自那一帧。
     ⚠ 图片是**定格**：必须写「动作结果/静止状态」，不能把锚点里的
     连续动作原样交给模型（否则会画出「走过去→坐下→摊开」的过程）。
+    `carry`＝上一拍已成立的体位（分镜 `subject_motion`）；非空时追加
+    「【承接上一拍】」子句，只承接体位、不重画上一拍动作（第 146 刀）。
     """
     text = (narrative or "").strip()
     needle = (anchor or "").strip()
@@ -373,8 +846,86 @@ def with_frame_focus(narrative: str, anchor: str, second: int = 0) -> str:
         "不用 walking/entering/reaching 等进行时"
     )
     if needle:
+        # ①（2026-11-17 用户定案「①+②都落」）：锚点本身是连续动作时，「只取锚点这一句」
+        # 仍会把整句过程交给模型（镜06「推戒→粉光爬→然后睁眼」被画成动作序列）。这里**追加**
+        # 一条结果瞬间收敛子句：把焦点钉到锚点尾句的既成状态，指示模型把先后过程收敛成这一帧
+        # 的静止结果。⚠ 追加式：现有 marker 逐字保留（只取锚点这一句/不得画进本帧/不写过程），
+        # 锚点仍在结尾（既有锁全绿）；单句静态锚点 ⇒ 尾句即该句，子句是无副作用的澄清。
+        instant = _result_instant(needle)
+        if instant:
+            focus = (
+                f"{focus}；锚点若含连续动作，只定格其最终结果瞬间（{instant}这一秒已经呈现的既成状态），"
+                "把先后过程收敛成这一帧的静止结果，不得画成动作序列"
+            )
+        # ②（2026-11-21 用户定案「按落点秒切片」）：锚点句里连动的动作/姿势要素**按落点秒取用**——
+        # 跪坐+扶膝+前倾是首帧 ⇒ 首帧图只画这三项（解扣+起身属于下一拍，不画**不是缺陷**）；
+        # 落点秒定在解扣拍 ⇒ 首帧姿势仍成立（跪坐扶膝继续）+解扣当刻呈现。旧「收敛」指令的病
+        # 不是切，是**没有按秒切的规则**（镜02 只剩跪坐、扶膝前倾同秒要素也丢了）。
+        # ③ 无出处接触细节禁令（镜01「面颊紧贴木凳」：正文只写趴在长椅上偏过头，「紧贴」
+        # 是模型自造的接触）——「具体化必须有出处」落到接触细节层。
+        focus += (
+            "；锚点句里连动的动作与姿势要素**按落点秒取用**：落点秒之前已完成的动作写成既成状态"
+            "（结果仍在画面里，如跪坐扶膝的姿势在解扣拍仍然成立）；落点秒当刻的姿势是画面主体，"
+            "同一秒并发的姿势要素（跪坐+双手扶膝+身体前倾这类同时成立的体态）必须逐项写全、一项不丢；"
+            "落点秒之后才发生的动作（如解开外套、起身走向窗边属于下一拍）不画不写——按秒取舍后的提示词没有缺陷；"
+            "正文没写的身体接触细节（面颊紧贴、压住、贴住这类）不得自造"
+        )
+        # ④ 承接继承（镜03 体位推断，2026-11-21 用户定案）：段落里锚点之前的动作若构成
+        # **仍然成立的姿势**（锚点句没有起身/换位/转身），该姿势延续为本帧体位，视角由此推断
+        # （上一拍人物背对叙事者、俯身撑在桌沿 ⇒ 本帧叙事者在后方，镜头从后方看她的背与桌沿）；
+        # 只有明确写了位移/换姿才按新状态画。
+        # ⚠ 这是对「锚点之前或之后的动作不得画进本帧」的**姿势继承例外**：动作不画，姿势成立。
+        if text:
+            focus += (
+                "；段落里锚点之前的动作若构成仍然成立的姿势（锚点句没有起身、换位、转身），"
+                "该姿势延续为本帧体位，只有明确写了位移或换姿才按新状态画"
+            )
+        # ⑦ 视角写法（2026-11-22 用户定案）：第一人称的机位**不是随便给的**，它由
+        # 「本帧体位 ＋ 后续动作发生在主体哪一侧」推出来。用户原话：「从 pov 角色扮演的
+        # 视角看画面……画面描述了跪地趴地翘起臀部，且后续动作是主角 sex，这个动作能判断的
+        # 仅可能是后入 ⇒ 角色位置在后方 ⇒ pov 拍摄视角就是从后方看到的」。
+        # ⚠ 只给**推理链与措辞规范**，方位必须由本帧事实推出——这里不硬塞「身后」。
+        focus += (
+            "；【视角写法·第一人称】机位只能由本帧事实推出来，三步不可跳："
+            "① 先定**主体朝向**——看体位（跪/趴/伏/坐/躺）＋ 后续动作落在主体的哪一侧"
+            "（动作落在她身后 ⇒ 主体背对叙事者；落在她正面 ⇒ 主体面朝叙事者）；"
+            "② 再由朝向定**叙事者站位**（主体背对 ⇒ 叙事者在主体身后；面朝 ⇒ 身前；侧转 ⇒ 侧位）；"
+            "③ 最后才写**视角措辞**——提示词里只写「叙事者视线·<方位>·<高度>，看向<具体可见部位>」，"
+            "方位取「身后/身前/侧面」，高度取「平视/略俯视/略仰视」；"
+            "⛔ 不得用 from behind / rear view / back view / side view / from above 这类**旁观机位英文词**"
+            "（那是第三人称的机位词汇，写进去等于把镜头搬到画面外），"
+            "也不得写「镜头在某人上方/一侧」这种把镜头当第三者的句子。"
+            "示例（中性场景）：人物背对叙事者俯身撑在桌沿、下一拍动作落在她身后 ⇒ 本帧写"
+            "「叙事者视线·身后·略俯视，看向她的背、腰与桌沿」——"
+            "而不是「从侧面看她俯身的全身」"
+        )
+        # ⑤ 上一拍体位显式承接（2026-11-22 用户定案「追根溯源，不做单例特别优化」）：
+        # 分镜的 narrative 只摘锚点所在**自然段**，体位常写在上一段/上一拍（真机 -13-2：
+        # 锚点段只有「她把额头抵在木板上」，跪伏与「膝盖磕在木板上」在上一拍）。
+        # 模型拿不到上一拍 ⇒「木板」失去支撑面语境，被译成 plank wall。这里把**上一拍
+        # 已解析出的体位**（计划 `subject_motion`）作为承接事实随落点块下传——它不是
+        # 新事实，只是把分镜计划已经判对的那一拍接到本帧，避免编译层重新猜。
+        if carry:
+            focus += (
+                f"；【承接上一拍】上一拍已成立的体位：{carry}；本帧不重画上一拍动作，"
+                "只把其中仍然成立的体位承接为本帧姿势，并据此判定身体与支撑面的关系"
+                "（膝、胸腹、额头贴的是哪个面，由承接体位决定，不得换成另一个平面）"
+            )
+        # ⑥ 姿势可用性（2026-11-22 用户定案「双手放在臀部上，不要撑地，后续动作才能延伸」）：
+        # 只在「趴/跪/伏 + 臀呈现」的姿势成立；由 `build_shot_requests` 确定性判定后传入。
+        # 动作不重画，但手的位置要为下一拍保留——撑地的手会把手占住，下一拍无法自然掰开/进入。
+        if pose_contract:
+            focus += (
+                f"；【姿势可用性】{pose_contract}；手部位置是本帧硬事实，"
+                "不得改写成撑地、枕在臂弯或扶在长椅上的占用手姿势"
+            )
         focus = f"{focus}；锚点：{needle}"
-    return f"{text}\n{focus}" if text else focus
+    # T171（2026-11-24）：载荷里必须先给**取材窗口**再给落点说明——「只画本帧」从此是
+    # 两个带标题的字段（入画/仅推断），不再是一锅粥段落 + 一句请求。
+    # ⚠ 只有「段落 + 锚点」俱全才有窗口可切；空段（单句直喂）保持零回归，
+    #   否则会多出一个只有入画块的壳。
+    scope = frame_scope_note(text, needle) if (needle and text) else text
+    return f"{scope}\n{focus}" if scope else focus
 
 
 @dataclass
@@ -384,12 +935,12 @@ class ShotPlanItem:
     shot_index: int              # 起始锚点下标（正文序）
     shot_type: str               # establish / cut / move / move_single
     start_anchor: str
-    end_anchor: str             # 仅 move：下一锚点；其余空串
+    end_anchor: str             # 仅 move：正文窗口终点（不是视频尾帧）；其余空串
     transition_desc: str         # move / move_single / 运镜型 establish
     duration_s: int
     video_mode: str              # shot_establish / shot_establish_move / shot_cut / ...
     image_key: str
-    end_image_key: str           # 仅 move
+    end_image_key: str           # 旧 firstlast 兼容字段；全局单图恒空
     start_offset: int | None = None
     end_offset: int | None = None
     framing: str = ""            # 景别/角度（胸部俯拍、脚部特写…）
@@ -403,6 +954,7 @@ class ShotPlanItem:
     video_beats: list[dict] = field(default_factory=list)  # 关键帧内部时间轴（段间硬切）
     scene_key: str = ""          # 同场景分组键（scene-0/scene-1…）
     scene_anchor: str = ""       # 同场景共用的空间/陈设锚点（自动派生，非手工）
+    scope_end_offset: int | None = None
 
 
 @dataclass
@@ -425,15 +977,38 @@ def _visible_text(text: str) -> str:
         return text or ""
 
 
+# 分镜锚点的模糊定位阈值（第 167 刀 · C）：近似复制（中间少/改几个字）要能被认出来，
+# 但真正的「判据幻觉」必须落 missing。用匹配块总长/锚点长度，不用最长连续块。
+ANCHOR_FUZZY_MIN_RATIO = 0.8
+
+
+def _locate_tiered(text: str, anchor: str) -> scene_illustration.AnchorLocation:
+    """分镜锚点三级定位：exact / fuzzy / missing（**绝不回退高潮段**）。
+
+    返回 `{tier, offset, similarity}`；missing 的 offset 为 None。
+    """
+    if not str(anchor or "").strip():
+        return {"tier": "missing", "offset": None, "similarity": 0.0}
+    return scene_illustration.illustration_anchor_location(
+        text or "", anchor,
+        allow_climax_fallback=False,
+        fuzzy_min_ratio=ANCHOR_FUZZY_MIN_RATIO,
+        fuzzy_scoring="blocks",
+    )
+
+
+def locate_shot_anchor(text: str, anchor: str) -> scene_illustration.AnchorLocation:
+    """公开入口：分镜锚点三级定位（生产派发层与计划层共用同一判据）。"""
+    return _locate_tiered(text, anchor)
+
+
 def _locate(text: str, anchor: str) -> int | None:
-    """锚点在正文里的**原始**句末偏移。
+    """锚点在正文里的**原始**句末偏移（分镜口：定位不到返回 None）。
 
     分镜窗口/同场景判定要看两锚点之间的原文，**不能先吸附到段尾**（同段两个锚点
     会塌成同一偏移）；真正建槽时由下游再按段落吸附。
     """
-    if not anchor:
-        return None
-    return scene_illustration.illustration_anchor_offset(text or "", anchor)
+    return _locate_tiered(text, anchor)["offset"]
 
 
 def same_scene(prev: dict, cur: dict, text: str) -> bool:
@@ -480,6 +1055,25 @@ _GENERIC_ACTOR_NAMES = frozenset({"我", "你", "玩家", "{{user}}"})
 # 「——」在正文里常是台词破折号，只有整行 `——`/`***` 才算分隔线。
 _SCENE_GROUP_CUES = ("镜头一转", "转场", "另一边")
 _SCENE_GROUP_RULE_RE = re.compile(r"(?m)^\s*(?:—{2,}|\*{3,})\s*$")
+# 「隐含换场」判据（2026-11-23 · 用户实锤「场景锚点从槽2开始卡死，全是同一处场景」）：
+# 上面三条只认**显式**转场词，连续叙事里主体走出空间（「停在铁门外面」）判不出来 ⇒
+# 后续所有镜头共用前一个场景的空间锚点，机位失去依据。
+# ⚠ 判据必须**保守**：光有位置词不算（「门外传来脚步声」人在门内，仍是同一场），
+#   必须出现**位移动词 + 新位置**才算换场。
+_SPACE_EXIT_RE = re.compile(
+    r"(?:走到|走进|走入|来到|停在|行进|跨出|出了|走出|离开|挪到|移到|回到|退到|钻出)"
+    r"[^，。；;！？!?]{0,10}?"
+    r"(?:门外|门外面|外面|屋外|院外|墙外|窗外|走廊|长廊|另一间|隔壁|楼下|楼上|台阶|室外)"
+)
+
+
+def _space_exit_cue(anchor: str) -> bool:
+    """本锚点句是否写明「主体已离开原空间」（隐含换场）。
+
+    与 `_scene_shift_between` 分工：那条看**两锚点之间**有没有转场词，本函数看**当前锚点
+    自身**有没有「位移到另一个空间」。两者都不命中 ⇒ 视为同一场（零回归）。
+    """
+    return bool(_SPACE_EXIT_RE.search(str(anchor or "")))
 
 
 def _scene_shift_between(text: str, prev_off: int | None, cur_off: int | None) -> bool:
@@ -595,6 +1189,20 @@ def _locale_similar(prev: str, cur: str) -> bool:
     return overlap >= 0.34
 
 
+_ANCHOR_MARKUP_RE = re.compile(
+    r"</?(?:content|center|think|analysis|reasoning|details|summary)\b[^>]*>", re.I)
+
+
+def _strip_markup(value: str) -> str:
+    """剥正文里的结构化标记（`<content>` 等）——它们不是场景/画面事实。
+
+    真机实锤（2026-11-22 审阅稿）：13 个槽的「场景锚」全部显示成
+    `<content> 仓库的窗子被蛮啾用旧帆布蒙了一半…` —— `roleplay` 输出里的
+    `<content>` 包裹标记被当成场景文本原样下发给了提示词编译器。
+    """
+    return _ANCHOR_MARKUP_RE.sub("", str(value or ""))
+
+
 def _scene_window(
     text: str, start: int | None, next_start: int | None, *, boundary: int | None = None,
 ) -> str:
@@ -642,7 +1250,7 @@ def _scene_window(
     if len(window) > 200:
         cut = max(window.rfind(mark, 0, 200) for mark in "。！？!?；;")
         window = window[:cut + 1] if cut > 60 else window[:200]
-    return window.strip(" ，。；;、")
+    return _strip_markup(window).strip(" ，。；;、")
 
 
 def _scene_landmarks(items: list[dict], group: list[int], window: str) -> list[str]:
@@ -669,23 +1277,71 @@ def _scene_landmarks(items: list[dict], group: list[int], window: str) -> list[s
     return landmarks
 
 
-def assign_scene_anchors(items: list[dict], text: str) -> list[dict]:
+def assign_scene_anchors(
+    items: list[dict], text: str, *, warnings: list[str] | None = None,
+) -> list[dict]:
     """给每个锚点写 `scene_key` / `scene_anchor`（同场景共用一个空间锚点）。
 
     分组：① `same_scene` 判显式切换词；② 判据给了不同 `locale` 且不相似时也切开。
     锚点：优先 establish（环境空镜信息最全），否则取空间线索最多的一镜；窗口取
     该镜所在自然段，同段多镜只取到下一锚点为止。
+
+    第 167 刀（C 三级定位）：
+    - missing（判据幻觉）⇒ **丢槽 + 告警**，绝不回退高潮段；
+    - fuzzy（近似复制）⇒ 定位到最近段落并记 `anchor_relocated/anchor_similarity`；
+      若与前一 establish 落在同一 offset ⇒ 判为幽灵场的重复建立镜，去重 + 告警。
     """
     if not items:
         return items
-    offsets: list[int | None] = []
-    starts: list[int | None] = []
-    for item in items:
-        offset = item.get("anchor_offset")
+    kept: list[dict] = []
+    used: dict[int, int] = {}
+    for index, item in enumerate(items):
+        anchor = str(item.get("anchor") or "")
+        existing = item.get("anchor_offset")
+        if existing is not None:
+            location: scene_illustration.AnchorLocation = {
+                "tier": "exact", "offset": int(existing), "similarity": 1.0,
+            }
+        else:
+            location = _locate_tiered(text, anchor)
+        offset = location["offset"]
         if offset is None:
-            offset = _locate(text, str(item.get("anchor") or ""))
-        offsets.append(offset)
-        starts.append(_anchor_start(text, str(item.get("anchor") or ""), offset))
+            if warnings is not None:
+                warnings.append(f"锚点定位失败（已丢槽）：{anchor[:24]}")
+            continue
+        # 模糊定位的 offset 是「对齐跨度末尾」，与逐字命中的句末会差几个标点/缺字；
+        # 按锚点长度给容差，近似复制落回被复制那一镜才算同位。
+        tolerance = min(24, max(4, len(anchor) // 5))
+        nearest = min(used, key=lambda off: abs(off - offset)) if used else None
+        previous_index = used.get(nearest) if nearest is not None else None
+        if (
+            location["tier"] == "fuzzy"
+            and nearest is not None
+            and previous_index is not None
+            and abs(nearest - offset) <= tolerance
+        ):
+            prev_type = scene_illustration.normalize_shot_type(
+                items[previous_index].get("shot_type"))
+            cur_type = scene_illustration.normalize_shot_type(item.get("shot_type"))
+            if "establish" in (prev_type, cur_type):
+                if warnings is not None:
+                    warnings.append(
+                        f"近似锚点与第 {previous_index + 1} 镜同位（已去重）：{anchor[:24]}")
+                continue
+        used[offset] = index
+        item["anchor_offset"] = offset
+        if location["tier"] == "fuzzy":
+            item["anchor_relocated"] = True
+            item["anchor_similarity"] = location["similarity"]
+        kept.append(item)
+    items = kept
+    if not items:
+        return items
+    offsets: list[int | None] = [item.get("anchor_offset") for item in items]
+    starts: list[int | None] = [
+        _anchor_start(text, str(item.get("anchor") or ""), item.get("anchor_offset"))
+        for item in items
+    ]
     groups: list[list[int]] = []
     for index, item in enumerate(items):
         if not groups:
@@ -693,8 +1349,17 @@ def assign_scene_anchors(items: list[dict], text: str) -> list[dict]:
             continue
         previous = items[index - 1]
         same = not _scene_shift_between(text, offsets[index - 1], offsets[index])
-        if same and not _locale_similar(
+        # ⚠ 同一锚点（正文偏移相同）**不可能换场**：判据常给同一句两次（一次特写一次中近景），
+        # 而 locale 会各猜一个（「畜栏」「室内」「卧室」）⇒ 旧逻辑据此切场，把本该合成
+        # 「一图多拍」的同句拆成两支视频（2026-11-20 堕落全文覆盖实测：镜 16/17、30/31）。
+        if same and offsets[index] != offsets[index - 1] and not _locale_similar(
             str(previous.get("locale") or ""), str(item.get("locale") or ""),
+        ):
+            same = False
+        # 隐含换场（2026-11-23）：本锚点写明「位移到另一个空间」（停在铁门外面）⇒ 切场。
+        # ⚠ 只在偏移不同（不是同句多景别）且 `_SPACE_EXIT_RE` 命中时才切；零命中零回归。
+        if same and offsets[index] != offsets[index - 1] and _space_exit_cue(
+            str(item.get("anchor") or "")
         ):
             same = False
         if same:
@@ -725,6 +1390,8 @@ def assign_scene_anchors(items: list[dict], text: str) -> list[dict]:
             anchor_text = _scene_window(text, starts[chosen], next_start)
         if not anchor_text:
             anchor_text = str(items[chosen].get("anchor") or "").strip()
+        # 兜底路径（直接取锚点句）同样要剥标记：`_scene_window` 已剥，这里防漏。
+        anchor_text = _strip_markup(anchor_text).strip(" ，。；;、")
         landmarks = _scene_landmarks(items, group, anchor_text)
         if landmarks:
             anchor_text = f"{anchor_text}；同场景地标：{'、'.join(landmarks)}"
@@ -910,7 +1577,7 @@ def _can_merge_closeup(previous: dict, item: dict) -> bool:
 def _merge_closeups_into_keyframes(items: list[dict]) -> list[dict]:
     """相邻近景不单独出图：合并进上一条主画面关键帧的 video_beats（2026-11-09 用户定案）。
 
-    - 只在上一帧不是 `move`（双图运镜）或 `establish`（环境）时合并；
+    - 只在上一帧不是 `move` / `move_single`（连续运镜）或 `establish`（环境）时合并；
     - 主帧若原本没有时间轴，先用它自己的画面补第一段（cut=false），再追加近景段（cut=true）；
     - 主帧若原本是 `move_single`，合并后改 `cut`（同一张图内部硬切，不再声明连续路径）。
     """
@@ -962,18 +1629,21 @@ def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15) -
     """关键帧内部时间轴：最多 4 段，单段 1–8s，总量夹到 3–15s。
 
     近景/硬切都在这里表达，**不再为每个近景单独生图**（2026-11-09 用户定案）。
+    超过 4 段时**等比合并**而不是丢弃尾部（2026-11-20：原 `>= 4: break` 在堕落全文覆盖里
+    丢过 12 段画面；合并函数与判据归一共用 `scene_illustration.merge_beats_to_limit`）。
     """
     if not isinstance(value, list):
         return []
+    items = scene_illustration.merge_beats_to_limit(
+        [item for item in value if isinstance(item, dict)], 4,
+    )
     beats: list[dict] = []
-    for item in value:
-        if not isinstance(item, dict):
-            continue
+    for item in items:
         try:
             duration = int(float(item.get("duration_s") or 2))
         except (TypeError, ValueError):
             duration = 2
-        beats.append({
+        beat = {
             "duration_s": max(1, min(8, duration)),
             "cut": bool(item.get("cut")),
             "framing": str(item.get("framing") or "").strip()[:60],
@@ -981,14 +1651,69 @@ def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15) -
             "camera_motion": str(item.get("camera_motion") or "").strip()[:80],
             "subject_motion": str(item.get("subject_motion") or "").strip()[:160],
             "description": str(item.get("description") or "").strip()[:400],
+            # T179：视频链执行指令，全链保留；缺省/空 = 视频段回落 description（逐字节旧行为）。
+            "video_action": str(item.get("video_action") or "").strip()[:400],
             "sound_cue": str(item.get("sound_cue") or "").strip()[:60],
             # 逐拍视角（pov/observer）：全链保留，不能在这里丢。
             "viewpoint": str(item.get("viewpoint") or "").strip()[:20],
-        })
+        }
+        sources = scene_illustration.beat_sources(item)
+        if len(sources) == 1:
+            beat["source"] = sources[0]
+        elif sources:
+            beat["sources"] = sources
+        # 与上一拍**完全相同**（画面+动作都同）⇒ 不新增，时长并入上一拍
+        # （判据常把同一格写两条；留着会变成「四拍一模一样」，2026-11-20 堕落镜 16/22 实测）。
+        if beats and (
+            beats[-1]["description"], beats[-1]["subject_motion"],
+        ) == (beat["description"], beat["subject_motion"]):
+            beats[-1]["duration_s"] = min(
+                8,
+                int(str(beats[-1]["duration_s"])) + int(str(beat["duration_s"])),
+            )
+            sources = list(dict.fromkeys([
+                *scene_illustration.beat_sources(beats[-1]),
+                *scene_illustration.beat_sources(beat),
+            ]))
+            beats[-1].pop("source", None)
+            beats[-1].pop("sources", None)
+            if len(sources) == 1:
+                beats[-1]["source"] = sources[0]
+            elif sources:
+                beats[-1]["sources"] = sources
+            continue
+        beats.append(beat)
         if len(beats) >= 4:
             break
     if not beats:
         return []
+    # 全镜去重：判据常把**同一格**写成多条（不一定相邻、末尾偶尔多一句），
+    # 相邻去重挡不住 ⇒ 这里按（画面, 动作）整体去重，时长并入首次出现的那一拍。
+    deduped: list[dict] = []
+    seen: dict[tuple[str, str], dict] = {}
+    for beat in beats:
+        # ⚠ 用前 40 字比较：判据常把同一格写两条、只在末尾多一小句（「…胸部起伏」/「…胸部起伏，
+        # 然后转头」），全等比较挡不住 ⇒ 会出现「四拍几乎一模一样」（堕落镜 22 实测）。
+        key = (str(beat["description"])[:40], str(beat["subject_motion"])[:40])
+        if key in seen:
+            kept = seen[key]
+            kept["duration_s"] = min(
+                8, int(str(kept["duration_s"])) + int(str(beat["duration_s"])),
+            )
+            sources = list(dict.fromkeys([
+                *scene_illustration.beat_sources(kept),
+                *scene_illustration.beat_sources(beat),
+            ]))
+            kept.pop("source", None)
+            kept.pop("sources", None)
+            if len(sources) == 1:
+                kept["source"] = sources[0]
+            elif sources:
+                kept["sources"] = sources
+            continue
+        seen[key] = beat
+        deduped.append(beat)
+    beats = deduped
     durations = [int(beat["duration_s"]) for beat in beats]
     total = sum(durations)
     if total > max_total:
@@ -1109,12 +1834,28 @@ def _visual_fallback(text: str, pos: int) -> str:
 
 
 def _replace_dialogue_anchors(items: list[dict], text: str) -> list[dict]:
-    """把判据误选的「纯对白锚点」换成前一句画面动作句（用户 2026-11-10 实锤）。"""
+    """把判据误选的「纯对白锚点」换成前一句画面动作句（用户 2026-11-10 实锤）。
+
+    第 133 刀：闭引号/标点残渣锚点（判据把「」」碎片当锚点，真机婚纱回镜 44）
+    同族处理——优先按账本段定位回落视觉句，避免窗口落到下一段。
+    """
     for item in items:
         anchor = str(item.get("anchor") or "").strip()
-        if not _is_dialogue_anchor(anchor, text):
+        first_line = anchor.splitlines()[0] if anchor else ""
+        degenerate = bool(first_line) and not re.search(
+            r"[一-鿿A-Za-z0-9]", first_line,
+        )
+        if not (_is_dialogue_anchor(anchor, text) or degenerate):
             continue
-        pos = _locate(text, anchor)
+        pos = None
+        if degenerate:
+            paras = item.get("paragraphs") or []
+            if isinstance(paras, list) and paras and isinstance(paras[0], int):
+                span = _paragraph_span(text, paras[0])
+                if span is not None:
+                    pos = span[1]
+        if pos is None:
+            pos = _locate(text, anchor)
         if pos is None:
             continue
         fallback = _visual_fallback(text, pos)
@@ -1123,22 +1864,279 @@ def _replace_dialogue_anchors(items: list[dict], text: str) -> list[dict]:
     return items
 
 
+def _paragraph_span(text: str, index: int) -> tuple[int, int] | None:
+    """第 index 个空行分段在原文里的 (start, end) 偏移；越界 ⇒ None。"""
+    start = 0
+    para_idx = 0
+    for match in re.finditer(r"\n\s*\n", text or ""):
+        if para_idx == index:
+            return (start, match.start())
+        start = match.end()
+        para_idx += 1
+    if para_idx == index:
+        return (start, len(text or ""))
+    return None
+
+
 def _infer_anchor_paragraphs(text: str, item: dict) -> dict:
-    """判据漏写 `paragraphs` 时，用 anchor 逐字落段兜底（只认逐字命中）。"""
-    if item.get("paragraphs"):
-        return item
-    raw = str(item.get("anchor") or "").strip()
-    if not raw:
-        return item
-    for index, paragraph in enumerate(re.split(r"\n\s*\n", text or "")):
-        if paragraph.strip() and raw in paragraph:
-            item["paragraphs"] = [index]
-            break
-    return item
+    """判据漏写 `paragraphs` 时的落段兜底；属主在 scene_illustration（第 113 刀）。"""
+    return scene_illustration.infer_anchor_paragraphs(text, item)
+
+
+def _is_person_led_anchor(item: dict, main_persons: set[str]) -> bool:
+    """锚点是否由**人物**主导：首分句点名主要角色，或以人称代词开头，或主体里有人物。
+
+    只认人物（`is_person_subject`）——蛮啾/群演即便进了 `main_actors`（`[在场]` 里也常
+    出现）也仍是环境镜内容，不能把环境空镜降级成人物镜。
+    """
+    head = str(item.get("anchor") or "").lstrip("*＊ \t")
+    head_clause = re.split(r"[，,。；;！？!?]", head, maxsplit=1)[0]
+    if any(name and name in head_clause for name in main_persons):
+        return True
+    if head.startswith(_PERSON_PRONOUNS):
+        return True
+    person_words = set(_PERSON_PRONOUNS) | set(scene_illustration._NARRATOR_ALIASES)
+    for subject in (item.get("subjects") or []):
+        value = str(subject).strip()
+        if not value or not is_person_subject(value):
+            continue
+        if value in person_words or value in main_persons:
+            return True
+        if any(name and name in value for name in main_persons):
+            return True
+    return False
+
+
+# 单镜时长/拍数上限（合并碎片镜头用，2026-11-20 用户实锤「镜头拆分细碎」）。
+# 11-09 的「关键帧」口径是 2–12 个关键帧、每帧 5–15s；实测堕落全文覆盖给出 **51 镜 / 244s /
+# 单镜中位 3s / 27 镜只覆盖 1 段正文** ⇒ 成本全花在「每镜一张图一支视频」上，视频本身碎。
+# 上限取 H3 首帧模板的能力面（5–15s）；拍数仍按 11-09 的 4 拍口径 —— 4 拍 × 3–4s ≈ 12–15s，
+# 再往上并就得把两段剧情压进同一拍，反而更难演。
+MAIN_SHOT_MAX_SECONDS = 15
+MAIN_SHOT_MAX_BEATS = 4
+# 判据没给 beats 时，一个锚点算几秒（用于合并时长预算）。
+_ANCHOR_FALLBACK_SECONDS = 3
+
+
+def _anchor_seconds(anchor: dict) -> int:
+    beats = [beat for beat in (anchor.get("video_beats") or []) if isinstance(beat, dict)]
+    if not beats:
+        return _ANCHOR_FALLBACK_SECONDS
+    return sum(_beat_seconds(beat) for beat in beats)
+
+
+def _anchor_as_beat(anchor: dict) -> dict:
+    """把被并进来的锚点变成前一镜的一拍（内容不丢：锚点句进 description）。"""
+    text = str(anchor.get("anchor") or "").strip()
+    return {
+        "duration_s": _anchor_seconds(anchor),
+        "cut": True,
+        "framing": str(anchor.get("framing") or "").strip()[:60],
+        "camera_position": str(anchor.get("camera_position") or "").strip()[:100],
+        "camera_motion": str(anchor.get("camera_motion") or "").strip()[:80],
+        "subject_motion": str(anchor.get("subject_motion") or text).strip()[:160],
+        "description": text[:400],
+        "sound_cue": str(anchor.get("sound_cue") or "").strip()[:60],
+        "viewpoint": str(anchor.get("viewpoint") or "").strip()[:20],
+    }
+
+
+def _merge_anchor_into(previous: dict, current: dict) -> None:
+    beats = [beat for beat in (previous.get("video_beats") or []) if isinstance(beat, dict)]
+
+    def _key(beat: dict) -> tuple[str, str]:
+        return (str(beat.get("description") or ""), str(beat.get("subject_motion") or ""))
+
+    seen = {_key(beat): beat for beat in beats}
+    additions = [
+        beat for beat in (current.get("video_beats") or []) if isinstance(beat, dict)
+    ] or [_anchor_as_beat(current)]
+    for beat in additions:
+        # ⚠ 同一句锚点被连续合并时（`_same_anchor_scene` 命中），current 的拍会被反复追加
+        # ⇒ 出现「四拍完全一样」（2026-11-20 堕落镜 22 实测）。完全相同的拍只保留一次。
+        key = _key(beat)
+        if key in seen:
+            kept = seen[key]
+            sources = list(dict.fromkeys([
+                *scene_illustration.beat_sources(kept),
+                *scene_illustration.beat_sources(beat),
+            ]))
+            kept.pop("source", None)
+            kept.pop("sources", None)
+            if len(sources) == 1:
+                kept["source"] = sources[0]
+            elif sources:
+                kept["sources"] = sources
+            continue
+        seen[key] = beat
+        beats.append(beat)
+    # ⚠ 超 4 拍要**合并**不要截断（2026-11-20：同 `fit_video_beats`，否则合并动作自己又丢内容）。
+    previous["video_beats"] = scene_illustration.merge_beats_to_limit(
+        beats, MAIN_SHOT_MAX_BEATS,
+    )
+    previous["subjects"] = list(dict.fromkeys([
+        *[str(name).strip() for name in (previous.get("subjects") or []) if str(name).strip()],
+        *[str(name).strip() for name in (current.get("subjects") or []) if str(name).strip()],
+    ]))
+    previous["paragraphs"] = sorted({
+        *[int(value) for value in (previous.get("paragraphs") or []) if str(value).isdigit()],
+        *[int(value) for value in (current.get("paragraphs") or []) if str(value).isdigit()],
+    })
+    previous["score"] = max(
+        int(previous.get("score") or 0), int(current.get("score") or 0),
+    )
+    # 第 149 刀：碎片合并时姿势事实不能丢（合并后的镜头仍以**出发锚点**的体位起帧）。
+    # 只在前者缺席时继承，**不做交叉合并**——两张不同体位的帧合成一个事实只会互相矛盾。
+    if not previous.get("pose_facts") and current.get("pose_facts"):
+        previous["pose_facts"] = dict(current["pose_facts"])
+    previous["merged_from"] = [
+        *[int(value) for value in (previous.get("merged_from") or [])],
+        int(current.get("original_index") or 0),
+    ]
+
+
+# 「这张图里看得到的东西」词表（承载判断用）。只收**具体可画实体**：服装/道具/家具/装置；
+# ⛔ 不收人物（人物走 `subjects`，判据已给）、⛔ 不收情绪/抽象词。
+# 判据的 `image_facts` 在场时也并进同一集合（那是判据直出的英文可见事实，最准）。
+_CARRY_PROP_TERMS = (
+    "婚纱", "头纱", "裙撑", "项圈", "牵引绳", "戒指", "电文", "名册", "席次单", "笔",
+    "榨乳器", "瓶子", "床头柜", "床", "榻", "床单", "枕头", "被褥", "毯子",
+    "台", "木台", "铁桶", "白花", "红毯", "花束", "梯子", "横梁", "扫帚",
+    "门", "门框", "窗", "墙", "墙角", "柱", "铁栏", "铁架", "铁管", "绳索",
+    "桌", "石案", "椅", "帘", "灯", "蜡烛", "月光", "日光", "探照灯",
+    "蛮啾", "手机", "喇叭",
+)
+
+
+def _anchor_visible_text(anchor: dict) -> str:
+    """这一格锚点里所有**描述画面**的文本（判断承载时只看画面，不看分数/理由）。"""
+    parts = [
+        str(anchor.get("anchor") or ""),
+        str(anchor.get("composition") or ""),
+        str(anchor.get("framing") or ""),
+        str(anchor.get("subject_motion") or ""),
+        str(anchor.get("sound_cue") or ""),
+    ]
+    for beat in (anchor.get("video_beats") or []):
+        if isinstance(beat, dict):
+            parts.extend([
+                str(beat.get("framing") or ""),
+                str(beat.get("subject_motion") or ""),
+                str(beat.get("description") or ""),
+            ])
+    parts.extend(str(item) for item in (anchor.get("image_facts") or []))
+    return " ".join(parts)
+
+
+def carry_entities(anchor: dict) -> set[str]:
+    """这一张图**能承载**的实体：画面里看得到的人 + 道具/服装/家具。
+
+    ⚠ 用途＝合并判据：后续拍只要不引入**这张图里没有的实体**，同一张图就能演出来
+      （I2V 可以让静止图里的人走/转身/说话；演不了的是「画面里根本没出现的东西」）。
+    ⚠ `image_facts` 是英文短语，与中文道具词表不在同一空间 ⇒ 它只参与**文本扫描**
+      （里面的中文名词仍会被词表命中），不单独进集合。判据把道具写进 `anchor` 本身
+      时命中率最高——这也是合同要求「写到道具/服装/关键部位一级」的原因。
+    """
+    text = _anchor_visible_text(anchor)
+    entities = {
+        str(name).strip() for name in (anchor.get("subjects") or []) if str(name).strip()
+    }
+    entities |= {term for term in _CARRY_PROP_TERMS if term in text}
+    return entities
+
+
+def can_carry(previous: dict, current: dict) -> bool:
+    """上一镜那张图能否承载当前这一拍（不引入任何新实体）。"""
+    need = carry_entities(current)
+    if not need:
+        return False
+    return need <= carry_entities(previous)
+
+
+def _anchor_text_key(anchor: dict) -> str:    return re.sub(r"[\s，。！？!?；;：:、「」『』“”\"'（）()…—\-]", "",
+                  str(anchor.get("anchor") or ""))
+
+
+def _same_anchor_scene(previous: dict, current: dict) -> bool:
+    """两锚点是不是**同一句画面**（判据把同一动作拆成两次，或一句包含另一句）。"""
+    left, right = _anchor_text_key(previous), _anchor_text_key(current)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    return len(short) >= 8 and short in long and len(short) / len(long) >= 0.6
+
+
+def merge_fragmented_anchors(anchors: list[dict], *, max_seconds: int = MAIN_SHOT_MAX_SECONDS) -> list[dict]:
+    """同场景相邻 `cut` 锚点合并成「一图多拍」，解决镜头过碎（2026-11-20 用户实锤）。
+
+    用户口径（逐字）：「先把镜头拆分细碎的问题解决了，你要明白视频提示词生成视频，你不能把时间
+    全砸在了生图上面」。实测某作品全文覆盖 51 镜 / 244s / 单镜中位 **3s**、27 镜只覆盖
+    1 段正文 ⇒ 每镜一张图一支视频，成本全在生图上，成片反而碎。
+
+    合并条件（**全部满足**才并，宁可少并不错并）：
+    ① 两者都是 `cut`（`establish` 是开场环境、`move`/`move_single` 是运镜，都不并）；
+    ② `scene_key` 相同且非空（换场景/换地点必须硬切，不能一镜跨场）；
+    ③ 合并后拍数 ≤ `MAIN_SHOT_MAX_BEATS`、时长 ≤ `max_seconds`；
+    ④ **语义可承载**：被并的锚点是**近景/局部**（`_is_closeup_anchor`：胸/腰/手/脚/头纱…
+       是上一镜画面里的一部分），或与上一锚点是**同一句画面**（`_same_anchor_scene`）。
+
+    ⚠ ④ 是 2026-11-20 补的硬条件。没有它时，规则会把「蛮啾跳上桌」「纸张飘落」「她向前走」
+    三个**各自不同的画面**并成一镜四拍，而图片只能锁其中一格 ⇒ 另外三拍必然与图片不符
+    （用户口径「如果图片的信息足够支撑多个硬切场景」——前提是那张图真的拍到）。
+    近景/局部能并，是因为它就是主图那一格里的**另一个取景**，不是新发生的动作。
+
+    合并时**内容不丢**：被并入的锚点变成前一镜的一拍（锚点句进 `description`），
+    `subjects`/`paragraphs`/`score` 取并集，`merged_from` 留痕。
+    ⚠ 只调结构、不改写文本；每镜仍只出一张图（图锁在该镜第 N 秒）。
+    """
+    merged: list[dict] = []
+    for item in anchors or []:
+        if not isinstance(item, dict) or not str(item.get("anchor") or "").strip():
+            continue
+        current = dict(item)
+        if not merged:
+            merged.append(current)
+            continue
+        previous = merged[-1]
+        previous_beats = len([b for b in (previous.get("video_beats") or []) if isinstance(b, dict)])
+        current_beats = len([b for b in (current.get("video_beats") or []) if isinstance(b, dict)]) or 1
+        same_scene = (
+            str(previous.get("scene_key") or "").strip()
+            and str(previous.get("scene_key") or "").strip() == str(current.get("scene_key") or "").strip()
+        )
+        both_cut = (
+            scene_illustration.normalize_shot_type(previous.get("shot_type")) == "cut"
+            and scene_illustration.normalize_shot_type(current.get("shot_type")) == "cut"
+        )
+        duration = _anchor_seconds(previous) + _anchor_seconds(current)
+        # ④ 语义可承载（2026-11-20，用户口径「规则层判断图片提示词的信息能否承载后续画面」）：
+        #   a) 近景/局部（胸/腰/手/脚/头纱）＝主图同一格换取景；
+        #   b) 同一句画面（判据把同一动作拆成两次）；
+        #   c) **这一拍用到的实体全在这张图里**（`can_carry`：人与道具/服装/家具都算）。
+        #      静止图能被 I2V 演成走/转身/说话，演不了的是「画面里根本没出现的东西」——
+        #      蛮啾跳上桌、纸张飘落、拿出项圈，都是新实体 ⇒ 必须独立成镜。
+        # 依据不足（判据没给 image_facts、锚点没写道具）时 c 会判 False ⇒ 退化成保守合并。
+        carryable = (
+            _same_anchor_scene(previous, current)
+            or _is_closeup_anchor(current)
+            or can_carry(previous, current)
+        )
+        if (
+            both_cut and same_scene and carryable
+            and previous_beats + current_beats <= MAIN_SHOT_MAX_BEATS
+            and duration <= max_seconds
+        ):
+            _merge_anchor_into(previous, current)
+            continue
+        merged.append(current)
+    return merged
 
 
 def prepare_storyboard_anchors(
     anchors: list[dict], text: str, main_actors: list[str] | set[str] | None = None,
+    *, max_shot_seconds: int = 0, warnings: list[str] | None = None,
 ) -> list[dict]:
     """覆盖式分镜的第一道闸：保证开场环境镜 + 人物入场拍，首镜标为 establish。
 
@@ -1157,25 +2155,24 @@ def prepare_storyboard_anchors(
     items = _replace_dialogue_anchors(items, text)
     first = items[0]
     main = {str(name).strip() for name in (main_actors or []) if str(name).strip()}
+    person_main = {name for name in main if is_person_subject(name)}
+    # 判据常把人物动作句误标成 establish——**不止首镜**（婚纱回「从侧门走进来」
+    # 「裙撑太占地方，她干脆解下来」两镜真机实锤：下游按环境空镜清空人物，
+    # 入场的人与当前婚纱一起消失）。全量按同一人物判据降回 cut。
+    first_was_establish = (
+        scene_illustration.normalize_shot_type(first.get("shot_type")) == "establish"
+    )
+    for item in items:
+        if (
+            scene_illustration.normalize_shot_type(item.get("shot_type")) == "establish"
+            and _is_person_led_anchor(item, person_main)
+        ):
+            item["shot_type"] = "cut"
     subjects = {str(name).strip() for name in (first.get("subjects") or [])}
     composition = str(first.get("composition") or "").strip()
     main_in_first = bool(subjects & main)
-    # 「人物出场句」才配叫伪 establish：**首分句**里出现主要角色名，或以人称代词开头
-    #（「角色甲的手停在半空」「她没有立刻接话」）。
-    # ⛔ 名字出现在后面的分句不算（「日头爬到檐角…她便从前殿回来了」仍是环境开场）；
-    # ⛔ 也不能只看 subjects ∩ main——判据可能给环境镜 subjects=[]，蛮啾/群演也常在 [在场] 里。
-    anchor_head = str(first.get("anchor") or "").lstrip("*＊ \t")
-    head_clause = re.split(r"[，,。；;！？!?]", anchor_head, maxsplit=1)[0]
-    starts_with_main = any(name and name in head_clause for name in main)
-    starts_with_person = anchor_head.startswith(_PERSON_PRONOUNS)
     first_type = scene_illustration.normalize_shot_type(first.get("shot_type"))
-    demoted = False
-    if first_type == "establish" and (starts_with_main or starts_with_person):
-        # 判据把「人物动作」误标成 establish：降回 cut。否则下游按环境空镜清空人物
-        # （真机实锤 2026-11-09：开场人物镜被清成空景，图片与锚点对不上）。
-        first["shot_type"] = "cut"
-        first_type = "cut"
-        demoted = True
+    demoted = first_was_establish and first_type == "cut"
     if first_type != "establish":
         promoted = False
         # 已判为伪 establish 的不再按「构图是环境」反推回 establish——
@@ -1212,7 +2209,11 @@ def prepare_storyboard_anchors(
     # 相邻近景合并进主画面关键帧：不再为胸/背/腰/脚单独出图（用户定案）。
     items = _merge_closeups_into_keyframes(items)
     # 全自动连续锚点：同场景各镜共用空间锚点，生产/离线模拟都从这里取，不再手工写死。
-    items = assign_scene_anchors(items, text)
+    items = assign_scene_anchors(items, text, warnings=warnings)
+    # 碎片镜头合并（2026-11-20）：同场景相邻 cut 锚点并成「一图多拍」。
+    # 必须放在 `assign_scene_anchors` 之后（合并要靠 `scene_key` 判同场景）。
+    if max_shot_seconds > 0:
+        items = merge_fragmented_anchors(items, max_seconds=max_shot_seconds)
     return items
 
 
@@ -1245,20 +2246,122 @@ def _dialogue_face_visible(beats: list[dict], raw: dict, anchor: str) -> bool:
     return True
 
 
+_NEUTRAL_LABEL_RE = re.compile(
+    r"^the\s+(?:primary|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth"
+    r"|additional)\s+adult\s+character$",
+    re.I,
+)
+
+
+def _is_neutral_label(name: object) -> bool:
+    """是不是「中性指代」（`the primary adult character` 这类），而不是角色本名。"""
+    return bool(_NEUTRAL_LABEL_RE.match(str(name or "").strip()))
+
+
+def normalize_anchor_subjects(
+    anchors: list[dict],
+    main_actors: list[str] | set[str] | None,
+    *, warnings: list[str] | None = None,
+) -> list[dict]:
+    """把判据输出的**中性指代**还原成角色本名（T177）。
+
+    判据在「正文不再出现真名」的段落里，会把 `subjects` 写成
+    `the primary adult character` 这类通用指代——**这是模型跟随正文指代方式的自然行为**，
+    不是被注入的（实测：判据合约与预设里都没有这个词；锚点 0–3 用真名、锚点 4+ 用标签，
+    断崖正好落在正文不再出现真名的位置）。
+
+    危害：下游拿 `subjects` 去查条目、绑角色底图，用标签必然查不到 ⇒
+    外貌卡整段消失 + 角色图绑空 ⇒ LLM 自由发挥（真机实测写成「黑发、纤细」，
+    而该角色是暗黄长发、近两米）。
+
+    **归一规则（只有单角色才做，这一点不能放宽）**：
+    - 本轮候选角色恰为 1 个 ⇒ 标签一律还原成它，零歧义。
+    - 多角色 / 零角色 ⇒ **不映射**，只告警。标签的序数是否等于角色表顺序无法判定，
+      猜错会把 A 的外貌安到 B 身上，那比「缺一张外貌卡」更坏。
+
+    ⚠ 只替换**完全等于**中性指代的条目；`腓特烈`、`塞蕾娜` 这类本名与判据自造的画面
+    主体一律原样保留（不扩大改动面）。
+    """
+    stem = "T177：判据 subjects 出现中性指代（the primary/second/… adult character）"
+    # 候选集优先取**本轮锚点里出现的真名**（＝本轮实际出场）。
+    # ⚠ `main_actors` 是**角色表**，含不在场的人：真机实测把它当候选会让「俾斯麦」
+    #   （本镜在行政楼、根本没进画面）把候选撑成 2 个 ⇒ 归一化被保守策略挡掉。
+    named: list[str] = []
+    for raw in anchors:
+        for value in (raw.get("subjects") or []):
+            name = str(value).strip()
+            if name and not _is_neutral_label(name):
+                named.append(name)
+    candidates = list(dict.fromkeys(named))
+    if not candidates:
+        # 整轮全是标签（正文一次真名都没出现）⇒ 退回角色表，仅当其唯一时可用。
+        candidates = [str(name).strip() for name in (main_actors or []) if str(name).strip()]
+        candidates = list(dict.fromkeys(candidates))
+
+    hit_indexes: list[int] = []
+    for index, raw in enumerate(anchors):
+        subjects = raw.get("subjects")
+        if not isinstance(subjects, (list, tuple)):
+            continue
+        if any(_is_neutral_label(name) for name in subjects):
+            hit_indexes.append(index)
+
+    if not hit_indexes:
+        return anchors
+
+    if len(candidates) != 1:
+        if warnings is not None:
+            warnings.append(
+                f"{stem}，但本轮候选角色 {len(candidates)} 个（{candidates[:4]}）⇒ "
+                "**不做映射**（序数无法判定，猜错会把别人的外貌安上去）。"
+                "该锚点的外貌卡将缺失，出图可能不是角色本人。"
+            )
+        return anchors
+
+    only = candidates[0]
+    normalized = list(anchors)
+    for index in hit_indexes:
+        raw = dict(anchors[index])
+        raw["subjects"] = [
+            only if _is_neutral_label(name) else str(name).strip()
+            for name in (raw.get("subjects") or [])
+        ]
+        # 同一锚点的其它名单字段若也是标签，一并还原（保持一处锚点内部自洽）。
+        for key in ("frame_subjects",):
+            value = raw.get(key)
+            if isinstance(value, (list, tuple)):
+                raw[key] = [
+                    only if _is_neutral_label(name) else str(name).strip() for name in value
+                ]
+        normalized[index] = raw
+    if warnings is not None:
+        warnings.append(
+            f"{stem}；本轮候选角色唯一（{only}）⇒ 已还原 {len(hit_indexes)} 个锚点。"
+        )
+    return normalized
+
+
 def build_shot_plan(
     anchors: list[dict], text: str, *, sequence_id: str = "",
     total_s: int = 0, caps_duration: int = 0,
     main_actors: list[str] | set[str] | None = None,
     present: str = "", wardrobe_by_actor: dict[str, str] | None = None,
+    max_shot_seconds: int = 0,
 ) -> ShotPlan:
-    """锚点数组 → 镜头清单（正文序、每锚点一支镜头、move 消耗下一锚点当尾帧）。
+    """锚点数组 → 镜头清单（正文序、每锚点一支镜头、move 消费下一锚点正文但只用单图）。
 
     `present`＝状态块 `[在场]` 原文：同场景/同角色锚点都从这里自动派生，调用方
     不需要（也不应该）逐镜手写 anchor。
+    `max_shot_seconds>0` ⇒ 同场景相邻 cut 锚点合并成「一图多拍」（碎片镜头治理）。
     """
-    anchors = prepare_storyboard_anchors(anchors, text, main_actors)
-    seq = sequence_id or "shots"
     warnings: list[str] = []
+    # T177：判据中性指代归一（唯一入口——解析/补段/单条三条路最终都汇到这里）。
+    anchors = normalize_anchor_subjects(anchors, main_actors, warnings=warnings)
+    anchors = prepare_storyboard_anchors(
+        anchors, text, main_actors, max_shot_seconds=max_shot_seconds,
+        warnings=warnings,
+    )
+    seq = sequence_id or "shots"
     items: list[ShotPlanItem] = []
     scene_windows: dict[str, str] = {}
     scene_locales: dict[str, str] = {}
@@ -1309,8 +2412,8 @@ def build_shot_plan(
             end_offset = nxt.get("anchor_offset") if nxt else None
             if end_offset is None:
                 end_offset = _locate(text, end_anchor)
-            video_mode = "shot_move"
-            end_image_key = f"{seq}:{index + 1}"
+            video_mode = "shot_move_single"
+            end_image_key = ""
         elif shot_type == "establish":
             end_anchor = ""
             end_image_key = ""
@@ -1325,12 +2428,34 @@ def build_shot_plan(
             end_image_key = ""
             video_mode = "shot_cut" if shot_type == "cut" else "shot_move_single"
 
+        scope_end = end_offset if end_offset is not None else len(text)
+        if nxt is not None and end_offset is None:
+            scope_end = nxt.get("anchor_offset")
+            if scope_end is None:
+                scope_end = _locate(text, str(nxt.get("anchor") or ""))
+        if scope_end is not None and nxt is not None:
+            scope_end = max(0, int(scope_end) - len(str(nxt.get("anchor") or "")))
         raw_beats = raw.get("video_beats")
         beats = fit_video_beats(raw_beats)
         if isinstance(raw_beats, list) and len(raw_beats) > 4:
             warnings.append(
                 f"第 {index} 关键帧 video_beats {len(raw_beats)} 段超过上限 4，已截断",
             )
+        source_scope = beat_source_report(text, ShotPlanItem(
+            shot_index=index, shot_type=shot_type, start_anchor=anchor, end_anchor=end_anchor,
+            transition_desc=transition_desc, duration_s=0, video_mode=video_mode,
+            image_key="", end_image_key="", start_offset=start_offset,
+            scope_end_offset=scope_end, video_beats=beats,
+        ))
+        for entry in source_scope:
+            if entry["verdict"] == "out_of_scope":
+                warnings.append(
+                    f"第 {index} 镜第 {entry['beat_index']} 拍原文出处未在本镜窗口命中，仅告警不删拍"
+                )
+            if any(check["too_long"] for check in entry["sources"]):
+                warnings.append(
+                    f"第 {index} 镜第 {entry['beat_index']} 拍原文出处超过 40 字，保留原串仅告警"
+                )
         # 对白必须有说话动作（用户 2026-11-09 定案）：不做音频也要拍到口型/张嘴。
         # 只告警不改稿——判据漏写时让人在离线模拟/真机审阅时看得见。
         if beats:
@@ -1406,6 +2531,7 @@ def build_shot_plan(
             video_beats=beats,
             scene_key=scene_key,
             scene_anchor=str(raw.get("scene_anchor") or "").strip()[:240],
+            scope_end_offset=scope_end,
         ))
     durations, actual_total, duration_warnings = plan_shot_durations(
         items, text, total_s, caps_duration=caps_duration,
@@ -1431,12 +2557,31 @@ def build_shot_plan(
                 "（scene_anchor 为空）",
             )
     wardrobe_map = dict(wardrobe_by_actor or parse_wardrobe_anchors(present))
+    # 第 162 刀（T4）：本场景各镜判据 `subjects` 的并集＝「本场出场角色」最可靠的一路证据
+    # （真机正文只写「她/我」，窗口里扫不到名字）。⚠ 只按 `scene_key` 分组——
+    # 绝不把全局 roster 塞进每张卡（那正是「场景锚卡死」的同款错误）。
+    scene_subjects: dict[str, list[str]] = {}
+    for raw in anchors:
+        key = str(raw.get("scene_key") or "").strip()[:32]
+        if not key:
+            continue
+        bucket = scene_subjects.setdefault(key, [])
+        for name in raw.get("subjects") or []:
+            text = str(name or "").strip()
+            if text and text not in bucket:
+                bucket.append(text)
+    actor_names = [
+        str(name).strip() for name in (main_actors or []) if str(name).strip()
+    ]
+    actor_names = list(dict.fromkeys([*actor_names, *wardrobe_map.keys()]))
     scene_cards = {
         key: scene_card.extract_scene_card(
             window,
             scene_key=key,
             locale=scene_locales.get(key, ""),
             framing=scene_framings.get(key, ""),
+            known_actors=actor_names,
+            scene_subjects=scene_subjects.get(key, []),
         )
         for key, window in scene_windows.items()
     }

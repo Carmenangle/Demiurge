@@ -94,3 +94,69 @@ def test_backend_base_url_follows_runtime_port(monkeypatch):
                       ("not-a-port", 8010), ("0", 8010), ("70000", 8010)]:
         monkeypatch.setenv("LAF_RUNTIME_PORT", raw)
         assert config._backend_port() == want
+
+
+# ── 流式改写（2026-11-29 P3：normalize 中间件不再整体缓冲） ───────────────────
+
+_LONGEST_MATCH = b"https://localhost:65535/api/comfyui/local-view?"
+
+
+def test_回拖窗口覆盖最长匹配():
+    """窗口常量与正则绑定：改 _WIRE_BYTES 正则必须同笔核这个数。"""
+    assert len(_LONGEST_MATCH) <= view_urls.STREAM_WITHHOLD_BYTES - 1
+
+
+def _sample_body() -> bytes:
+    """两处历史地址 + 外部主机地址（必须原样留）+ 普通文本的 JSON 样本。"""
+    return (
+        b'{"a":"' + b"x" * 10
+        + b"http://127.0.0.1:8010/api/comfyui/local-view?path=D%3A%5Ca.png"
+        + b'","b":"' + b"y" * 5
+        + b"http://evil.com/api/comfyui/local-view?path=keep"
+        + b'","c":"' + b"z" * 7
+        + b"https://localhost:8188/api/comfyui/view?filename=f.png"
+        + b'","tail":"end"}'
+    )
+
+
+def test_rewrite_stream_任意切块与整块逐字节等价():
+    body = _sample_body()
+    expect = view_urls.normalize_wire_bytes(body)
+    for i in range(len(body) + 1):                      # 单切点穷举：任何位置跨界都不丢改写
+        got = b"".join(view_urls.rewrite_stream([body[:i], body[i:]]))
+        assert got == expect, i
+    step = 7                                            # 多切点：跨块匹配必现
+    for a in range(0, len(body), step):
+        got = b"".join(view_urls.rewrite_stream(
+            [body[:a], body[a:a + step], body[a + step:]]))
+        assert got == expect, a
+
+
+def test_rewrite_stream_单块与空输入():
+    assert b"".join(view_urls.rewrite_stream([_sample_body()])) == \
+        view_urls.normalize_wire_bytes(_sample_body())
+    assert b"".join(view_urls.rewrite_stream([b""])) == b""
+    assert b"".join(view_urls.rewrite_stream([])) == b""
+
+
+def test_rewrite_stream_小块流不发射半条():
+    """5 字节粒度的碎片流：输出必须只有整条改写结果，绝无半条匹配泄漏。"""
+    body = b"http://127.0.0.1:8010/api/comfyui/local-view?path=x"
+    pieces = [body[i:i + 5] for i in range(0, len(body), 5)]
+    assert b"".join(view_urls.rewrite_stream(pieces)) == \
+        b"/api/comfyui/local-view?path=x"
+
+
+def test_arewrite_stream_与同步口径一致():
+    async def _run() -> bytes:
+        body = _sample_body()
+
+        async def _gen():
+            for i in range(0, len(body), 9):
+                yield body[i:i + 9]
+
+        return b"".join([x async for x in view_urls.arewrite_stream(_gen())])
+
+    import asyncio
+
+    assert asyncio.run(_run()) == view_urls.normalize_wire_bytes(_sample_body())

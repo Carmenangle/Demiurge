@@ -13,6 +13,7 @@ import logging
 import re
 
 from app.services import (
+    output_lang,
     llm as _llm, run_trace, builtin_agents, story_history, agent_context,
     prompt_compiler, roleplay_turn, agency, worldbook,
 )
@@ -386,7 +387,7 @@ def _rp_pop_agency_directive(ctx: CtxLike) -> str:
 def _rp_build_tail_messages(ctx: CtxLike, dynamic_text: str, chains_tail: list,
                             user_text: str = "") -> list[dict]:
     """组装 system **头之后**的尾部 system 消息，
-    顺序＝[动态块][思维链 tail][输出纪律][音频][用户安排][World 裁定]。
+    顺序＝[动态块][思维链 tail][输出纪律][姿势可用性][音频][用户安排][World 裁定]。
 
     World 裁定（2026-10-21）落最后一条 system：紧邻本轮 user，近端权重最高，
     避免「判定失败/事件登门」被用户安排块覆盖；空 directive ⇒ 不追加。
@@ -430,6 +431,13 @@ def _rp_build_tail_messages(ctx: CtxLike, dynamic_text: str, chains_tail: list,
             "标注块。这类文字不是剧情，一个字都不许出现。"
         ),
     })
+    # 第 149 刀：亲密场景的姿势可用性约束（出图侧 pose_facts 的正文根因那一半）。
+    # 只在 nsfw/climax 挂载（与 image_rating 同口径）；普通轮消息组逐字不变。
+    if str(ctx.get("scene") or "").strip() in {"nsfw", "climax"}:
+        tail_msgs.append({
+            "role": "system",
+            "content": builtin_agents.ROLEPLAY_POSE_AVAILABILITY,
+        })
     # 同轮成稿已剥离：不再向正文轮下发 <illustration> JSON 义务及其 near_generation_contract
     # 尾部合同；视觉锚与画像成稿全部由插画链在 produce 阶段独立编译（_profile_llm_fallback）。
     if ctx.get("comfy_audio"):
@@ -798,6 +806,11 @@ def roleplay_node(state: AgentState) -> dict:
         # 命定/登场/检定事件块按剧情穿插正文中间。解析层全部位置无关
         # （extract_status_snapshot 取末块、事件块就地解析），模板是行为引导不是解析契约。
         system = _rp_prefix_output_structure(system)
+        # 生成输出语言（2026-11-29）：非 zh 追加正文语言条款（覆盖预设语言要求）；
+        # zh ⇒ 空串 ⇒ system 逐字节等于旧文案（零回归锁）。
+        _lang_clause = output_lang.prose_lang_clause(output_lang.ctx_output_lang(ctx))
+        if _lang_clause:
+            system = system + "\n\n" + _lang_clause
         # 尾部顺序（P4-roleplay）：[动态块][思维链 tail][输出纪律][…][用户安排][本轮 user]。
         # 动态块是每轮变化的块，落在历史之后 → 静态头（system）逐字节跨轮稳定。
         tail_msgs = _rp_build_tail_messages(ctx, dynamic_text, chains_tail, text)

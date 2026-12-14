@@ -38,12 +38,18 @@ def test_json_egress_collapses_loopback_and_keeps_external():
     assert body["remote"] == _REMOTE          # 外部主机不动，SSRF 校验继续判假
 
 
-def test_json_egress_recomputes_content_length():
+def test_json_egress_流式改写不带旧content_length():
+    """流式改写（2026-11-29 审计 P3）后 JSON 出口走分块传输，不再回算 content-length。
+
+    旧合同「收敛掉的 origin 字节必须反映在 Content-Length 上」防的是缓冲重建后客户端
+    按旧长度截断读——流式下响应本就不携带 content-length，该风险从结构上消除；
+    本例改锁新合同：无 content-length、content-type 保真、正文改写到位。
+    """
     r = _client().get("/api/_test/egress-json")
     assert r.status_code == 200
-    # 收敛掉的 origin 字节必须反映在 Content-Length 上，否则客户端按旧长度截断读
-    assert int(r.headers["content-length"]) == len(r.content)
+    assert "content-length" not in r.headers
     assert r.headers["content-type"].startswith("application/json")
+    assert r.json()["url"] == "/api/comfyui/local-view?path=D%3A%5Ca.png"
 
 
 def test_non_json_egress_untouched():

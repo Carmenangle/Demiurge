@@ -52,6 +52,14 @@ vi.mock("../api/ai", () => ({
   // 2026-10-19：插画链新增 claim/compile/upload/submit 四段阶段标记（纯观测），
   // mock 必须提供，否则整条提交链在测试环境直接抛「No export」。
   reportIllustrationStage: vi.fn(async () => undefined),
+  // 第 134 刀：槽级开关把图/视频槽切到云端时的两个提交出口。
+  regenerateImage: vi.fn(async () => ({
+    ok: true, id: "gen-img", url: "local:cloud.png", slot_resolved: true,
+    regeneration: { kind: "ai-image", prompt: "编译后P", images: [] },
+  })),
+  generateVideo: vi.fn(async () => ({
+    ok: true, id: "gen-vid", url: "local:cloud.mp4", slot_resolved: true,
+  })),
 }));
 
 vi.mock("../api/loras", () => ({
@@ -65,6 +73,7 @@ import {
 import { ensureComfyReady } from "./comfyReadiness";
 import {
   claimIllustrationSubmission, genFramePrompts, genProfilePrompt, reportIllustrationSubmission,
+  regenerateImage, generateVideo,
 } from "../api/ai";
 
 const SEAM = "./useIllustrationChain.ts";
@@ -105,6 +114,9 @@ interface DepsOver {
   messages?: ChatMessage[];
   /** 第 94 刀：角色底图（参考生成的上传源）。 */
   characterBaseImages?: Record<string, string>;
+  /** 第 134 刀：云端模型档（关槽后走它）。传 null 表示「设置里没配」。 */
+  genModel?: Record<string, unknown> | null;
+  videoModel?: Record<string, unknown> | null;
 }
 
 function makeDeps(over: DepsOver = {}) {
@@ -129,6 +141,15 @@ function makeDeps(over: DepsOver = {}) {
     promptProfile: "krea2" as never,
     characterBaseImages: (over.characterBaseImages ?? {}) as never,
     chat: { baseUrl: "u", apiKey: "k", modelName: "m" } as never,
+    genModel: (over.genModel === null
+      ? { baseUrl: "", apiKey: "", modelName: "" }
+      : over.genModel ?? { baseUrl: "https://img.example", apiKey: "gk", modelName: "gpt-image-1" }) as never,
+    videoModel: (over.videoModel === null
+      ? { baseUrl: "", apiKey: "", modelName: "" }
+      : over.videoModel ?? { baseUrl: "https://vid.example", apiKey: "vk", modelName: "h3" }) as never,
+    embedModel: { baseUrl: "https://emb.example", apiKey: "ek", modelName: "embedding-3" } as never,
+    size: "1024x1536" as never,
+    imageQuality: "high" as never,
     modelProxies: { chatProxyUrl: "", genProxyUrl: "", videoProxyUrl: "", embedProxyUrl: "" },
     effectivePersona: { name: "用户", content: "" } as never,
     messagesRef: messagesRef as never,
@@ -183,6 +204,13 @@ beforeEach(() => {
   vi.mocked(submitWorkflow).mockResolvedValue({ prompt_id: "pid-1", node_count: 1 } as never);
   vi.mocked(claimIllustrationSubmission).mockResolvedValue({ claimed: true } as never);
   vi.mocked(genProfilePrompt).mockResolvedValue({ prompt: "编译后P", negative_prompt: "" } as never);
+  vi.mocked(regenerateImage).mockResolvedValue({
+    ok: true, id: "gen-img", url: "local:cloud.png", slot_resolved: true,
+    regeneration: { kind: "ai-image", prompt: "编译后P", images: [] },
+  } as never);
+  vi.mocked(generateVideo).mockResolvedValue({
+    ok: true, id: "gen-vid", url: "local:cloud.mp4", slot_resolved: true,
+  } as never);
 });
 
 // ───────────── 行为网 ─────────────
@@ -393,7 +421,7 @@ describe("useIllustrationChain 行为网", () => {
     expect(parts.map((p) => [p.slotId, p.kind])).toEqual([["s1", "image"], ["s1:video", "video"]]);
     const videoSlot = parts.find((p) => p.slotId === "s1:video");
     expect(videoSlot).toMatchObject({
-      shotSequenceId: "seq1", shotIndex: 0, shotType: "cut", shotPhase: "outgoing",
+      shotSequenceId: "seq1", shotIndex: 0, shotTotal: 2, shotType: "cut", shotPhase: "outgoing",
     });
     expect(md0.pollResult.mock.calls[1][3]).toMatchObject({ slotId: "s1:video" });
     expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
@@ -418,7 +446,7 @@ describe("useIllustrationChain 行为网", () => {
     const parts = (md0.state.messages[0] as unknown as { parts: Record<string, unknown>[] }).parts;
     expect(parts.map((p) => [p.slotId, p.kind])).toEqual([["s1", "image"], ["s1:video", "video"]]);
     expect(parts.find((p) => p.slotId === "s1:video")).toMatchObject({
-      shotSequenceId: "seq1", shotIndex: 0, shotType: "establish", shotPhase: "outgoing",
+      shotSequenceId: "seq1", shotIndex: 0, shotTotal: 2, shotType: "establish", shotPhase: "outgoing",
     });
     expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
   });
@@ -460,7 +488,7 @@ describe("useIllustrationChain 行为网", () => {
       ["s0", "image"], ["s1", "image"], ["s1:move", "video"],
     ]);
     expect(parts.find((p) => p.slotId === "s1:move")).toMatchObject({
-      shotSequenceId: "seq1", shotIndex: 0, shotType: "move", shotPhase: "incoming",
+      shotSequenceId: "seq1", shotIndex: 0, shotTotal: 2, shotType: "move", shotPhase: "incoming",
     });
     expect(md0.pollResult.mock.calls[1][3]).toMatchObject({ slotId: "s1:move" });
     expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
@@ -708,6 +736,96 @@ describe("首尾帧参考生成 · 角色参考图上传", () => {
     expect(videoCall?.[1] && "82.image" in (videoCall[1] as object)).toBe(false);
     expect(warn.mock.calls.some((call) => String(call[0]).includes("整组不提交"))).toBe(true);
     warn.mockRestore();
+  });
+
+  // 🔴 第 135 刀「声明 ↔ 实图」同源的**前端一侧**。后端已锁「shots 不声明角色参考图」
+  //    （`test_shot_sequence_dispatch.py`）；两侧必须同时钉住，否则将来开形态 B 只改一侧，
+  //    就又会「提示词点名图片2/图片3，实际一张都没交」。
+  //    刻意给**带参考槽**的模板 + 配齐底图（与上面 firstlast 正向锁同一套料）⇒ 模板收得下、
+  //    料也齐，唯一阻止上传的就是模式闸 `videoMode === "firstlast"`。闸被放宽本用例立刻红。
+  it("shots 全局分镜：模板有参考槽、底图也齐，仍一张角色参考图都不上传", async () => {
+    const fetchMock = vi.fn(async (_url: string) => ({ ok: true, status: 200, blob: pngBlob }));
+    vi.stubGlobal("fetch", fetchMock);
+    const md0 = makeDeps({
+      preset: { ...REF_PRESET, shotSequence: true },
+      templates: [TPL, VIDEO_WITH_REFS],
+      characterBaseImages: { 甲: "D:/out/甲.png", 乙: "D:/out/乙.png" },
+    });
+    md0.state.messages = [{
+      id: "m1", role: "assistant", text: "正文",
+      parts: [{ type: "media-slot", slotId: "s1", status: "pending", kind: "image" }],
+    }] as never;
+    await submitChain(md0.deps, {
+      ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1",
+      shotIndex: 0, shotTotal: 2, shotType: "cut", imageKey: "k0",
+      videoPrompt: "视频成稿CUT", actors: ["甲", "乙"],
+    });
+
+    // 角色底图一次都没取字节（`local:` 前缀＝裸底图路径包装；首帧量尺寸走的是已归档成图）
+    expect(fetchMock.mock.calls.map((call) => String(call[0])).filter((url) => url.startsWith("local:")))
+      .toEqual([]);
+    const videoCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "vid1");
+    expect(videoCall, "shots 应照常提交视频槽（不上传参考图 ≠ 不出视频）").toBeDefined();
+    expect(videoCall?.[1] && "81.image" in (videoCall[1] as object)).toBe(false);
+    expect(videoCall?.[1] && "82.image" in (videoCall[1] as object)).toBe(false);
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+});
+
+// ───────────── 第 138 刀：换模板/换机台后视频槽「重新生成」仍成立 ─────────────
+// 用户定案（2026-11-21）：重新生成不回放旧模板——模板/机台在提交时按**当前**预设与
+// 设置重解析，成稿提示词/首帧图/宽高比/LoRA 等不变量重绑进当前模板的暴露槽。
+// 只要新模板暴露对应语义槽，换视频模板、换 ComfyUI 地址（含云端地址）都必须照常出片。
+describe("第 138 刀：换模板/换机台后视频槽重新生成仍成立", () => {
+  const LOCAL_VIEW = "/api/comfyui/local-view?path=" + encodeURIComponent(
+    "C:\\demo\\userdata\\pictures\\某作品\\SAVE02\\pictures\\workflow_03780d6582af1705874d8c4f.png",
+  );
+  const videoTemplate = (id: string) => ({
+    id, name: `视频模板${id}`, node_order: [], image_node_id: "61",
+    exposed: [
+      { node_id: "61", field: "image", semantic: "image", control: "image", binding: "base_image" },
+      { node_id: "333", field: "text", semantic: "prompt" },
+    ],
+    primary_output_node_id: "67",
+  }) as never;
+  // 重试快照（与数据修复后的视频槽同形）：成稿 finalPrompt + 首帧绑定，不带模板 id。
+  const retryInput = {
+    ...baseInput, source: "manual", slotId: "s1:video",
+    prompt: "视频成稿9秒", videoPrompt: "视频成稿9秒", finalPrompt: "视频成稿9秒",
+    videoOnly: true, videoBaseUrl: LOCAL_VIEW, videoBaseSlotId: "s1",
+    eventVideoMode: "shots",
+  };
+
+  it("预设视频模板已换成 vid2、视频机已换地址 ⇒ 提交 vid2 + 新机台，成稿直送、首帧重传新机台", async () => {
+    const fetchMock = vi.fn(async (_url: string) => ({
+      ok: true, status: 200,
+      blob: async () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const md0 = makeDeps({
+      preset: {
+        templateId: "tpl1", videoTemplateId: "vid2", smartVideo: true,
+        negativePrompt: "", appearanceSource: "character_card", loraMode: "single",
+      },
+      templates: [TPL, videoTemplate("vid1"), videoTemplate("vid2")],
+      settings: {
+        comfyExtra: [{ id: "vid2host", name: "新视频机", url: "http://video-new:8188" }],
+        comfyRoute: { video: "vid2host" },
+      },
+    });
+    await submitChain(md0.deps, retryInput);
+
+    // 模板与机台都是**当前**配置：旧 vid1 / 默认 8188 一个字都不该出现
+    expect(vi.mocked(submitWorkflow).mock.calls[0][0]).toBe("vid2");
+    expect(vi.mocked(submitWorkflow).mock.calls[0][2]).toBe("http://video-new:8188");
+    // 成稿直送：提交的就是快照里的成稿，不再过图片 Profile 编译
+    expect(vi.mocked(submitWorkflow).mock.calls[0][3]).toBe("视频成稿9秒");
+    expect(vi.mocked(genProfilePrompt)).not.toHaveBeenCalled();
+    // 首帧取的是快照里的成图字节，上传到**新**机台后回填新模板的图像槽
+    expect(fetchMock.mock.calls[0][0]).toBe(LOCAL_VIEW);
+    expect(vi.mocked(uploadImage).mock.calls[0][1]).toBe("http://video-new:8188");
+    expect(vi.mocked(submitWorkflow).mock.calls[0][1]).toMatchObject({ "61.image": "uploaded.png" });
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
   });
 });
 
@@ -1297,6 +1415,36 @@ describe("试跑开关（promptOnlyGeneration）", () => {
     }));
   });
 
+  it("试跑：全局分镜也摆出视频槽（shots 不再只有图片栏）", async () => {
+    const preset = {
+      templateId: "tpl1", videoTemplateId: "vid1", smartVideo: true,
+      negativePrompt: "", appearanceSource: "character_card", loraMode: "single",
+    };
+    const md0 = makeDeps({ preset, settings: { promptOnlyGeneration: true } });
+    md0.state.messages = [seededMessage()];
+    await submitChain(md0.deps, {
+      ...baseInput, source: "automatic",
+      eventVideoMode: "shots", shotSequenceId: "seq-1", shotIndex: 0,
+      shotTotal: 2, shotType: "cut", videoPrompt: "镜头视频P",
+      sceneSpec: { narrative: "剧情N", profile: "krea2", image_mode: "text2img" },
+    });
+
+    const reported = vi.mocked(reportIllustrationSubmission).mock.calls.map(
+      (c) => c[0] as { slotId: string; prompt: string; promptId: string },
+    );
+    // 图片 + 本镜视频两条成稿都要上报；视频槽不能因为「图片先失败」而消失。
+    expect(reported.map((r) => r.slotId)).toEqual(["s1", "s1:video"]);
+    expect(reported[1].prompt).toBe("镜头视频P");
+    expect(reported.every((r) => r.promptId === "")).toBe(true);
+
+    const parts = (md0.state.messages[0] as unknown as { parts: Record<string, unknown>[] }).parts;
+    expect(parts.map((p) => [p.slotId, p.status, p.kind])).toEqual([
+      ["s1", "failed", "image"],
+      ["s1:video", "failed", "video"],
+    ]);
+    expect(String(parts[1].error)).toContain("视频不出片");
+  });
+
   it("涵盖首尾帧生图：两帧提示词各上报一次、一次都不提交", async () => {
     vi.mocked(genFramePrompts).mockResolvedValue({
       frames: { first: { prompt: "编译首帧P" }, last: { prompt: "编译尾帧P" } },
@@ -1340,7 +1488,8 @@ describe("试跑开关（promptOnlyGeneration）", () => {
     // ① 自动链在碰 ComfyUI **之前**认领服务端槽（claimIllustrationSubmission → submissionClaim）；
     // ② 试跑不提交 ⇒ promptId 空 ⇒ 后端 bind_media_slot_prompt 对空值直接 return False，
     //    认领**不会**被 promptId 覆盖；
-    // ③ 唯一能清认领的杠杆是失败通道（illustration-failure → remove_media_slot）。
+    // ③ 唯一能清认领的杠杆是失败通道（illustration-failure → mark_media_slot_failed，
+    //    第 137 刀前是 remove_media_slot；改标记后槽保留为 failed，认领同样被释放）。
     // 未落定的后果不是「少个记录」而是**画面上永久转圈**：chat_snapshot._is_settled_server_media
     // 认 submissionClaim ⇒ 客户端一旦不再提这条槽（改写正文／换设备／清 localStorage），
     // 服务端把 status=pending 的槽回位进会话，楼层画「插画生成中…」＋停止键（无任务可停），
@@ -1424,6 +1573,177 @@ describe("试跑开关（promptOnlyGeneration）", () => {
   });
 });
 
+// ───────────── 第 134 刀：槽级模板开关 → 云端/ComfyUI 分流 ─────────────
+// 用户定案：模板右侧显式开关，关闭＝改走设置里的云端模型（⛔ 不是「配了 key 就算」）。
+// 通道真源在后端逐镜标记（image_channel/video_channel），前端只消费。
+describe("槽级通道分流（第 134 刀）", () => {
+  const SHOTS_PRESET = {
+    templateId: "tpl1", videoTemplateId: "vid1", smartVideo: true,
+    negativePrompt: "", appearanceSource: "character_card", loraMode: "single",
+  };
+  const pendingSlot = () => [{
+    id: "m1", role: "assistant", text: "正文",
+    parts: [{ type: "media-slot", slotId: "s1", status: "pending", kind: "image" }],
+  }] as never;
+  const partsOf = (md: ReturnType<typeof makeDeps>) =>
+    (md.state.messages[0] as unknown as { parts: Record<string, unknown>[] }).parts;
+
+  it("关图片槽 ⇒ 走云端生图，完全不碰 ComfyUI（不探活/不上传/不提交）", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, imageChannel: "cloud",
+      sceneSpec: { narrative: "剧情N", profile: "krea2" },
+    });
+    expect(regenerateImage).toHaveBeenCalledTimes(1);
+    const [snapshot, model, persist] = vi.mocked(regenerateImage).mock.calls[0];
+    expect(snapshot).toMatchObject({
+      kind: "ai-image", prompt: "编译后P", images: [], size: "1024x1536", quality: "high",
+      model: { baseUrl: "https://img.example", modelName: "gpt-image-1" },
+    });
+    expect(model).toMatchObject({ apiKey: "gk" });
+    // 🔴 必须带槽位目标：自动链已认领服务端槽，只 append 新消息 ⇒ 刷新复活「生成中」。
+    expect(persist).toMatchObject({
+      threadId: "r1", repoId: "r1", outputDir: "D:/out",
+      target: { messageId: "m1", slotId: "s1" },
+    });
+    expect(ensureComfyReady).not.toHaveBeenCalled();
+    expect(uploadImage).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(md0.pollResult).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+    expect(partsOf(md0)[0]).toMatchObject({
+      type: "image", slotId: "s1", status: "ready", url: "local:cloud.png", generationId: "gen-img",
+    });
+  });
+
+  it("关图片槽但没配云端生图模型 ⇒ 明确失败，⛔ 不静默回落 ComfyUI", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET, genModel: null });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, { ...baseInput, imageChannel: "cloud" });
+    expect(md0.discardFailedIllustration).toHaveBeenCalledTimes(1);
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[2]).toBe("configuration");
+    expect(call[3]).toContain("云端生图模型");
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(regenerateImage).not.toHaveBeenCalled();
+  });
+
+  it("关视频槽 ⇒ videoOnly 递归走云端视频，锚点成图作首帧参考图", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, videoChannel: "cloud", videoOnly: true,
+      eventVideoMode: "shots", shotSequenceId: "seq1", shotType: "cut",
+      prompt: "正片成稿V", videoPrompt: "正片成稿V",
+      videoBaseUrl: "local:anchor.png", videoBaseSlotId: "s1",
+    });
+    expect(generateVideo).toHaveBeenCalledTimes(1);
+    const [request, persist] = vi.mocked(generateVideo).mock.calls[0];
+    expect(request).toMatchObject({
+      prompt: "正片成稿V", images: ["local:anchor.png"], size: "1024x1536",
+      model: { baseUrl: "https://vid.example", modelName: "h3" },
+    });
+    expect(persist.target).toEqual({ messageId: "m1", slotId: "s1" });
+    expect(ensureComfyReady).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(partsOf(md0)[0]).toMatchObject({
+      type: "video", slotId: "s1", status: "ready", url: "local:cloud.mp4",
+    });
+  });
+
+  it("关视频槽且拿不到本镜分镜图 ⇒ 明确失败，不空图提交", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, videoChannel: "cloud", videoOnly: true,
+      eventVideoMode: "shots", shotSequenceId: "seq1", videoPrompt: "正片成稿V",
+    });
+    expect(generateVideo).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).toHaveBeenCalledWith(
+      "m1", "s1", "image_required", "本镜分镜图尚未就绪，视频未提交", "", expect.anything(),
+    );
+  });
+
+  it("关视频槽但没配云端视频模型 ⇒ 明确失败，⛔ 不静默回落 ComfyUI", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET, videoModel: null });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, videoChannel: "cloud", videoOnly: true,
+      eventVideoMode: "shots", shotSequenceId: "seq1", videoPrompt: "正片成稿V",
+    });
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[2]).toBe("configuration");
+    expect(call[3]).toContain("云端视频模型");
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(generateVideo).not.toHaveBeenCalled();
+  });
+
+  it("两槽都关 ⇒ 云端出图后按槽序接云端视频，副槽不再轮询 ComfyUI", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, imageChannel: "cloud", videoChannel: "cloud",
+      eventVideoMode: "shots", shotSequenceId: "seq1",
+      shotIndex: 0, shotTotal: 2, shotType: "establish", imageKey: "k0",
+      videoPrompt: "环境镜成稿",
+    });
+    expect(regenerateImage).toHaveBeenCalledTimes(1);
+    expect(generateVideo).toHaveBeenCalledTimes(1);
+    // 首帧＝刚拿到的云端成图地址（不是 ComfyUI /view，也没去轮询）
+    expect(vi.mocked(generateVideo).mock.calls[0][0]).toMatchObject({
+      prompt: "环境镜成稿", images: ["local:cloud.png"],
+    });
+    expect(getResult).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(partsOf(md0).map((p) => [p.slotId, p.type, p.status])).toEqual([
+      ["s1", "image", "ready"], ["s1:video", "video", "ready"],
+    ]);
+    expect(partsOf(md0)[1]).toMatchObject({
+      shotSequenceId: "seq1", shotIndex: 0, shotTotal: 2, shotType: "establish", shotPhase: "outgoing",
+    });
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+
+  it("通道随重试快照带走 ⇒「重新生成」仍走用户选的那条通道", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET, genModel: null });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, imageChannel: "cloud", videoChannel: "cloud",
+    });
+    const snapshot = md0.discardFailedIllustration.mock.calls[0][5] as Record<string, unknown>;
+    expect(snapshot.imageChannel).toBe("cloud");
+    expect(snapshot.videoChannel).toBe("cloud");
+  });
+
+  it("槽全开（无通道标记）⇒ 逐字节旧路径：只提交 ComfyUI，两个云端出口零调用", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1",
+      shotIndex: 0, shotTotal: 2, shotType: "establish", imageKey: "k0",
+      videoPrompt: "环境镜成稿",
+    });
+    expect(submitWorkflow).toHaveBeenCalledTimes(2);
+    expect(ensureComfyReady).toHaveBeenCalled();
+    expect(regenerateImage).not.toHaveBeenCalled();
+    expect(generateVideo).not.toHaveBeenCalled();
+  });
+
+  it("云端成稿照报 trace（promptId/templateId 空＝没提交 ComfyUI、没用模板）", async () => {
+    const md0 = makeDeps({ preset: SHOTS_PRESET });
+    md0.state.messages = pendingSlot();
+    await submitChain(md0.deps, {
+      ...baseInput, imageChannel: "cloud",
+      sceneSpec: { narrative: "剧情N", profile: "krea2" },
+    });
+    const report = vi.mocked(reportIllustrationSubmission).mock.calls
+      .map((c) => c[0] as Record<string, unknown>)
+      .find((r) => r.slotId === "s1");
+    expect(report).toMatchObject({ prompt: "编译后P", promptId: "", templateId: "" });
+  });
+});
+
 // ───────────── 逐字搬移锁 + 源码形态锁 ─────────────
 describe("逐字搬移锁（T2.2-A 插画链）", () => {
   const MOVED: [string, number][] = [
@@ -1469,12 +1789,12 @@ describe("源码形态锁（T2.2-A 插画链）", () => {
     expect(seam).toContain("const promptOnly = settings.promptOnlyGeneration === true && !useFinalDraft;");
   });
 
-  it("视图恰一次使用 + 调用块逐字（14 deps 同名接线）", () => {
+  it("视图恰一次使用 + 调用块逐字（19 deps 同名接线）", () => {
     const view = read(VIEW);
     const block = [
       "  const { submitIllustration } = useIllustrationChain({",
       "    settings, templates, repo, threadId, cardNames, promptProfile, characterBaseImages,",
-      "    chat, modelProxies, effectivePersona, messagesRef, setMessages,",
+      "    chat, genModel, videoModel, embedModel, size, imageQuality, modelProxies, effectivePersona, messagesRef, setMessages,",
       "    pollResult, discardFailedIllustration,",
       "  });",
     ].join("\n");
@@ -1629,5 +1949,176 @@ describe("Ref2VA 参考音频与图片1（第 100 刀）", () => {
     });
     expect(md0.pollResult.mock.calls[0][5]).toBe("video");
     expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+});
+
+// ───────────── 第 139 刀：image_mode=text2img 的分镜图槽重试不得塌缩成视频提交 ─────────────
+// 用户实锤（2026-11-21）：绑定视频模板后，shotSequenceId 为空的分镜图槽「重新生成」变成
+// 主视频提交（把旧图当首帧上传 400）。第 134 刀合同：后端逐镜下发 image_mode，前端只做映射
+// ⇒ 非 videoOnly 且 image_mode=text2img 时必须按图提交，与视频模板是否绑定无关。
+describe("第 139 刀：image_mode=text2img 图槽重试不塌缩成视频", () => {
+  it("视频模板已绑定 + eventVideoMode=shots + shotSequenceId 为空 ⇒ 仍按图提交（不走首帧上传）", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const md0 = makeDeps({
+      preset: {
+        templateId: "tpl1", videoTemplateId: "vid1", smartVideo: true,
+        negativePrompt: "", appearanceSource: "character_card", loraMode: "single",
+      },
+      templates: [TPL, VIDEO_TPL],
+    });
+    await submitChain(md0.deps, {
+      ...baseInput, source: "manual", eventVideoMode: "shots",
+      shotSequenceId: "", shotIndex: 0, shotTotal: 2,
+      sceneSpec: { narrative: "剧情N", profile: "krea2", image_mode: "text2img" },
+      videoPrompt: "视频成稿", videoParams: { mode: "shot_cut", duration: 6 },
+    });
+    const imageCall = vi.mocked(submitWorkflow).mock.calls.find((c) => c[0] === "tpl1");
+    expect(imageCall, "必须按图模板提交").toBeDefined();
+    expect(vi.mocked(submitWorkflow).mock.calls.some((c) => c[0] === "vid1")).toBe(false);
+    expect(vi.mocked(uploadImage)).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+});
+
+describe("T175 链 2 · 图片物料与单图视频参考", () => {
+  const pngBlob = async () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+  const IMG_BASE_REFS = {
+    id: "tpl1", name: "图片模板", node_order: [], primary_output_node_id: "9",
+    exposed: [
+      { node_id: "1", field: "image", semantic: "image", control: "image", binding: "base_image" },
+      { node_id: "2", field: "image", semantic: "image", control: "image", binding: "reference_image_1" },
+      { node_id: "3", field: "image", semantic: "image", control: "image", binding: "reference_image_2" },
+    ],
+  } as never;
+  const IMG_REF_ONLY = {
+    id: "tpl1", name: "图片模板", node_order: [], primary_output_node_id: "9",
+    exposed: [
+      { node_id: "2", field: "image", semantic: "image", control: "image", binding: "reference_image_1" },
+      { node_id: "3", field: "image", semantic: "image", control: "image", binding: "reference_image_2" },
+      { node_id: "4", field: "image", semantic: "image", control: "image", binding: "reference_image_3" },
+    ],
+  } as never;
+  const VIDEO_REF_ONLY = {
+    id: "vid1", name: "视频模板", node_order: [], primary_output_node_id: "67",
+    exposed: [
+      { node_id: "80", field: "prompt", semantic: "prompt", control: "textarea", binding: "prompt" },
+      { node_id: "81", field: "image", semantic: "image", control: "image", binding: "reference_image_1" },
+      { node_id: "82", field: "image", semantic: "image", control: "image", binding: "reference_image_2" },
+      { node_id: "83", field: "image", semantic: "image", control: "image", binding: "reference_image_3" },
+    ],
+  } as never;
+  const PRESET = {
+    templateId: "tpl1", videoTemplateId: "vid1", shotSequence: true,
+    negativePrompt: "", appearanceSource: "worldbook", loraMode: "none",
+  } as never;
+  const sceneSpec = { narrative: "剧情N", profile: "krea2", image_mode: "img2img", shot_reference_form: "cloud" };
+  const sceneMaterial = { key: "scene-1", kind: "scene", status: "ready", image_path: "D:/out/scene.png" };
+  const characterMaterials = [
+    { key: "a", kind: "character", status: "ready", image_path: "D:/out/a.png" },
+    { key: "b", kind: "character", status: "ready", image_path: "D:/out/b.png" },
+  ];
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, blob: pngBlob })));
+    vi.mocked(uploadImage).mockImplementation(async (file: File) => ({ name: `up_${file.name}` }) as never);
+  });
+
+  afterEach(() => {
+    vi.mocked(uploadImage).mockImplementation(async (_file: File) => ({ name: "uploaded.png" }) as never);
+  });
+
+  it("cloud 形态 + base_image 图片模板：场景图上传主底图，角色状态图顺序上传参考槽", async () => {
+    const md0 = makeDeps({ preset: PRESET, templates: [IMG_BASE_REFS, VIDEO_TPL] });
+    await submitChain(md0.deps, {
+      ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1", shotIndex: 0,
+      sceneSpec, shotReferenceForm: "cloud", shotSceneReference: sceneMaterial,
+      shotCharacterReferences: characterMaterials,
+    });
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["scene.png", "a.png", "b.png"]);
+    const imageCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "tpl1");
+    expect(imageCall?.[1]).toMatchObject({
+      "1.image": "up_scene.png", "2.image": "up_a.png", "3.image": "up_b.png",
+    });
+  });
+
+  it("cloud 形态 + reference-only 图片模板：场景图占图片1，角色状态图占后续槽", async () => {
+    const md0 = makeDeps({ preset: PRESET, templates: [IMG_REF_ONLY, VIDEO_TPL] });
+    await submitChain(md0.deps, {
+      ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1", shotIndex: 0,
+      sceneSpec, shotReferenceForm: "cloud", shotSceneReference: sceneMaterial,
+      shotCharacterReferences: characterMaterials,
+    });
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["scene.png", "a.png", "b.png"]);
+    const imageCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "tpl1");
+    expect(imageCall?.[1]).toMatchObject({
+      "2.image": "up_scene.png", "3.image": "up_a.png", "4.image": "up_b.png",
+    });
+  });
+
+  it("场景图上传失败 ⇒ 后续角色状态图整组不上传，不前移顶位", async () => {
+    vi.mocked(uploadImage).mockImplementation(async (file: File) => {
+      if (file.name === "scene.png") throw new Error("scene upload failed");
+      return { name: `up_${file.name}` } as never;
+    });
+    const md0 = makeDeps({ preset: PRESET, templates: [IMG_REF_ONLY, VIDEO_TPL] });
+    await submitChain(md0.deps, {
+      ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1", shotIndex: 0,
+      sceneSpec, shotReferenceForm: "cloud", shotSceneReference: sceneMaterial,
+      shotCharacterReferences: characterMaterials,
+    });
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["scene.png"]);
+    const imageCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "tpl1");
+    expect(imageCall?.[1] && "2.image" in (imageCall[1] as object)).toBe(false);
+    expect(imageCall?.[1] && "3.image" in (imageCall[1] as object)).toBe(false);
+  });
+
+  it("reference-only 视频模板：当前镜分镜图上传为图片1，角色底图从图片2开始", async () => {
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    md0.state.messages = [{
+      id: "m1", role: "assistant", text: "正文",
+      parts: [{ type: "media-slot", slotId: "s1", status: "done", kind: "image", url: "/shot.png" }],
+    }] as never;
+    await submitChain(md0.deps, {
+      ...baseInput, slotId: "s1:video", videoOnly: true, eventVideoMode: "shots",
+      shotSequenceId: "seq1", shotIndex: 0, videoBaseUrl: "/shot.png",
+      shotReferenceForm: "cloud", videoPrompt: "视频角色参考：图片2=甲 的角色参考图；图片3=乙 的角色参考图",
+      shotCharacterRefs: [
+        { name: "甲", image_index: 2, base_image: "D:/out/a.png", has_base_image: true },
+        { name: "乙", image_index: 3, base_image: "D:/out/b.png", has_base_image: true },
+      ],
+    });
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["shot.png", "a.png", "b.png"]);
+    const videoCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "vid1");
+    expect(videoCall?.[1]).toMatchObject({
+      "81.image": "up_shot.png", "82.image": "up_a.png", "83.image": "up_b.png",
+    });
+  });
+
+  it("角色上传失败后截断，并删除提示词中失败位及后续角色声明", async () => {
+    vi.mocked(uploadImage).mockImplementation(async (file: File) => {
+      if (file.name === "b.png") throw new Error("role upload failed");
+      return { name: `up_${file.name}` } as never;
+    });
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    md0.state.messages = [{
+      id: "m1", role: "assistant", text: "正文",
+      parts: [{ type: "media-slot", slotId: "s1", status: "done", kind: "image", url: "/shot.png" }],
+    }] as never;
+    await submitChain(md0.deps, {
+      ...baseInput, slotId: "s1:video", videoOnly: true, eventVideoMode: "shots",
+      shotSequenceId: "seq1", shotIndex: 0, videoBaseUrl: "/shot.png",
+      shotReferenceForm: "cloud", videoPrompt: "视频角色参考：图片2=甲 的角色参考图；图片3=乙 的角色参考图",
+      shotCharacterRefs: [
+        { name: "甲", image_index: 2, base_image: "D:/out/a.png", has_base_image: true },
+        { name: "乙", image_index: 3, base_image: "D:/out/b.png", has_base_image: true },
+      ],
+    });
+    const videoCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "vid1");
+    expect(videoCall?.[1]).toMatchObject({ "81.image": "up_shot.png", "82.image": "up_a.png" });
+    expect(videoCall?.[1] && "83.image" in (videoCall[1] as object)).toBe(false);
+    const values = JSON.stringify(videoCall?.[1]);
+    expect(values).toContain("图片2=甲");
+    expect(values).not.toContain("图片3=乙");
   });
 });

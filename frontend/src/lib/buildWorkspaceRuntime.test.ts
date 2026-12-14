@@ -36,6 +36,12 @@ describe("build workspace lifecycle", () => {
     expect(runtime.claimTerminal([activity], "session-1")).toEqual([]);
   });
 
+  it("claims a cancelled activity so the stop notice is reloaded", () => {
+    const runtime = new BuildWorkspaceRuntime(storage());
+    const activity = { ...terminal("task-2"), status: "cancelled" as const };
+    expect(runtime.claimTerminal([activity], "session-1")).toEqual([activity]);
+  });
+
   it("releases a failed reload so the terminal activity can retry", () => {
     const runtime = new BuildWorkspaceRuntime(storage());
     const activity = terminal("task-1");

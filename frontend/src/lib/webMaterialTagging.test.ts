@@ -279,9 +279,18 @@ describe("loadMaterialTagView / generateMaterialMossLayout", () => {
     expect(ok.mossLayout?.layout).toEqual(layoutResult.layout);
     expect(ok.error).toBeUndefined();
 
+    vi.mocked(getGbcGraph).mockResolvedValue({ ok: false });
     vi.mocked(generateMossLayout).mockRejectedValueOnce(new Error("boom"));
     const bad = await generateMaterialMossLayout("asset-1", vlm);
     expect(bad.mossLayout).toBeUndefined();
     expect(bad.error).toBe("boom");
+  });
+
+  it("超时/断流后取到存档 ⇒ 按成功算（2026-11-18 用户定案，不许把已写好报成失败）", async () => {
+    vi.mocked(generateMossLayout).mockRejectedValueOnce(new Error("请求超时（超过 300 秒）。"));
+    vi.mocked(getGbcGraph).mockResolvedValue({ ok: true, moss_layout: layoutResult });
+    const r = await generateMaterialMossLayout("asset-1", vlm);
+    expect(r.error).toBeUndefined();
+    expect(r.mossLayout?.layout).toEqual(layoutResult.layout);
   });
 });

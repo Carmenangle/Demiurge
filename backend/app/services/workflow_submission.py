@@ -46,6 +46,25 @@ def _ready_url(url: str) -> str:
     return normalized
 
 
+def _require_prompt_id(prompt_id: str | None) -> None:
+    """提交后必须拿到 prompt_id，否则等于没提交（2026-11-30 用户实锤）。
+
+    背景：用户在画布上点「选择完毕」并看到了「已提交」，但 ComfyUI 队列和历史
+    里查不到任何任务——因为后端在 prompt_id 为空时仍然返回 `ok: True`，
+    前端照着提示「已提交到 ComfyUI 生成（prompt_id: undefined）」。
+
+    没有 prompt_id 就没有任务凭据：无法轮询结果、无法中断、无法归档，
+    任务可能压根没被 ComfyUI 接收。这种情况必须报错让用户重试，
+    绝不能假装成功——"说提交了其实没提交"比直接失败更难排查。
+    """
+    if not prompt_id:
+        raise WorkflowSubmissionError(
+            502,
+            "ComfyUI 未返回 prompt_id：任务没有被真正接收"
+            "（可能刚重启、队列被清或校验未通过）。请确认 ComfyUI 正常后重试 /s。",
+        )
+
+
 def submit_template(template_id: str, values: dict[str, object], prompt: str = "",
                     url: str = "", client_id: str = "",
                     loras: list[dict[str, object]] | None = None,
@@ -60,14 +79,26 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
     if isinstance(api_workflow, dict) and api_workflow:
         api = copy.deepcopy(api_workflow)
     else:
+        # 源优先级：source_path 指向的原始文件 → 保存期内嵌的 workflow_data 快照。
+        # 单文件导入没有 source_path（useWorkflowTemplates.onPickFile 置空），
+        # 但保存时已把整份图嵌进 workflow_data（template_store.save_template）；
+        # 旧逻辑只认 source_path，导致这类模板保存成功却永远提交 400。
         source = str(template.get("source_path") or "")
-        if not source or not Path(source).is_file():
+        workflow = None
+        if source and Path(source).is_file():
+            try:
+                workflow = json.loads(Path(source).read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise WorkflowSubmissionError(400, f"工作流 JSON 解析失败：{exc}") from exc
+        if workflow is None:
+            workflow = template.get("workflow_data")
+        # 只判类型不判空：空图属于"读到了但没东西可跑"，该由后续注入/输出节点校验
+        # 报 422（点名缺哪个输入），不能在这里混成"缺文件"的 400。
+        if not isinstance(workflow, dict):
             raise WorkflowSubmissionError(400, "模板缺少原始工作流文件，无法启动")
-        try:
-            workflow = json.loads(Path(source).read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise WorkflowSubmissionError(400, f"工作流 JSON 解析失败：{exc}") from exc
-        api = ui_to_api(workflow, normalized_url)
+        # ui_to_api 对已是 API 格式原样返回（仅做展平），UI 格式则现场转换；
+        # 两条来源都走同一出口，保证注入/校验口径一致。
+        api = ui_to_api(copy.deepcopy(workflow), normalized_url)
     # 唯一输出前缀：模板自带 %date% 秒级前缀，同秒完成任务会互相覆盖输出文件
     workflow_injector.set_unique_output_prefix(
         api, f"Demiurge_{uuid.uuid4().hex[:12]}")
@@ -113,6 +144,7 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
         model_lease.rebind(lease.token, f"comfyui:{prompt_id}")
     else:
         model_lease.release(lease.token)
+    _require_prompt_id(prompt_id)
     return {"ok": True, "prompt_id": prompt_id, "node_count": len(api)}
 
 
@@ -158,4 +190,5 @@ def submit_graph(workflow: dict[str, object], url: str, client_id: str = "") -> 
         model_lease.rebind(lease.token, f"comfyui:{prompt_id}")
     else:
         model_lease.release(lease.token)
+    _require_prompt_id(prompt_id)
     return {"ok": True, "prompt_id": prompt_id, "node_count": len(api)}

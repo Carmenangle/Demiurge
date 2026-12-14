@@ -108,19 +108,100 @@ describe("P0-3 本地反推打标（RepoGallery 契约）", () => {
     expect(galleryShared).toContain("PixAI 本地（纯标签·慢）");
     // 2026-10-19：wd14 从独立函数并入 reverseOne 的 mode 分支（单图/批量共用一份核心）
     expect(gallery).toContain('if (mode === "wd14" || mode === "pixai") {');
-    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed)");
+    // 2026-11-18 批量「新建快照并存」：keepActive 透传到打标端点（第 129 刀起）
+    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed, keepActive)");
   });
 
   it("反推打标走「快照」而非合并（2026-10-17 定案）：tags＝本次快照结果，另拉快照列表", () => {
-    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed)");
-    expect(gallery).toContain("tags: result.tags");                       // 不合并旧标签
+    expect(gallery).toContain("await tagGeneration(taggerForMode(mode), g.id, repoId, embed, keepActive)");
+    // 不合并旧标签：tags＝重拉快照列表的当前版（keepActive 并存时＝旧版）
+    expect(gallery).toContain("tags: snaps?.snapshots.find((s) => s.id === snaps.active)?.tags ?? result.tags");
     expect(gallery).toContain("listTagSnapshots(id, repoId, embed)");    // 打标后刷新版本列表
     expect(gallery).toContain("activateSnapshot");                        // 版本可切换
   });
 
-  it("GBC 档的打标器随模式条里的「打标模型」走（WD14 / PixAI 都能驱动场景图）", () => {
+  it("GBC 复用现有标签跑场景图（2026-11-18 拆按钮）：reuseActive=true，打标器仍随选中模型", () => {
     expect(gallery).toContain(
-      "await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode))");
+      "await gbcTagAsset(g.id, repoId, gbc, vlmChat, embed, taggerForMode(mode), keepActive, true)");
+    // 复用 ⇒ 不新建标签快照、不动上方 tags：摘要明说「复用现有标签」
+    expect(gallery).toContain("复用现有标签 ·");
+  });
+});
+
+describe("GBC/视觉描述生成按钮拆到面板标题旁（2026-11-18 用户定案「拆按钮＋复用标签」）", () => {
+  it("中央反推下拉不再含 gbc/desc（挪到各自面板），完整目录仍供 label/hint 查", () => {
+    expect(galleryShared).toContain("export const TAG_BUTTON_MODES");
+    expect(galleryShared).toContain('TAG_MODES.filter((m) => m.value !== "gbc" && m.value !== "desc")');
+    expect(gallery).toContain("options={TAG_BUTTON_MODES}");
+    // 旧持久化的 gbc/desc 回落 vlm（只对中央可见档 sanitise）
+    expect(gallery).toContain("TAG_BUTTON_MODES.some((m) => m.value === saved)");
+  });
+
+  it("GBC 面板标题旁有「生成场景图」按钮，有标签即可见（不必先跑过 GBC）、只对本机图片", () => {
+    expect(gallery).toContain('onClick={() => void runReverseBatch([active], "gbc")}');
+    expect(gallery).toContain("生成场景图");
+    expect(gallery).toContain("重跑场景图");
+    expect(gallery).toContain(
+      "activeIsImage && ((activeGbc?.ok && activeGbc.outline) || active.tags.length > 0)");
+  });
+
+  it("视觉描述面板标题旁有「写描述」按钮（只写描述、不碰标签）", () => {
+    expect(gallery).toContain('onClick={() => void runReverseBatch([active], "desc")}');
+    expect(gallery).toContain("写描述");
+    expect(gallery).toContain("重写描述");
+  });
+
+  it("生成按钮与标签胶囊同款 tag-pill（点击即触发非下拉）、不再是大 .btn，禁用态压淡", () => {
+    // 字面 className="tag-pill" 仅这两个生成按钮（TagPillSelect 用模板串）⇒ 恰 2 处
+    expect(gallery.split('className="tag-pill"').length - 1).toBe(2);
+    expect(gallery).toContain('<span className="tag-pill-label">');
+    expect(gallery).not.toContain('<button className="btn" style={{ marginLeft: 6 }}');
+    expect(styles).toContain(".tag-pill:disabled");
+  });
+
+  it("rag.ts gbcTagAsset 透传 reuse_active（默认 false ⇒ 素材侧旧行为不变）", () => {
+    expect(ragApi).toContain("reuseActive = false");
+    expect(ragApi).toContain("reuse_active: reuseActive");
+  });
+});
+
+describe("字段版本快照（提示词/视觉描述/GBC 场景图，2026-11-18）", () => {
+  it("rag.ts 三端点 + 版本 bundle 类型（与标签快照同构的版本机制）", () => {
+    expect(ragApi).toContain('"/rag/asset-snapshots"');            // 打开详情一次补拉四字段
+    expect(ragApi).toContain('"/rag/field-snapshot/activate"');    // 切版（值副作用按字段分派）
+    expect(ragApi).toContain('"/rag/field-snapshot/delete"');      // 删版（删当前版值跟着走）
+    expect(ragApi).toContain("export type FieldVersionState");
+    expect(ragApi).toContain("gbc_scene?: FieldVersionState;");
+  });
+
+  it("详情打开补拉版本 bundle，标签部分 patch 进条目（修复跨会话下拉不显示）", () => {
+    expect(gallery).toContain(
+      "const [assetSnaps, setAssetSnaps] = useState<Record<string, AssetSnapshots>>({});");
+    expect(gallery).toContain("void listAssetSnapshots(id, repoId, embed)");
+    expect(gallery).toContain("tag_snapshots: JSON.stringify(tags.snapshots)");
+  });
+
+  it("提示词/视觉描述/GBC 三 section 的 extra 槽挂版本 pill（有版本才显示）", () => {
+    expect(gallery).toContain("function FieldVersionPill(");
+    expect(gallery).toContain("activeSnaps?.prompt && activeSnaps.prompt.snapshots.length > 0");
+    expect(gallery).toContain("activeSnaps?.description && activeSnaps.description.snapshots.length > 0");
+    expect(gallery).toContain("activeSnaps?.gbc_scene && activeSnaps.gbc_scene.snapshots.length > 0");
+    expect(gallery).toContain('activateField(active, "prompt", sid)');
+    expect(gallery).toContain('activateField(active, "description", sid)');
+    expect(gallery).toContain('activateField(active, "gbc_scene", sid)');
+    expect(gallery).toContain('removeFieldSnapshot(active, "gbc_scene", sid)');
+  });
+
+  it("切版乐观更新 + 失败回滚；GBC 切版直接换详情缓存并允许自动补布局", () => {
+    expect(gallery).toContain("patchItem(g.id, { prompt: asText(target?.value) })");     // 乐观
+    expect(gallery).toContain('patchItem(g.id, { prompt: prev.fieldValue ?? "" })');     // 回滚
+    expect(gallery).toContain("setGbcGraphs((mm) => ({ ...mm, [g.id]: asView(target.value)! }))");
+    expect(gallery).toContain('autoLayoutFor.current = ""');
+  });
+
+  it("打标/描述/GBC 跑完重拉版本 bundle（新的一版立刻进版本下拉）", () => {
+    expect(gallery).toContain("const refreshAssetSnaps = async (id: string, repoId: string)");
+    expect(gallery).toContain("void refreshAssetSnaps(g.id, rid)");
   });
 });
 
@@ -469,10 +550,14 @@ describe("统一后台任务进度（2026-10-18：视觉索引/补缩略图/同�
     expect(gallery).toContain("const runTag = (g: Generation) => void runReverseBatch([g], tagMode);");
   });
 
-  it("批量反推所选（多选模式下新增入口，并发 3 + X/N）", () => {
+  it("批量反推所选（多选模式下新增入口，并发按机器能力 + X/N）", () => {
     expect(gallery).toContain("反推所选（{selected.size}）");
     expect(gallery).toContain("const runTagBatch = () => {");
-    expect(gallery).toContain("Math.min(3, targets.length)");
+    // 2026-11-18 用户定案：并发不再写死 3——吃 VLM 的模式按后端容量探测（本机常为 1），
+    // 本地打标器（wd14/pixai/tipo）维持 3。
+    expect(gallery).toContain("const batchConcurrency = async (mode: string)");
+    expect(gallery).toContain("Math.min(conc, targets.length)");
+    expect(gallery).toContain('const VLM_BATCH_MODES = new Set(["gbc", "vlm", "ai", "desc"]);');
     expect(gallery).toContain("`反推标签（${targets.length} 张）`");
   });
 
@@ -602,7 +687,8 @@ describe("资产库文件夹与组（2026-11-16）", () => {
 
   it("首页＝文件夹卡 + 全部图片（同一屏），工具栏功能不再因根目录而消失", () => {
     expect(assetsView).toContain("repoFolderCards(repos, folders)");
-    expect(assetsView).toContain("gallery({ repoIds: [scope.repoId], ungroupedOnly: true })");
+    expect(assetsView).toContain(
+      "gallery({ repoIds: [scope.repoId], ungroupedOnly: true, newGroupRepoId: scope.repoId })");
     // 根目录直接渲染完整画廊（搜索/筛选/导入/批量/维护等工具栏都在里面）
     expect(assetsView).toContain('gallery({ repoIds })');
     // 旧的「全部资产」独立 scope 已取消（首页本身就是平铺图 + 文件夹卡）
@@ -613,7 +699,7 @@ describe("资产库文件夹与组（2026-11-16）", () => {
   });
 
   it("新建组（组不是仓库）：只写分组关系，不建仓库、不落盘", () => {
-    expect(assetsView).toContain("createAssetGroup(name, parentId)");
+    expect(assetsView).toContain("createAssetGroup(name, parentId, repoId)");
     expect(assetsView).toContain("deleteAssetGroup(dialog.card.id)");
     expect(assetsView).toContain("只删除分组关系，不删图片文件");
     expect(ragApi).toContain('"/rag/asset-groups/create"');
@@ -654,6 +740,23 @@ describe("资产库文件夹与组（2026-11-16）", () => {
     expect(gallery).toContain("份同名提示词已写入");
     expect(gallery).toContain("个 txt 没配到同名图，已忽略");
   });
+
+  it("重拖更新：图同字节、txt 不同 ⇒ 仅更新提示词，回执单独计数并提示（2026-11-20）", () => {
+    expect(ragApi).toContain("promptUpdated?: number;");
+    expect(ragApi).toContain("promptUpdated?: boolean;");
+    expect(gallery).toContain("promptUpdated += r.promptUpdated ?? r.items.filter((it) => it.promptUpdated).length;");
+    expect(gallery).toContain("更新 ${promptUpdated} 条提示词");
+  });
+
+  it("重拖更新后开着的详情弹窗即时同步，不必手动刷新前端（2026-11-20）", () => {
+    // 纯逻辑属主在 lib/importBatches（可单测），组件只接线：refresh 只重拉列表 items，
+    // 开着的 active 是独立快照，必须用回执新行同步 + 重拉版本 bundle 才看得到新提示词。
+    expect(gallery).toContain("syncOpenDetailFromReceipt");
+    expect(gallery).toContain("const receiptById = new Map<string, Generation>();");
+    expect(gallery).toContain("receiptById.set(entry.item.id, entry.item);");
+    expect(gallery).toContain("const { next, refreshId } = syncOpenDetailFromReceipt(open, receiptById);");
+    expect(gallery).toContain("void refreshAssetSnaps(refreshId, open.repoId || open.repo_id || repoIds[0]);");
+  });
 });
 
 // ===== 组中组 + 首页回归 + 维护作用域（2026-11-16 续）=====
@@ -670,8 +773,9 @@ describe("组中组与首页回归（2026-11-16 续）", () => {
   it("组中组：parent_id 一路传到后端，子组卡片与祖先面包屑都在", () => {
     // 契约字段 + 创建时带 parent_id（顶层组传空串）
     expect(ragApi).toContain("parent_id: string;");
-    expect(ragApi).toContain("name, parent_id: parentId,");
-    expect(ragApi).toContain("export function createAssetGroup(name: string, parentId = \"\")");
+    expect(ragApi).toContain("name, parent_id: parentId, repo_id: repoId,");
+    expect(ragApi).toContain(
+      'export function createAssetGroup(name: string, parentId = "", repoId = "")');
     // 纯逻辑：子组枚举（同层）+ 祖先路径（面包屑可逐级点回）
     expect(folderLib).toContain("export function childGroupCards");
     expect(folderLib).toContain("export function groupAncestorPath");
@@ -682,8 +786,8 @@ describe("组中组与首页回归（2026-11-16 续）", () => {
     // 删组不级联删子组：子组上升到被删组的父级
     expect(assetsView).toContain("个子组移到上一层");
     expect(ragApi).toContain("reparented: number");
-    // 「转移到组」菜单用完整路径区分同名子组
-    expect(gallery).toContain("groupAncestorPath(assetGroups || [], g.id)");
+    // 「转移到组」菜单用完整仓库/组路径区分同名子组
+    expect(gallery).toContain("groupDisplayPath(assetGroups || [], newGroupRepoChoices, id)");
   });
 
   it("维护作用域跟着当前组：补视觉描述 / 建视觉索引都传 groupId", () => {
@@ -703,5 +807,51 @@ describe("组中组与首页回归（2026-11-16 续）", () => {
     expect(folderCards).toContain('newLabel = "新建组"');
     expect(folderCards).toContain("<span>{newLabel}</span>");
     expect(assetsView).toContain('newLabel="新建子组"');
+  });
+
+  // 2026-11-25 用户实锤：在 anima 里看不到新建组入口（仓库视图没接），且「转移到组→新建」
+  // 建的组跑到资产库根目录、与当前仓库毫无关系。定案「挂在 anima 下」。
+  it("组挂仓库：仓库视图能建组、组卡与子文件夹同区、面包屑带仓库", () => {
+    // 纯逻辑：归属过滤 + 仓库视图组卡
+    expect(folderLib).toContain("export function repoGroupCards");
+    expect(folderLib).toContain("function groupHomeRepo");
+    // 视图：repo 视图有常驻「新建组」+ 与子文件夹合并的卡片区
+    expect(assetsView).toContain("repoGroupCards(groups, scope.repoId, repoIds)");
+    expect(assetsView).toContain("子文件夹与组（{repoFolderAndGroups.length}）");
+    expect(assetsView).toContain('{ kind: "new", parentId: "", repoId: scope.repoId }');
+    expect(assetsView).toContain("newGroupRepoId: scope.repoId");
+    // 面包屑：组挂在仓库下 ⇒ 仓库那一级可点回
+    expect(assetsView).toContain("const homeRepo = top && !top.parent_id && top.repo_id");
+    // 批量条「新建组并转移」带上当前组/当前仓库（不再一律建在根目录）
+    expect(gallery).toContain(
+      "onCreateGroup(name, groupId || undefined, groupId ? undefined : newGroupRepo || undefined)");
+    // wire：repo_id 随 create 下发
+    expect(ragApi).toContain("repo_id: repoId,");
+  });
+});
+
+// 2026-11-19 用户实锤：嵌入槽填了聊天模型 ⇒ 语义索引 237 条整批 501；改好配置后
+// 维护菜单里**原先没有**任何按需补语义索引的入口（「构建视觉索引」是另一条链、另一个模型）⇒ 补这一项。
+describe("维护菜单「补语义索引」（按需唤醒文本向量补齐）", () => {
+  it("前端有 API + handler + 菜单项 + 回执", () => {
+    expect(ragApi).toContain('"/rag/reindex-assets"');
+    expect(ragApi).toContain("export function reindexAssets");
+    expect(gallery).toContain("const reindexSemantic = async () => {");
+    expect(gallery).toContain("await reindexAssets()");
+    expect(gallery).toContain("补语义索引");
+    expect(gallery).toContain("已唤醒语义索引补齐");
+    expect(gallery).toContain("语义索引已是最新：没有待补的资产。");
+  });
+
+  it("与「构建视觉索引」并存且各走各的端点（不许互相顶替）", () => {
+    expect(gallery).toContain("构建视觉索引");
+    expect(gallery).toContain("await indexVisualGenerations(repoIds, embed");
+    expect(gallery).toContain("与「构建视觉索引」是两条链");
+  });
+
+  it("在途时菜单项禁用并计入维护忙状态", () => {
+    expect(gallery).toContain("disabled={semanticReindexing}");
+    expect(gallery).toContain("补语义索引（进行中）");
+    expect(gallery).toMatch(/const maintBusy = .*semanticReindexing/);
   });
 });

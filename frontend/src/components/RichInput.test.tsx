@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { FileAttachmentMeta } from "../api/ai";
-import { buildSubmitParts } from "./RichInput";
+import { buildSubmitParts, cmdMenuScrollTop } from "./RichInput";
 
 describe("buildSubmitParts（D1 历史回放关键：attachments 必须进 parts 为 file part）", () => {
   it("纯文本：仅产出 text part", () => {
@@ -101,5 +101,27 @@ describe("buildSubmitParts（D1 历史回放关键：attachments 必须进 parts
     expect(parts).toEqual([{
       type: "file", fileId: "d".repeat(32), name: "only.txt", mime: "text/plain", size: 10,
     }]);
+  });
+});
+
+describe("cmdMenuScrollTop（键盘导航把选中项滚进下拉可视区，只滚容器不滚页面）", () => {
+  it("选中项在可视区下方：下滚到项底对齐视口底", () => {
+    expect(cmdMenuScrollTop(0, 240, 280, 40)).toBe(80);
+  });
+
+  it("选中项在可视区上方：上滚到项顶对齐视口顶", () => {
+    expect(cmdMenuScrollTop(200, 240, 40, 40)).toBe(40);
+  });
+
+  it("选中项已完全可见：不动", () => {
+    expect(cmdMenuScrollTop(100, 240, 120, 40)).toBe(100);
+  });
+
+  it("首项在顶：不动", () => {
+    expect(cmdMenuScrollTop(0, 240, 0, 40)).toBe(0);
+  });
+
+  it("wrap 回首项：从底部滚回顶", () => {
+    expect(cmdMenuScrollTop(300, 240, 0, 40)).toBe(0);
   });
 });

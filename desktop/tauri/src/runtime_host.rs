@@ -280,8 +280,14 @@ impl RuntimeHost {
         }
     }
 
-    /// 端口被占：问用户 → 结束占用进程 → 等端口释放。拒绝或杀不掉都返回可读错误。
+    /// 端口被占：问用户 → 结束占用进程 → 等端口释放。
     /// 这是安装版没有 `stop-dev.bat` 时的唯一自救出口，所以必须把「杀的是谁」摆到用户面前。
+    ///
+    /// 2026-11-29 强化：用户实锤过 8010 被一个**tasklist 里查不到的 PID** 占着
+    /// （进程已死、socket 句柄泄漏）。旧实现对此只会甩一句「请用管理员身份重启」，
+    /// 而管理员同样杀不掉不存在的进程。现在改走 `reclaim_port` 的升级链
+    /// （taskkill → 等句柄回收 → Stop-Process），仍不成功则把「换端口启动」这个
+    /// 可用出口交回用户决定，而不是把人堵死。
     fn clear_blocking_holder(
         &mut self,
         progress: &mut impl FnMut(&str),
@@ -307,22 +313,38 @@ impl RuntimeHost {
             holder.image_name(),
             holder.pid
         ));
-        if !taskkill(holder.pid, true) {
+
+        let mut log = |msg: &str| {
+            crate::shell_log::info(msg);
+        };
+        if !reclaim_port(self.port, holder.pid, &mut log) {
+            // 清理失败不再直接判死：把真实原因和「还能怎么办」一起交给用户。
+            //
+            // 2026-11-29 真机校正：最初以为「PID 查不到 = 进程已死 = 幽灵句柄」，
+            // 实测推翻了——当时 8010 上的进程**仍在正常响应 HTTP**，只是它跑在比
+            // 当前 shell 更高的完整性级别下，低权限视角既读不到映像路径、也杀不掉
+            //（`taskkill` 报拒绝访问，而非「找不到进程」）。所以文案不能一口咬定
+            // 「进程已退出」，那会把用户引向「等系统回收/重启电脑」这种无用功。
+            // 按「能不能看到这个进程」分成两种成因，各自给出真正有效的出路。
+            let visible = process_exists(holder.pid);
+            let cause = if visible {
+                "该进程仍在运行，但当前权限无法结束它（可能属于更高完整性级别或被保护）。\
+                 用管理员身份运行 Demiurge 通常可以解决。"
+            } else {
+                "该进程已退出或位于低权限视野之外，端口尚未释放。\
+                 可能属于更高权限的会话，也可能是系统暂未回收的残留。"
+            };
             return Err(RuntimeStartupError(format!(
-                "无法结束占用端口 {} 的进程 {}（PID {}），可能权限不足或它已经退出。\n\n\
-                 请用管理员身份重新启动 Demiurge，或手动结束该进程后重试。",
+                "端口 {} 被 {}（PID {}）占用，且自动清理失败。\n\n{}\n\n\
+                 你可以：\n\
+                 1. 用管理员身份重新启动 Demiurge（若该进程属于更高权限级别）；\n\
+                 2. 在设置里把端口改成其它值（如 8011）后重新启动——最快，不影响数据；\n\
+                 3. 在任务管理器里找到该 PID 手动结束；\n\
+                 4. 稍等十几秒重试，或重启电脑彻底释放。",
                 self.port,
                 holder.image_name(),
-                holder.pid
-            )));
-        }
-        if !wait_port_closed(self.port, Duration::from_secs(10)) {
-            return Err(RuntimeStartupError(format!(
-                "已请求结束 {}（PID {}），但端口 {} 仍被占用（可能有子进程还在监听）。\n\n\
-                 请手动检查后重试。",
-                holder.image_name(),
                 holder.pid,
-                self.port
+                cause
             )));
         }
         progress("占用进程已结束，继续启动 Demiurge …");
@@ -354,10 +376,10 @@ impl RuntimeHost {
         if conflict.demiurge_without_frontend {
             text.push_str(
                 "请关闭该后端后重试，或为它设置 LAF_FRONTEND_DIST 指向已构建的 frontend/dist。\n\
-                 桌面壳不会擅自改用其他端口。",
+                 桌面壳不会擅自替你换端口，但你可以在设置里手动改。",
             );
         } else {
-            text.push_str("请关闭占用该端口的程序后重试。");
+            text.push_str("请关闭占用该端口的程序后重试，或在设置里换一个端口。");
         }
         text
     }
@@ -1113,6 +1135,103 @@ fn wait_exit(child: &mut Child, limit: Duration) -> bool {
     false
 }
 
+/// 结束端口占用者的**升级链**（2026-11-29）。
+///
+/// ## 为什么不能只 `taskkill` 一次
+///
+/// 用户实锤（截图）：8010 被 PID 17228 占用，启动器报「未知进程…可能权限不足或
+/// 它已经退出」，然后把用户劝去手动处理。
+///
+/// 🔴 真机复核（同日）：那个进程**仍在正常响应 HTTP**，只是跑在比当前 shell 更高的
+/// 完整性级别下——低权限视角读不到映像路径（所以显示"未知进程"）、也杀不掉它
+///（`taskkill` 报的是**拒绝访问**，不是"找不到进程"）。
+///
+/// 所以升级链要覆盖两类失败：**真·残留 socket**与**权限不可及**。
+///
+/// ## 升级顺序（每级都验证端口真释放才停）
+///
+/// 1. `taskkill /F /T`：正常路径，连带子进程树。
+/// 2. 若 PID 在本地视野里不可见（可能是已退回、也可能是权限不可及），给系统一点
+///    时间回收，并复查；这类情形杀进程无从谈起，不能空转重试。
+/// 3. 用 PowerShell 的 `Stop-Process` 从另一条 API 路径再杀一次（可覆盖 taskkill
+///    因进程状态判断失误的情形）。
+/// 4. 都无效 ⇒ 返回 false，由调用方按「可见/不可见」给出对应的有效出路
+///    （提权重试 / 换端口 / 任务管理器手动结束）。
+///
+/// 注意：不自动提权（UAC 弹窗会打断启动且不可测）。
+fn reclaim_port(port: u16, pid: u32, log: &mut dyn FnMut(&str)) -> bool {
+    if !port_open(port) {
+        return true;  // 目标达成：端口本来就空
+    }
+    // 1. 常规强制结束（含子树）
+    log(&format!("结束占用进程 PID {pid} …"));
+    let killed = taskkill(pid, true);
+    if killed && wait_port_closed(port, Duration::from_secs(8)) {
+        return true;
+    }
+    // 2. 本地视野里看不到这个 PID：不再徒劳杀进程，改为等系统回收并复查。
+    //    可能是进程已退出、也可能是它属于更高权限的会话（此时杀必然失败）。
+    if !process_exists(pid) {
+        log("占用进程在本地视野中不可见，等待端口释放…");
+        if wait_port_closed(port, Duration::from_secs(20)) {
+            return true;
+        }
+    }
+    // 3. 换一条 API 路径再试（PowerShell Stop-Process；对部分「可见但杀不掉」有效）
+    log("改用 Stop-Process 再试一次…");
+    let _ = stop_process_via_powershell(pid);
+    if wait_port_closed(port, Duration::from_secs(6)) {
+        return true;
+    }
+    log(&format!("端口 {port} 仍被占用，将改用其它端口启动。"));
+    false
+}
+
+/// 该 PID 在当前进程视图里是否真实存在（幽灵监听时返回 false）。
+fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;  // 打不开 ⇒ 进程不存在或已退出
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 用 PowerShell 的 `Stop-Process` 再杀一次（与 taskkill 不同的 API 路径）。
+fn stop_process_via_powershell(pid: u32) -> bool {
+    let mut command = Command::new("powershell");
+    command.args([
+        "-NoProfile", "-NonInteractive", "-Command",
+        &format!("Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue"),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    // 不判 success：PowerShell 对"进程不存在"也返回 0/1 混合，最终以端口是否释放为准。
+    let _ = command.output();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +1251,30 @@ mod tests {
         assert_eq!(holder.pid, std::process::id());
         assert!(!holder.image_path.is_empty(), "应能读到测试进程的映像路径");
         assert!(!holder.looks_like_demiurge(), "测试进程不该被误判成 Demiurge");
+    }
+
+    /// `process_exists` 必须区分「活着的进程」与「幽灵 PID」（2026-11-29 用户实锤）。
+    #[test]
+    fn process_exists_distinguishes_live_and_ghost_pid() {
+        // 自己必然活着
+        assert!(process_exists(std::process::id()), "本进程应判定为存在");
+        // 一个几乎不可能存在的 PID：幽灵监听就是这种形态（端口占着、进程查无）
+        // 注意 0 与 4 在 Windows 上有特殊含义，这里用一个随机的高位值。
+        assert!(!process_exists(4_000_000_000), "不存在的 PID 应判定为不存在");
+        assert!(!process_exists(0), "PID 0 视为不存在");
+    }
+
+    /// 清理失败时，错误文案必须按「可见/不可见」给出**有效**出路。
+    ///
+    /// 2026-11-29 真机校正：最初断言的是"幽灵态 ⇒ 指向换端口"，实际根因是
+    /// **权限不可及**（进程仍在正常响应 HTTP，只是低权限杀不掉）。所以这里断言
+    /// 决策依据本身——`process_exists` 能否正确区分，直接决定文案走向哪一支。
+    #[test]
+    fn cleanup_failure_branch_follows_process_visibility() {
+        // 自己必然可见 ⇒ 走「权限不足，建议管理员」
+        assert!(process_exists(std::process::id()));
+        // 不可见的 PID ⇒ 走「已退出或视野之外」
+        assert!(!process_exists(4_000_000_000));
     }
 
     #[test]

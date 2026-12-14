@@ -6,6 +6,7 @@ import {
   scanWorkflows,
   parseWorkflowByPath,
   parseWorkflowJson,
+  getTemplateRaw,
   listTemplates,
   updateTemplate,
   deleteTemplate,
@@ -21,6 +22,9 @@ export function useWorkflowTemplates(settings: Settings) {
   const [parsed, setParsed] = useState<ParsedNode[] | null>(null);
   const [fileName, setFileName] = useState("");
   const [sourcePath, setSourcePath] = useState("");
+  // 单文件导入时没有 source_path（下面 onPickFile 置空）：整份图必须跟着保存一起落库，
+  // 否则后端只能报「模板缺少原始工作流文件」。扫目录进来的模板不需要它（后端读源文件）。
+  const [workflowData, setWorkflowData] = useState<Record<string, unknown> | null>(null);
   const [editingTemplate, setEditingTemplate] = useState<Template | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [error, setError] = useState("");
@@ -111,6 +115,7 @@ export function useWorkflowTemplates(settings: Settings) {
       const res = await parseWorkflowByPath(f.path);
       setFileName(f.name);
       setSourcePath(f.path);
+      setWorkflowData(null);
       setEditingTemplate(null);
       setParsed(res.nodes);
     } catch (e) {
@@ -130,6 +135,7 @@ export function useWorkflowTemplates(settings: Settings) {
       const res = await parseWorkflowJson(json);
       setFileName(file.name);
       setSourcePath("");
+      setWorkflowData(json as Record<string, unknown>);
       setEditingTemplate(null);
       setParsed(res.nodes);
     } catch (e) {
@@ -141,16 +147,30 @@ export function useWorkflowTemplates(settings: Settings) {
 
   // 重新编辑已保存模板：需先拿到原始 workflow 的节点结构
   const onEditTemplate = async (t: Template) => {
-    if (!t.source_path) {
-      setError("该模板没有记录原始文件路径，无法重新解析节点结构。");
-      return;
-    }
     setError("");
     setBusy(true);
     try {
+      if (!t.source_path) {
+        // 单文件导入的模板没有源路径，改从保存期内嵌快照取回整份图；否则这类模板
+        // 一存下来就再也不能改（旧逻辑直接报「没有记录原始文件路径」）。
+        const raw = await getTemplateRaw(t.id);
+        const wf = raw.workflow;
+        if (!wf || typeof wf !== "object") {
+          setError("该模板既没有原始文件路径，也没有内嵌工作流快照，无法重新解析节点结构。");
+          return;
+        }
+        const res = await parseWorkflowJson(wf);
+        setFileName(t.name);
+        setSourcePath("");
+        setWorkflowData(wf as Record<string, unknown>);
+        setEditingTemplate(t);
+        setParsed(res.nodes);
+        return;
+      }
       const res = await parseWorkflowByPath(t.source_path);
       setFileName(t.name);
       setSourcePath(t.source_path);
+      setWorkflowData(null);
       setEditingTemplate(t);
       setParsed(res.nodes);
     } catch (e) {
@@ -169,7 +189,16 @@ export function useWorkflowTemplates(settings: Settings) {
   const onEditDescribe = async (t: Template) => {
     setError("");
     try {
-      const nodes = t.source_path ? (await parseWorkflowByPath(t.source_path)).nodes : [];
+      // 单文件导入的模板没有源路径，节点结构从内嵌快照解析，否则 AI 拿到空节点表。
+      let nodes: ParsedNode[] = [];
+      if (t.source_path) {
+        nodes = (await parseWorkflowByPath(t.source_path)).nodes;
+      } else {
+        const raw = await getTemplateRaw(t.id);
+        if (raw.workflow && typeof raw.workflow === "object") {
+          nodes = (await parseWorkflowJson(raw.workflow)).nodes;
+        }
+      }
       setDescribeTarget({ template: t, nodes });
     } catch (e) {
       setError(`无法解析节点：${(e as Error).message}`);
@@ -202,7 +231,7 @@ export function useWorkflowTemplates(settings: Settings) {
 
   return {
     onDeleteTemplate,
-    files, parsed, setParsed, fileName, sourcePath, editingTemplate, templates,
+    files, parsed, setParsed, fileName, sourcePath, workflowData, editingTemplate, templates,
     error, busy, describeTarget, setDescribeTarget, deleting, setDeleting,
     nodeSyncing, building, showBuild, setShowBuild, alertMsg, setAlertMsg,
     onSyncNodes, onBuild, onScan, onOpenScanned, onPickFile, onEditTemplate,

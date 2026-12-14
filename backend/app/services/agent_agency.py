@@ -183,9 +183,13 @@ def _streamed_illustration_events(recs: list[dict]) -> list[dict]:
             "offset": max(0, int(rec.get("anchor_offset") or 0)),
         }
         # V1.5/B1：视频协议可选字段透传（有值才带；旧前端/旧数据宽松忽略）
+        # ⚠ 与 `agent_stream._ordered_illustration_events` **逐键一致**（T15 三层一致性锁）。
         for _key in ("video_mode", "first_frame_desc", "last_frame_desc",
                      "prev_tail_desc", "last_frame_url", "transition", "bridge_prev_slot",
-                     "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type"):
+                     "shot_sequence_id", "shot_type", "image_key", "incoming_shot_type",
+                     # T15：通道标记（两层构造器曾同时漏掉，encode_event 支持也没用）
+                     "image_channel", "video_channel", "shot_reference_form",
+                     "shot_reference_form_source"):
             _value = rec.get(_key)
             if isinstance(_value, str) and _value:
                 request[_key] = _value
@@ -218,6 +222,13 @@ def _streamed_illustration_events(recs: list[dict]) -> list[dict]:
             request["transition_video_params"] = _video_params_payload(_transition_vr)
         if isinstance(rec.get("scene_spec"), dict) and rec["scene_spec"]:
             request["scene_spec"] = rec["scene_spec"]
+        if isinstance(rec.get("shot_scene_reference"), dict) and rec["shot_scene_reference"]:
+            request["shot_scene_reference"] = rec["shot_scene_reference"]
+        for _key in ("shot_image_references", "shot_character_references",
+                     "shot_character_refs", "shot_missing_character_refs"):
+            _value = rec.get(_key)
+            if isinstance(_value, list) and _value:
+                request[_key] = _value
         events.append({"illustrate_request": request, "id": rec.get("id")})
     return events
 

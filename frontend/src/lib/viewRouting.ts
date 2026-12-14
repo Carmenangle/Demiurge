@@ -6,7 +6,7 @@ export type View =
   | "assets"                                        // 资产库(全站聚合)
   | "workflows" | "ai-build" | "node-index"         // 工作流区
   | "models" | "node-manager"                       // 系统区
-  | "tools"                                         // 多功能工具（非核心但偶尔要用的小工具）
+  | "tools"                                         // 多功能工具（独立一级项，系统管理与新手指引之间）
   | "settings";                                     // 设置中心（整页路由）
 
 import type { Repo } from "../stores/repos";
@@ -16,7 +16,8 @@ const SIMPLE_VIEWS: View[] = ["repos", "assets", "workflows", "ai-build", "node-
 
 // 导航模型：
 // - NavSection：左侧主导航目的地。home=首页(创作工作区)；管理类点进去钻入(左栏换子项+返回)。
-//   新手指引为独立一级项（系统管理下方），左栏钻入后子项=引导章节。
+//   一级顺序（2026-11-24 用户定案）：首页/资产管理/工作流管理/系统管理/多功能工具/新手指引。
+//   多功能工具是独立一级项（系统管理下方、新手指引上方），不再是 system 的子项。
 // - ⚠ WorkMode：**模式切换已废弃（2026-08-18 定案，模式下拉移除并合并进顶栏功能栏）**。
 //   类型保留仅为兼容：按作品记忆 `laf_mode_<workId>`（默认 story）、wire 的 `workspace_mode`
 //   字段、ChatView 输入框提示文案、顶栏「我/预设」按钮显隐。旧 hash `#/generate`、`#/code`
@@ -56,23 +57,25 @@ export function resolveOpenedWorkRoute(workMode: WorkMode): { workMode: WorkMode
   return { workMode, hash: `#/${workMode}` };
 }
 
-export type NavSection = "home" | "assets" | "workflows" | "system" | "guide";
+// 内置一级栏目。插件可在运行时追加自己的栏目（见 `registerPluginNavSection`），
+// 所以 `NavSection` 是「这些内置值 + 任意注入的 string」。
+export type BuiltinNavSection = "home" | "assets" | "workflows" | "system" | "tools" | "guide";
+export type NavSection = BuiltinNavSection | (string & {});
 
-export const NAV_SECTIONS: { id: NavSection; label: string }[] = [
+const BUILTIN_SECTIONS: { id: BuiltinNavSection; label: string }[] = [
   { id: "home", label: "首页" },
   { id: "assets", label: "资产管理" },
   { id: "workflows", label: "工作流管理" },
   { id: "system", label: "系统管理" },
+  // 用户定案（2026-11-24）：多功能工具不再挂在系统管理子项下，提为同级一级项，
+  // 位置=系统管理下方、新手指引上方。
+  { id: "tools", label: "多功能工具" },
   { id: "guide", label: "新手指引" },
 ];
 
-export function isNavSection(value: string): value is NavSection {
-  return NAV_SECTIONS.some((s) => s.id === value);
-}
-
-// 管理类点进去钻入：左栏整体换成「返回 + 子项」。子项 id 复用老 View 语义；
-// guide 的子项与 lib/newcomerGuide.ts 章节一一对应（同步合同在 newcomerGuide.test.ts）。
-export const SECTION_SUBNAV: Record<Exclude<NavSection, "home">, { id: string; label: string }[]> = {
+/** 内置子项基线。插件注入的栏目追加在 guidance 之后，不改变内置顺序。 */
+const BUILTIN_SUBNAV: Record<BuiltinNavSection, { id: string; label: string }[]> = {
+  home: [],
   assets: [
     { id: "works", label: "作品" },
     { id: "character-cards", label: "角色卡" },
@@ -89,7 +92,11 @@ export const SECTION_SUBNAV: Record<Exclude<NavSection, "home">, { id: string; l
     { id: "models", label: "模型下载" },
     { id: "lora-data", label: "LoRA 数据保存" },
     { id: "node-manager", label: "节点管理" },
-    { id: "tools", label: "多功能工具" },
+  ],
+  // 多功能工具是独立一级项。左栏只给一个「全部工具」总览（工具卡片网格在本区页内选），
+  // 不按工具逐个占子项：工具增删只改 ToolsView 的 TOOLS，不必同步导航。
+  tools: [
+    { id: "all", label: "全部工具" },
   ],
   // 新手指引子项=引导章节（id 与 lib/newcomerGuide.ts 保持一致，label 可用短名）
   guide: [
@@ -103,6 +110,74 @@ export const SECTION_SUBNAV: Record<Exclude<NavSection, "home">, { id: string; l
     { id: "tools", label: "多功能工具" },
   ],
 };
+
+/**
+ * 左侧主导航（可被插件追加）。**导出的是活引用**：注册表原地 push，
+ * 消费方（App / parseRouteHash）每次读到的都是最新内容。
+ */
+export const NAV_SECTIONS: { id: NavSection; label: string }[] = BUILTIN_SECTIONS.map((s) => ({ ...s }));
+
+/**
+ * 钻入子项表。插件栏目按需创建条目——只有能被点进去的插件视图才该有子项。
+ * 内置栏目条目保持原对象（不复制），避免别处按引用比较时失效。
+ */
+export const SECTION_SUBNAV: Record<string, { id: string; label: string }[]> = {
+  ...BUILTIN_SUBNAV,
+};
+
+/**
+ * 注入一个插件栏目（幂等：同 id 已存在则只更新 label，不重复插入）。
+ *
+ * 三条约束（都有对应回归）：
+ * - **`home` 不可被插件占用**：它是创作工作区，语义不归插件；
+ * - 栏目 id 必须是 `[a-z0-9][a-z0-9-]*`：它会进 hash（`#/<section>`），放宽就等于让插件
+ *   往 URL 里塞任意字符；
+ * - 子项 id 同样收紧，且加入后 `parseRouteHash` 立刻能解析（它读的就是这两张表）。
+ *
+ * 返回 "added" | "updated" | "rejected"，调用方据此记录而不是静默吞掉。
+ */
+export function registerPluginNavSection(input: {
+  section: string;
+  label: string;
+  items?: { id: string; label: string }[];
+}): "added" | "updated" | "rejected" {
+  const id = (input.section || "").trim();
+  const label = (input.label || "").trim();
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) return "rejected";
+  if (id === "home" || !label) return "rejected";
+  const items = (input.items || [])
+    .map((item) => ({ id: String(item.id || "").trim(), label: String(item.label || "").trim() }))
+    .filter((item) => /^[a-z0-9][a-z0-9-]{0,31}$/.test(item.id) && item.label);
+  const existing = NAV_SECTIONS.find((s) => s.id === id);
+  if (!existing) {
+    NAV_SECTIONS.push({ id, label });
+    SECTION_SUBNAV[id] = items.length > 0 ? items : [{ id: "main", label }];
+    return "added";
+  }
+  // 已存在：只允许更新文案，不重排、不换子项（就地改，保持导航位置稳定）。
+  existing.label = label;
+  if (items.length > 0) SECTION_SUBNAV[id] = items;
+  return "updated";
+}
+
+/** 测试用：把注入的栏目全部清掉，恢复内置基线。 */
+export function resetPluginNavSections(): void {
+  NAV_SECTIONS.splice(0, NAV_SECTIONS.length, ...BUILTIN_SECTIONS.map((s) => ({ ...s })));
+  for (const key of Object.keys(SECTION_SUBNAV)) {
+    if (!(key in BUILTIN_SUBNAV)) delete SECTION_SUBNAV[key];
+  }
+}
+
+export function isNavSection(value: string): value is NavSection {
+  return NAV_SECTIONS.some((s) => s.id === value);
+}
+
+/** 是不是**插件注入**的栏目（内置基线之外的一律是）。内容区据此决定渲染插件页面。 */
+export function isPluginNavSection(section: string): boolean {
+  if (!section) return false;
+  return !BUILTIN_SECTIONS.some((s) => s.id === section)
+    && NAV_SECTIONS.some((s) => s.id === section);
+}
 
 // ── 返回链：hash → 视图意图（纯函数，App 只负责把意图落成 setState） ──
 // 为什么必须有这一层：壳层的 Android 返回键与浏览器后退**只会改 URL，不会改 React 状态**。
@@ -129,6 +204,11 @@ export function parseRouteHash(hash: string): RouteIntent {
   if (!seg) return { kind: "home" };
   if (seg === "settings") return { kind: "settings", panel: second ?? "" };
   if (isWorkMode(seg)) return { kind: "mode", mode: seg };
+  // 旧 hash 兼容（2026-11-24）：多功能工具由「系统管理 → 多功能工具」提为一级栏目。
+  // 老书签 #/system/tools 若不映射，会静默回退到 system 首项（模型下载），看着像丢页。
+  if (seg === "system" && second === "tools") {
+    return { kind: "section", section: "tools", subView: "all", browseRepoId: null };
+  }
   if (!isNavSection(seg) || seg === "home") return { kind: "unknown" };
   const items = SECTION_SUBNAV[seg];
   const subView = second && items.some((item) => item.id === second) ? second : items[0].id;

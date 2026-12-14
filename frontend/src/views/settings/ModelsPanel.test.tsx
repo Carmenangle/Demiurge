@@ -12,11 +12,12 @@ import { ModelsPanel } from "./ModelsPanel";
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
-function mount() {
+function mount(extra: Record<string, unknown> = {}) {
   const initial = importSettings(JSON.stringify({
     chatModels: [],
     proxyUrl: "http://127.0.0.1:7897",
     proxyEnabled: true,
+    ...extra,
   }));
   function Harness() {
     const [draft, setDraft] = useState<Settings>(initial);
@@ -138,5 +139,53 @@ describe("ModelsPanel · 来源三分（云端 API / 本机 Ollama / 本地模�
     click(buttonIn(group("嵌入模型来源"), "本地模型"));
     expect(text()).toContain("本地嵌入模型文件夹");
     expect(text()).toContain("Reranker 模型文件夹（可选）");
+  });
+});
+
+// 渠道卡（2026-11-29 用户定案 A）：一个 key+url 下挂多个模型，卡内切换，不产生散卡。
+describe("ModelsPanel · 对话模型的卡内模型目录", () => {
+  const CHANNEL = {
+    id: "c1",
+    source: "api",
+    apiKey: "k",
+    baseUrl: "http://127.0.0.1:18326/v1",
+    modelName: "buddy:deepseek-v4.1-flash",
+    proxyMode: "off",
+    providerProfile: "openai_compatible",
+    models: [
+      { id: "buddy:deepseek-v4.1-flash" },
+      { id: "hy4flash-free" },
+      { id: "glm-5.4" },
+    ],
+  };
+
+  it("一张卡把同渠道的多个模型都渲染成目录项", () => {
+    mount({ chatModels: [CHANNEL] });
+    expect(text()).toContain("buddy:deepseek-v4.1-flash");
+    expect(text()).toContain("hy4flash-free");
+    expect(text()).toContain("glm-5.4");
+  });
+
+  it("目录有 3 个模型，但卡片区仍只有一张卡（同一 baseUrl 只出现一次）", () => {
+    mount({ chatModels: [CHANNEL] });
+    const inputs = Array.from(container?.querySelectorAll("input") ?? [])
+      .filter((i) => (i as HTMLInputElement).value === "http://127.0.0.1:18326/v1");
+    expect(inputs.length).toBe(1);
+  });
+
+  it("点目录里的另一个模型即切换当前模型", () => {
+    mount({ chatModels: [CHANNEL] });
+    const entry = Array.from(container?.querySelectorAll("button") ?? [])
+      .find((b) => (b.textContent ?? "").trim() === "hy4flash-free");
+    click(entry);
+    const input = container?.querySelector("input[placeholder='gpt-4o']") as HTMLInputElement | null;
+    expect(input?.value).toBe("hy4flash-free");
+  });
+
+  it("从目录移除模型后该条消失", () => {
+    mount({ chatModels: [CHANNEL] });
+    const remove = container?.querySelector('[aria-label="从目录移除 glm-5.4"]') as HTMLElement | null;
+    click(remove ?? undefined);
+    expect(text()).not.toContain("glm-5.4");
   });
 });

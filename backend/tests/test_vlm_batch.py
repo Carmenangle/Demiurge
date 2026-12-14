@@ -45,7 +45,7 @@ def test_run_describe_missing_ticks_and_writes(_repo, monkeypatch, tmp_path):
     monkeypatch.setattr(rag_store, "local_path_of", lambda _url: tmp_path / "a.png")
     monkeypatch.setattr(
         rag_store, "set_generation_description",
-        lambda doc_id, repo_id, cfg, text: (written.append((doc_id, repo_id, text)), True)[1],
+        lambda doc_id, repo_id, cfg, text, **kw: (written.append((doc_id, repo_id, text)), True)[1],
     )
 
     job = jobs.create("vlm_describe", "t", 0)

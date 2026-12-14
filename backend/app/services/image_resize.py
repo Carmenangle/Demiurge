@@ -22,6 +22,8 @@ import io
 
 from PIL import Image, ImageFilter
 
+from app.services import image_guard  # noqa: F401 — 解码像素上限属主，import 即生效
+
 # 名字 -> Pillow 滤镜。顺序即 UI 里的推荐顺序。
 FILTERS: dict[str, Image.Resampling] = {
     "lanczos": Image.Resampling.LANCZOS,
@@ -72,12 +74,15 @@ def resize(data: bytes, target_w: int = 0, target_h: int = 0, scale: float = 0.0
     if sharpen > 0:
         out = out.filter(ImageFilter.UnsharpMask(
             radius=1.0, percent=max(1, min(200, sharpen)), threshold=3))
-    payload, mime = _encode(out, fmt, quality)
+    payload, mime = encode_image(out, fmt, quality)
     return payload, tw, th, mime
 
 
-def _encode(img: Image.Image, fmt: str, quality: int) -> tuple[bytes, str]:
-    """按格式编码。JPEG 不支持 alpha，遇到就合到白底。"""
+def encode_image(img: Image.Image, fmt: str, quality: int) -> tuple[bytes, str]:
+    """按格式编码。JPEG 不支持 alpha，遇到就合到白底。
+
+    公共出口：拼图（image_collage）也走这里，避免 PNG/JPEG/WebP 的编码口径分叉。
+    """
     f = (fmt or "png").lower()
     buf = io.BytesIO()
     if f in ("jpg", "jpeg"):

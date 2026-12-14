@@ -33,6 +33,36 @@ export function ragStatusLabel(d: RagStatusDetail): { text: string; cls: string 
   return { text: `${what} 创建成功${tail}`, cls: "rag-toast--ok" };
 }
 
+// T13-TEMP（2026-11-24）：云端视频通道单图能力边界的**本轮聚合**轻提示。
+// 云端通道支持双帧（provider 的 role/type 结构化参数落地）后，删除本事件与组件。
+export function emitCloudVideoNotice(text: string) {
+  window.dispatchEvent(new CustomEvent("laf-cloud-video-notice", { detail: { text } }));
+}
+
+export function CloudVideoToast() {
+  const [text, setText] = useState("");
+  useEffect(() => {
+    const h = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string }>).detail;
+      setText(detail?.text || "");
+    };
+    window.addEventListener("laf-cloud-video-notice", h);
+    return () => window.removeEventListener("laf-cloud-video-notice", h);
+  }, []);
+  useEffect(() => {
+    if (!text) return;
+    // 能力边界提示比 RAG 状态更需要阅读时间：8s 后自动消失，点击可立即关闭。
+    const t = setTimeout(() => setText(""), 8000);
+    return () => clearTimeout(t);
+  }, [text]);
+  if (!text) return null;
+  return (
+    <div className="rag-toast rag-toast--warn" onClick={() => setText("")} role="status">
+      {text}
+    </div>
+  );
+}
+
 export function RagToast() {
   const [cur, setCur] = useState<RagStatusDetail | null>(null);
   useEffect(() => {

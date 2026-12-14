@@ -248,3 +248,82 @@ def test_build_state_scene_falls_back_to_framing_without_state():
     scene = character_state_card.build_state_scene(card)
     assert "腓特烈" in scene["narrative"]
     assert "全身入镜" in scene["narrative"]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 第 111 刀（2026-11-13 用户定案）：服装以当前状态为准；条目/表格/角色卡一般提供
+# 外貌，其服装仅作信息补充 ⇒ 状态给了服装时卡服装分句不得并存（单槽位覆盖）。
+# 真机实锤：镜5 成图混入卡默认「黑丝袜/黑高跟/侧开衩裙」，与婚纱锚点冲突。
+# ══════════════════════════════════════════════════════════════════════════════
+
+_CARD_APP = (
+    "甲：【外貌】身高近两米，比乙高出一个头。暗黄色长发、温柔理性的眉眼。"
+    "连衣裙侧开衩到大腿根，黑色连裤袜在大腿根有魅惑花纹，踩着黑色高跟鞋。"
+    "魔戒改造后乳房二次发育、常年溢乳。"
+)
+
+
+def test_第111刀_状态服装在场_卡服装分句剔除_外貌保留():
+    out = character_state_card.strip_card_wardrobe_when_state_present(
+        _CARD_APP, "甲：白色婚纱，项圈藏在头纱下")
+    assert "连衣裙" not in out
+    assert "连裤袜" not in out
+    assert "高跟鞋" not in out
+    assert "暗黄色长发" in out, "外貌分句保留（卡一般提供外貌）"
+    assert "常年溢乳" in out, "非服装状态事实保留"
+
+
+def test_第111刀_状态空_卡服装保留作补充_逐字节不变():
+    assert character_state_card.strip_card_wardrobe_when_state_present(
+        _CARD_APP, "") == _CARD_APP
+    assert character_state_card.strip_card_wardrobe_when_state_present(
+        _CARD_APP, "   ") == _CARD_APP
+
+
+def test_第111刀_空外貌_原样返回():
+    assert character_state_card.strip_card_wardrobe_when_state_present(
+        "", "甲：白色婚纱") == ""
+
+
+def test_第111刀_全是服装分句_状态在场时清空而不回填():
+    out = character_state_card.strip_card_wardrobe_when_state_present(
+        "黑色连裤袜，踩着黑色高跟鞋。", "甲：白色婚纱")
+    assert out.strip() == ""
+
+
+def test_第115刀_状态同款服装_卡分句保留作信息补充():
+    """冲突语义（第 115 刀复议）：同件保留（采集真源不毁），不同件剔除。"""
+    out = character_state_card.strip_card_wardrobe_when_state_present(
+        "甲：白色婚纱，黑色长发，黑丝袜", "甲：白色婚纱，项圈藏在头纱下")
+    assert "白色婚纱" in out, "与状态同件的卡服装分句保留（信息补充）"
+    assert "黑色长发" in out, "非服装事实永远保留"
+    assert "黑丝袜" not in out, "与状态不同件（两套衣服）⇒ 剔"
+
+
+def test_第120刀_角色卡宏解析():
+    """第 120 刀：{{user}}/{{char}} 是合法卡片宏，进提示词前解析成真实称呼——
+    原样保留会触发第 67 刀花括号闸 ⇒ 整稿判空（DeepSeek 真机 18/19 镜空稿实锤）。"""
+    from app.services import prompt_clean
+    text = "身高近两米，比 {{user}} 高出一个头；{{char}} 的 {{char}} 戒指"
+    out = prompt_clean.resolve_card_macros(text, user_name="我", char_name="腓特烈")
+    assert "{{" not in out and "}}" not in out
+    assert "比 我 高出一个头" in out
+    assert "腓特烈 的 腓特烈 戒指" in out
+    # 缺省兜底（英文安全，供图片提示词）。
+    out2 = prompt_clean.resolve_card_macros("taller than {{user}}", user_name="", char_name="")
+    assert out2 == "taller than user"
+    # 未知宏原样保留（不误伤）。
+    assert prompt_clean.resolve_card_macros("{{random_macro}}", user_name="我") == "{{random_macro}}"
+    assert prompt_clean.resolve_card_macros("", user_name="我") == ""
+
+
+def test_宏语法单一属主_带数字宏名与登记表同口径():
+    """2026-11-18 收口：resolve_card_macros 的 token 语法只认 `preset_store.CONTENT_MACRO_RE`
+    一份（允许数字），不再自持 `[A-Za-z_]+` 第二正则——`{{char1}}`（未登记宏）在两套
+    口径下都原样保留，将来给登记表加带数字宏名时两侧不劈叉。"""
+    from app.services import preset_store, prompt_clean
+    assert prompt_clean.resolve_card_macros(
+        "{{char1}}", user_name="我", char_name="腓") == "{{char1}}"       # 未登记 ⇒ 原样
+    assert prompt_clean.resolve_card_macros(
+        "{{USER}}", user_name="我") == "我"                               # 大小写不敏感（ST 惯例）
+    assert preset_store.strip_content_macros("{{user}}ok{{char1}}") == "ok{{char1}}"

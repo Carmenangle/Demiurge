@@ -510,6 +510,12 @@ def interrupt(url: str, prompt_id: str = "") -> dict:
     return {"deleted": deleted, "interrupted": interrupted}
 
 
+# 单张转发图上限（本域属主）：input 目录是给 LoadImage 用的位图，正常远小于此。
+# 旧路由整读无上限，超大/卡死的本机请求可把后端 RSS 打爆（2026-11-29 审计 P2）；
+# 读闸本体在 upload_guard（怎么读），这里只定「读多大」。
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
 def upload_image(url: str, filename: str, data: bytes, content_type: str = "image/png") -> str:
     """转发上传到 ComfyUI 的 input 目录，返回 LoadImage 可引用的相对名。"""
     files = {"image": (filename, data, content_type or "image/png")}

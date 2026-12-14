@@ -10,11 +10,16 @@
 """
 from __future__ import annotations
 
+import re
+
 # 采样器节点类型关键词：顺它的 positive 输入才能找到正向提示词节点
 _SAMPLER_HINTS = ("sampler",)
 # 提示词 widget 名。CLIPTextEncode 是 text；部分自定义节点用别名。
 # 公开给 palette_inject 复用 —— 两者注入的是同一批正向提示词 op。
 TEXT_WIDGET_NAMES = ("text", "text_g", "prompt", "positive")
+# 动态槽加载器（rgthree Power Lora Loader 一类）的槽名：lora_1..N。
+# 名称对不上时（UI 格式导出的 widget_i）退回按出现顺序认，见 _dynamic_slot_names。
+_DYNAMIC_SLOT_RE = re.compile(r"^lora_(\d+)$")
 
 
 def _widget_value(node: dict, name: str) -> str:
@@ -25,15 +30,55 @@ def _widget_value(node: dict, name: str) -> str:
     return ""
 
 
-def _is_lora_node(node: dict) -> bool:
-    """靠「类型名含 lora + 有 lora_name widget」判定，兼容各种自定义 LoRA 加载器。"""
+def _dynamic_slot_names(node: dict) -> list[str]:
+    """动态槽加载器（一个节点挂多条 LoRA）里实际生效的文件名，按槽序。
+
+    rgthree 的 Power Lora Loader 在 API 图里是 `inputs.lora_1 = {on,lora,strength,...}`，
+    落到编排 schema 就是同名 widget；UI 格式导出的 `widgets_values` 展开后名字是
+    `widget_N`，所以不能只认槽名 —— 形状对（dict 且带字符串 `lora`）就算候选，
+    名字能解析出序号就按序号排，否则按出现顺序。
+
+    `on is False` 的槽没加载，跳过；`on` 缺省按启用（ComfyUI 的槽默认打开）。
+    强度为 0 仍收 —— 双强度（strengthTwo）可能非零，判不了就不猜。
+    """
+    ordered: list[tuple[int, str]] = []
+    for index, widget in enumerate(node.get("widgets") or []):
+        if not isinstance(widget, dict):
+            continue
+        value = widget.get("value")
+        if not isinstance(value, dict) or value.get("on") is False:
+            continue
+        lora = value.get("lora")
+        if not isinstance(lora, str) or not lora.strip():
+            continue
+        match = _DYNAMIC_SLOT_RE.match(str(widget.get("name") or ""))
+        order = int(match.group(1)) if match else 1000 + index
+        ordered.append((order, lora.strip()))
+    ordered.sort(key=lambda item: item[0])
+    return [name for _, name in ordered]
+
+
+def _lora_names(node: dict, ops: list[dict]) -> list[str]:
+    """该节点生效的全部 LoRA 文件名。标准加载器一条；动态槽节点多条。"""
     ntype = str(node.get("type") or node.get("class_type") or "").lower()
     if "lora" not in ntype:
-        return False
-    return any(
+        return []
+    names: list[str] = []
+    has_name_widget = any(
         isinstance(w, dict) and w.get("name") == "lora_name"
         for w in node.get("widgets") or []
     )
+    if has_name_widget:
+        effective = _effective_lora_name(node, ops)
+        if effective:
+            names.append(effective)
+    names.extend(_dynamic_slot_names(node))
+    return names
+
+
+def _is_lora_node(node: dict) -> bool:
+    """靠「类型名含 lora + 有 lora_name 或动态槽」判定，兼容各种自定义 LoRA 加载器。"""
+    return bool(_lora_names(node, []))
 
 
 def _effective_lora_name(node: dict, ops: list[dict]) -> str:
@@ -78,9 +123,10 @@ def _already_present(text: str, word: str) -> bool:
 
 def collect_triggers(nodes: list[dict], ops: list[dict],
                      triggers_map: dict[str, list[str]]) -> list[str]:
-    """按节点顺序收集该工作流所有生效 LoRA 的触发词，去重（保序）。
+    """按节点/槽顺序收集该工作流所有生效 LoRA 的触发词，去重（保序）。
 
-    跳过：bypass 的节点（mode 2=静音 / 4=绕过）、查不到触发词的 LoRA。
+    跳过：bypass 的节点（mode 2=静音 / 4=绕过）、关闭的动态槽、查不到触发词的 LoRA。
+    一个动态槽节点可能贡献多条 —— 槽序即应用顺序，与 ComfyUI 加载顺序一致。
     """
     out: list[str] = []
     for node in nodes:
@@ -88,10 +134,10 @@ def collect_triggers(nodes: list[dict], ops: list[dict],
             continue
         if node.get("mode") in (2, 4):   # 绕过的 LoRA 没加载，注它的词纯属污染
             continue
-        name = _effective_lora_name(node, ops)
-        for word in triggers_map.get(name, []):
-            if word not in out:
-                out.append(word)
+        for name in _lora_names(node, ops):
+            for word in triggers_map.get(name, []):
+                if word not in out:
+                    out.append(word)
     return out
 
 

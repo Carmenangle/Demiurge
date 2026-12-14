@@ -125,6 +125,9 @@ export interface TemplatePayload {
   output_node_ids?: string[];
   primary_output_node_id?: string;
   preserve_loras?: boolean;
+  /** 整份原始工作流。单文件导入没有 source_path，模板独立于源文件就靠它；
+   *  缺省=沿用后端已存快照（缺席≠删除，见 routers/workflows.update_template）。 */
+  workflow_data?: Record<string, unknown> | null;
 }
 
 export function listTemplates() {

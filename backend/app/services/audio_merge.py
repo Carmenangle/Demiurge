@@ -105,12 +105,13 @@ def find_ffmpeg() -> str | None:
         return exe
     try:
         cfg = comfy_launcher.load_config()
-        root = Path(str(cfg.get("path") or ""))
+        configured_root = str(cfg.get("path") or "").strip()
+        root = Path(configured_root) if configured_root else None
     except Exception:  # noqa: BLE001  配置缺失时按无 ComfyUI 路径处理
-        root = Path("")
+        root = None
     # 去重候选根：ComfyUI 主目录 + 其父目录（python 虚拟环境所在层）
     candidates: list[Path] = []
-    for base in (root, root.parent):
+    for base in ((root, root.parent) if root is not None else ()):
         if base.is_dir() and base not in candidates:
             candidates.append(base)
     for base in candidates:

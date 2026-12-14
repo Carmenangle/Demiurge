@@ -1,10 +1,19 @@
 import base64
 import re
+import threading
 import types
 
 import pytest
 
 from app.services import generation_store, repo_meta
+
+
+@pytest.fixture(autouse=True)
+def _capture_generation_index(monkeypatch):
+    submitted = []
+    monkeypatch.setattr(generation_store.generation_index_queue, "submit",
+                        lambda label, task: submitted.append((label, task)))
+    return submitted
 
 
 def _args(**overrides):
@@ -16,6 +25,50 @@ def _args(**overrides):
     )
     values.update(overrides)
     return values
+
+
+def test_workflow_batch_does_not_wait_for_tag_extraction(monkeypatch, _capture_generation_index):
+    generation_store._MEMORY_DONE.clear()
+    entered = threading.Event()
+    release = threading.Event()
+    saved = []
+    outcome = []
+    monkeypatch.setattr(generation_store.image_store, "save_local", lambda *a, **k: "C:/out/a.png")
+    monkeypatch.setattr(generation_store, "_index_with_retry", lambda *a, **k: True)
+    monkeypatch.setattr(generation_store.chat_snapshot, "upsert", lambda t, m: saved.append(m))
+    monkeypatch.setattr(generation_store.chat_memory, "append_message", lambda *a, **k: None)
+
+    def blocked_tags(*args, **kwargs):
+        entered.set()
+        release.wait(2)
+        return "tag"
+
+    monkeypatch.setattr(generation_store, "_extract_tags", blocked_tags)
+
+    def run():
+        outcome.append(generation_store.finalize_workflow_batch(**_args()))
+
+    worker = threading.Thread(target=run)
+    index_worker = None
+    worker.start()
+    try:
+        worker.join(0.2)
+        assert not worker.is_alive(), "finalize 被同步标签提取阻塞"
+        assert outcome and saved
+        assert outcome[0]["images"][0]["index_pending"] is True
+        assert len(_capture_generation_index) == 1
+        shown = outcome[0]["images"][0]["display_url"]
+        doc_id = generation_store.rag_store.generation_doc_id("repo", shown)
+        assert generation_store.asset_store.get_row(doc_id)["prompt"] == "text"
+        index_worker = threading.Thread(target=_capture_generation_index[0][1])
+        index_worker.start()
+        assert entered.wait(1)
+        assert generation_store.asset_store.get_row(doc_id)["prompt"] == "text"
+    finally:
+        release.set()
+        worker.join(2)
+        if index_worker is not None:
+            index_worker.join(2)
 
 
 def test_workflow_batch_uses_stable_identity(monkeypatch):
@@ -94,8 +147,8 @@ def test_workflow_batch_pure_audio_skips_tag_extraction(monkeypatch):
     assert calls == []
 
 
-def test_workflow_batch_images_still_extract_tags(monkeypatch):
-    """图片批次保留标签提取（资产库检索需要 tags）。"""
+def test_workflow_batch_images_extract_tags_in_background(monkeypatch, _capture_generation_index):
+    """图片批次保留标签提取，但只在后台任务里执行。"""
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store.image_store, "save_local", lambda *a, **k: "C:/out/a.png")
     monkeypatch.setattr(generation_store.chat_snapshot, "upsert", lambda *a, **k: None)
@@ -106,7 +159,49 @@ def test_workflow_batch_images_still_extract_tags(monkeypatch):
 
     generation_store.finalize_workflow_batch(**_args())
 
+    assert calls == []
+    assert len(_capture_generation_index) == 1
+    assert _capture_generation_index[0][1]() is True
     assert calls == [1]
+
+
+def test_generation_index_queue_records_exception_without_killing_worker(monkeypatch):
+    queue = generation_store.generation_index_queue
+    created = []
+    finished = []
+    def create_job(*args):
+        created.append(args)
+        return types.SimpleNamespace(id="job")
+
+    monkeypatch.setattr(queue.jobs, "create", create_job)
+    monkeypatch.setattr(queue.jobs, "finish", lambda *a: finished.append(a))
+
+    def broken():
+        raise RuntimeError("模型不可用")
+
+    queue._run("生成语义索引（1 条）", broken)
+    queue._run("生成语义索引（1 条）", lambda: True)
+
+    assert created == [("generation_index", "生成语义索引（1 条）", 1)] * 2
+    assert finished == [
+        ("job", "failed", "模型不可用"),
+        ("job", "done", ""),
+    ]
+
+
+def test_generation_index_batch_extracts_tags_once_and_replaces_vectors(monkeypatch):
+    calls = []
+    monkeypatch.setattr(generation_store, "_extract_tags", lambda *a: calls.append("tags") or "tag")
+    monkeypatch.setattr(generation_store, "_index_with_retry",
+                        lambda *a, **k: calls.append(k) or True)
+    items = [{"image_url": f"/api/comfyui/view?filename={n}.png",
+              "metadata": {"media_type": "image"}} for n in range(2)]
+
+    assert generation_store._index_generation_batch(
+        "repo", object(), "text", ("base", "key", "model"), True, items) is True
+
+    assert calls[0] == "tags"
+    assert [c["replace"] for c in calls[1:]] == [True, True]
 
 
 def test_workflow_batch_keeps_online_image_when_save_fails(monkeypatch):
@@ -242,31 +337,33 @@ def test_自动插画只回填目标slot且不新增对话轮(monkeypatch):
     assert patched[0][0][:3] == ("thread", "bot-1", "slot-1")
 
 
-def test_自动插画失败写trace并删除快照slot(monkeypatch):
-    removed = []
+def test_自动插画失败写trace并落定快照slot为failed(monkeypatch):
+    marked = []
     traced = []
     monkeypatch.setattr(
-        generation_store.chat_snapshot, "remove_media_slot",
-        lambda *args: removed.append(args) or True,
+        generation_store.chat_snapshot, "mark_media_slot_failed",
+        lambda *args, **kwargs: marked.append((args, kwargs)) or True,
     )
     monkeypatch.setattr(
         generation_store.run_trace, "emit",
         lambda ctx, event, **data: traced.append((ctx, event, data)),
     )
 
-    removed_ok = generation_store.persist_illustration_failure(
+    marked_ok = generation_store.persist_illustration_failure(
         thread_id="thread-1", repo_id="repo-1", message_id="bot-1",
         slot_id="slot-1", stage="submit", error="ComfyUI 未启动",
-        prompt_id="prompt-1",
+        prompt_id="prompt-1", retry_args={"prompt": "原始P"},
     )
 
-    assert removed_ok is True
-    assert removed == [("thread-1", "bot-1", "slot-1")]
+    assert marked_ok is True
+    assert marked == [(("thread-1", "bot-1", "slot-1"),
+                       {"stage": "submit", "error": "ComfyUI 未启动",
+                        "retry_args": {"prompt": "原始P"}})]
     assert traced == [({"thread_id": "thread-1", "repo_id": "repo-1"},
                        "illustration.failed", {
                            "message_id": "bot-1", "slot_id": "slot-1",
                            "stage": "submit", "error": "ComfyUI 未启动",
-                           "prompt_id": "prompt-1", "slot_removed": True,
+                           "prompt_id": "prompt-1", "slot_marked": True,
                        })]
 
 def test_audio_slot_meta_读取槽位角色与序号(monkeypatch, tmp_path):
@@ -734,7 +831,7 @@ def _capture_index(monkeypatch):
     return state
 
 
-def test_video_batch_持久化并承载提示词(monkeypatch):
+def test_video_batch_持久化并承载提示词(monkeypatch, _capture_generation_index):
     """视频批次：落盘 + video 字段承载 + 首个产物（无图）带提示词 + media_type=video 入库。"""
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store.image_store, "save_local", lambda *a, **k: "C:/out/v.mp4")
@@ -748,18 +845,19 @@ def test_video_batch_持久化并承载提示词(monkeypatch):
         images=[], videos=[{"filename": "v.mp4", "subfolder": "", "type": "output"}],
     ))
 
+    assert _capture_generation_index[0][1]() is True
     msg = result["messages"][0]
     assert msg["video"].startswith("/api/comfyui/local-view?path=")
     assert msg["text"] == "text"
     row = result["images"][0]
-    assert (row["persisted"], row["indexed"], row["snapshotted"], row["errors"]) == (True, True, True, [])
+    assert (row["persisted"], row["indexed"], row["index_pending"], row["snapshotted"], row["errors"]) == (True, False, True, True, [])
     assert idx["calls"][0]["media_type"] == "video"
     assert idx["calls"][0]["derived_from"] is None
     assert saved and saved[0]["video"] == msg["video"]
     assert result["complete"] is True
 
 
-def test_video_batch_底图槽弱引用随入库记录(monkeypatch):
+def test_video_batch_底图槽弱引用随入库记录(monkeypatch, _capture_generation_index):
     """base_slot_ref → derived_from 记「视频首帧底图」弱引用（来源删除不级联）。"""
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store.image_store, "save_local", lambda *a, **k: "C:/out/v.mp4")
@@ -772,6 +870,7 @@ def test_video_batch_底图槽弱引用随入库记录(monkeypatch):
         base_slot_ref={"message_id": "bot-1", "slot_id": "img-bot-0"},
     ))
 
+    _capture_generation_index[0][1]()
     assert idx["calls"][0]["derived_from"] == [{
         "media_slot_ref": {"message_id": "bot-1", "slot_id": "img-bot-0"},
         "kind": "video_base_image",
@@ -803,12 +902,14 @@ def test_video_batch_回填目标槽不新增对话轮(monkeypatch):
 
 
 def test_video_batch_三阶段全失败仍回落在线地址(monkeypatch):
-    """persist/index/snapshot 各自失败互不阻断：errors 齐、complete=False、仍给可播在线地址。"""
+    """persist/asset/snapshot 各自失败互不阻断：errors 齐、complete=False、仍给可播在线地址。"""
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store.image_store, "save_local",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("磁盘满")))
     idx = _capture_index(monkeypatch)
     idx["ok"] = False
+    monkeypatch.setattr(generation_store, "_record_generation_asset",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("主表锁冲突")))
     monkeypatch.setattr(generation_store.chat_snapshot, "upsert",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("锁冲突")))
     monkeypatch.setattr(generation_store.chat_memory, "append_message", lambda *a: None)
@@ -818,7 +919,7 @@ def test_video_batch_三阶段全失败仍回落在线地址(monkeypatch):
     ))
 
     row = result["images"][0]
-    assert row["errors"] == ["persist", "index", "snapshot"]
+    assert row["errors"] == ["persist", "asset", "snapshot"]
     assert row["persisted"] is False and row["indexed"] is False and row["snapshotted"] is False
     assert row["display_url"].startswith("/api/comfyui/view?")
     assert result["messages"][0]["video"] == row["display_url"]
@@ -843,7 +944,7 @@ def test_video_batch_home无持久化副作用(monkeypatch):
     assert result["messages"][0]["video"].startswith("/api/comfyui/view?")
 
 
-def test_纯文本批次落快照入记忆(monkeypatch):
+def test_纯文本批次落快照入记忆(monkeypatch, _capture_generation_index):
     """无任何产物但带提示词：仍落一条纯文字助手消息（不产出 media 行、display_url 为空）。"""
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store, "_extract_tags", lambda *a, **k: "标签")
@@ -857,14 +958,15 @@ def test_纯文本批次落快照入记忆(monkeypatch):
 
     assert [m["text"] for m in result["messages"]] == ["text"]
     row = result["images"][0]
-    assert row["display_url"] == "" and row["indexed"] is True and row["snapshotted"] is True
+    assert row["display_url"] == "" and row["indexed"] is False and row["index_pending"] is True and row["snapshotted"] is True
+    assert _capture_generation_index[0][1]() is True
     assert saved and saved[0]["text"] == "text"
     assert idx["calls"][0]["tags"] == "标签"
     assert mem == [("thread", "assistant", "text", None)]
     assert result["complete"] is True
 
 
-def test_纯文本批次索引与快照失败记错误(monkeypatch):
+def test_纯文本批次索引失败转后台且快照失败记错误(monkeypatch, _capture_generation_index):
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store, "_extract_tags", lambda *a, **k: "")
     idx = _capture_index(monkeypatch)
@@ -875,8 +977,9 @@ def test_纯文本批次索引与快照失败记错误(monkeypatch):
 
     result = generation_store.finalize_workflow_batch(**_args(images=[]))
 
-    assert result["images"][0]["errors"] == ["index", "snapshot"]
+    assert result["images"][0]["errors"] == ["snapshot"]
     assert result["complete"] is False
+    assert _capture_generation_index[0][1]() is False
 
 
 def test_记忆写入失败留痕且不占去重键(monkeypatch):
@@ -900,7 +1003,7 @@ def test_记忆写入失败留痕且不占去重键(monkeypatch):
     assert len(calls) == 2                     # 未被记「已完成」→ 下次照常重试
 
 
-def test_图片批次索引失败记错误(monkeypatch):
+def test_图片批次索引失败不阻断回填(monkeypatch, _capture_generation_index):
     generation_store._MEMORY_DONE.clear()
     monkeypatch.setattr(generation_store.image_store, "save_local", lambda *a, **k: "C:/out/a.png")
     idx = _capture_index(monkeypatch)
@@ -911,8 +1014,9 @@ def test_图片批次索引失败记错误(monkeypatch):
 
     result = generation_store.finalize_workflow_batch(**_args())
 
-    assert result["images"][0]["errors"] == ["index"]
-    assert result["complete"] is False
+    assert result["images"][0]["errors"] == []
+    assert result["complete"] is True
+    assert _capture_generation_index[0][1]() is False
 
 
 def test_图片批次槽回填与快照失败记错误(monkeypatch):
@@ -1273,17 +1377,17 @@ def test_claim_illustration_submission_记录trace与失败降级(monkeypatch):
     assert traced[0][1]["claimed"] is False and traced[0][1]["error"] == "快照缺失"
 
 
-def test_persist_illustration_failure_槽清理失败仍记trace(monkeypatch):
+def test_persist_illustration_failure_槽落定失败仍记trace(monkeypatch):
     traced: list = []
     monkeypatch.setattr(generation_store.run_trace, "emit",
                         lambda ctx, event, **data: traced.append((event, data)))
-    monkeypatch.setattr(generation_store.chat_snapshot, "remove_media_slot",
-                        lambda *a: (_ for _ in ()).throw(RuntimeError("锁冲突")))
+    monkeypatch.setattr(generation_store.chat_snapshot, "mark_media_slot_failed",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("锁冲突")))
     ok = generation_store.persist_illustration_failure(
         thread_id="t1", repo_id="r1", message_id="m1", slot_id="s1",
         stage="submit", error="未启动", prompt_id="p1")
     assert ok is False
-    assert traced[0][0] == "illustration.failed" and traced[0][1]["slot_removed"] is False
+    assert traced[0][0] == "illustration.failed" and traced[0][1]["slot_marked"] is False
 
 
 def test_审批与路由选择_空id早退与失败留痕(monkeypatch):
@@ -1583,7 +1687,7 @@ def _stub_finalize_io(monkeypatch):
     monkeypatch.setattr(generation_store.chat_memory, "append_message", lambda *a, **k: None)
 
 
-def test_finalize_embed_请求不完整时回退执行器设置(monkeypatch, tmp_path):
+def test_finalize_embed_请求不完整时回退执行器设置(monkeypatch, tmp_path, _capture_generation_index):
     _seed_user_state(tmp_path, {"embedModel": {
         "baseUrl": "https://pc.example.com/v1", "apiKey": "pc-key", "modelName": "pc-embed",
     }})
@@ -1596,13 +1700,14 @@ def test_finalize_embed_请求不完整时回退执行器设置(monkeypatch, tmp
         lambda repo_id, cfg, *a, **k: captured.append(cfg) or True)
 
     result = generation_store.finalize_workflow_batch(**_args(embed_base="", embed_model=""))
+    _capture_generation_index[0][1]()
 
     assert captured and captured[0].base_url == "https://pc.example.com/v1"
     assert captured[0].embed_model == "pc-embed"
-    assert result["images"][0]["indexed"] is True
+    assert result["images"][0]["index_pending"] is True
 
 
-def test_finalize_embed_请求完整时用请求的配置(monkeypatch, tmp_path):
+def test_finalize_embed_请求完整时用请求的配置(monkeypatch, tmp_path, _capture_generation_index):
     _seed_user_state(tmp_path, {"embedModel": {
         "baseUrl": "https://pc.example.com/v1", "apiKey": "pc-key", "modelName": "pc-embed",
     }})
@@ -1617,12 +1722,13 @@ def test_finalize_embed_请求完整时用请求的配置(monkeypatch, tmp_path)
     generation_store.finalize_workflow_batch(**_args(
         embed_base="https://phone.example.com/v1", embed_key="phone-key",
         embed_model="phone-embed"))
+    _capture_generation_index[0][1]()
 
     assert captured[0].base_url == "https://phone.example.com/v1"
     assert captured[0].api_key == "phone-key"
 
 
-def test_finalize_embed_两侧都没有时跳过入库不打空转(monkeypatch, tmp_path):
+def test_finalize_embed_两侧都没有时跳过入库不打空转(monkeypatch, tmp_path, _capture_generation_index):
     _seed_user_state(tmp_path, {"embedModel": {}})
     monkeypatch.setattr(repo_meta, "DATA_DIR", tmp_path)
     _stub_finalize_io(monkeypatch)
@@ -1633,12 +1739,13 @@ def test_finalize_embed_两侧都没有时跳过入库不打空转(monkeypatch, 
         lambda repo_id, cfg, *a, **k: bool(calls.append(cfg)))
 
     result = generation_store.finalize_workflow_batch(**_args(embed_base="", embed_model=""))
+    _capture_generation_index[0][1]()
 
     assert calls == [None]
     assert result["images"][0]["indexed"] is False
 
 
-def test_finalize_标签提取_请求对话配置不完整时回退执行器当前模型(monkeypatch, tmp_path):
+def test_finalize_标签提取_请求对话配置不完整时回退执行器当前模型(monkeypatch, tmp_path, _capture_generation_index):
     _seed_user_state(tmp_path, {"chatModels": [{
         "id": "pc", "baseUrl": "https://chat.example.com/v1",
         "apiKey": "chat-key", "modelName": "pc-chat",
@@ -1653,12 +1760,13 @@ def test_finalize_标签提取_请求对话配置不完整时回退执行器当�
             base=base, key=key, model=model) or "")
 
     generation_store.finalize_workflow_batch(**_args(chat_base="", chat_key="", chat_model=""))
+    _capture_generation_index[0][1]()
 
     assert seen == {
         "base": "https://chat.example.com/v1", "key": "chat-key", "model": "pc-chat"}
 
 
-def test_finalize_标签提取_请求对话配置可用时优先(monkeypatch, tmp_path):
+def test_finalize_标签提取_请求对话配置可用时优先(monkeypatch, tmp_path, _capture_generation_index):
     _seed_user_state(tmp_path, {"chatModels": [{
         "id": "pc", "baseUrl": "https://chat.example.com/v1",
         "apiKey": "chat-key", "modelName": "pc-chat",
@@ -1675,6 +1783,7 @@ def test_finalize_标签提取_请求对话配置可用时优先(monkeypatch, tm
     generation_store.finalize_workflow_batch(**_args(
         chat_base="https://phone.example.com/v1", chat_key="phone-key",
         chat_model="phone-chat"))
+    _capture_generation_index[0][1]()
 
     assert seen["base"] == "https://phone.example.com/v1"
     assert seen["model"] == "phone-chat"

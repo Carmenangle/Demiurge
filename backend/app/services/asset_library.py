@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from app.services import asset_store, gbc_tagger, rag_store
+from app.services import asset_store, gbc_tagger, rag_store, repo_meta
 from app.services.rag_backend import EmbedConfig
 
 _log = logging.getLogger("uvicorn.error")
@@ -195,6 +195,7 @@ def list_generations_page(repo_id: str, repo_ids: list[str], *, cfg: EmbedConfig
     has_more = limit > 0 and len(items) > limit
     if has_more:
         items = items[:limit]
+    asset_store.attach_group_paths(items)
     return {"items": items, "has_more": has_more, "total": total}
 
 
@@ -319,6 +320,23 @@ def generate_thumbs(repo_id: str, repo_ids: list[str], cfg: EmbedConfig) -> dict
         raise RuntimeError(f"补缩略图失败：{exc}") from exc
 
 
+def _tag_target(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict:
+    """打标链的目标条目：**主表优先**（2026-11-17），返回 GenLike 形状。
+
+    此前五条链一律 `rag_store.list_generations` 全量 dump 向量库再找 id ⇒ 导入图
+    （向量由后台补：可能还没补到、嵌入不可用、旧版重启丢批次）明明在列表里，
+    点反推却报「资产不存在」。向量库只是派生索引，不该决定资产存不存在。
+    主表没有这条（未回填的旧库）才回退向量库**单条**读。
+    """
+    row = asset_store.get_row(asset_id)
+    if row is not None:
+        return asset_store._row_to_item(row)
+    item = rag_store.generation_row(asset_id, repo_id, cfg)
+    if item is None:
+        raise AssetMissing("资产不存在")
+    return item
+
+
 def wd14_tag_asset(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict[str, object]:
     """对单条资产跑 WD14 反推打标（P0-3），结果合并进 tags（不动原有标签）。
 
@@ -331,10 +349,7 @@ def wd14_tag_asset(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict[str, o
         raise TaggerUnavailable(
             "WD14 模型未安装：请将 model.onnx 与 selected_tags.csv 放到 "
             "data/models/wd14-tagger/（HF: SmilingWolf/wd-swinv2-tagger-v3）")
-    items = rag_store.list_generations(repo_id, cfg)
-    item = next((i for i in items if i.get("id") == asset_id), None)
-    if item is None:
-        raise AssetMissing("资产不存在")
+    item = _tag_target(asset_id, repo_id, cfg)
     path = thumbnail_store.local_path_of_url(str(item.get("image_url") or ""))
     if path is None:
         raise ValueError("仅支持本机留存图片（远程图取不到字节）")
@@ -346,10 +361,11 @@ def wd14_tag_asset(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict[str, o
 
 
 def tag_asset_with(asset_id: str, repo_id: str, model: str,
-                   cfg: EmbedConfig) -> dict[str, object]:
+                   cfg: EmbedConfig, keep_active: bool = False) -> dict[str, object]:
     """按指定打标器对单条资产反推打标（合并进 tags，不动原有）。可插拔，见 tagger_registry。
 
     `model` 可以是 spec id，也可以是家族名（`wd14` / `pixai`）。
+    `keep_active=True` ⇒ 新快照只并存、已有当前版保持生效（批量「新建快照并存」）。
     """
     from app.services import tagger_registry, thumbnail_store
 
@@ -358,16 +374,14 @@ def tag_asset_with(asset_id: str, repo_id: str, model: str,
         hint = tagger_registry.install_hint(spec)
         raise TaggerUnavailable(
             f"打标模型未安装：{spec.name}（请放到 {spec.dir}{'；' + hint if hint else ''}）")
-    items = rag_store.list_generations(repo_id, cfg)
-    item = next((i for i in items if i.get("id") == asset_id), None)
-    if item is None:
-        raise AssetMissing("资产不存在")
+    item = _tag_target(asset_id, repo_id, cfg)
     path = thumbnail_store.local_path_of_url(str(item.get("image_url") or ""))
     if path is None:
         raise ValueError("仅支持本机留存图片（远程图取不到字节）")
     tags = [name for name, _score in tagger_registry.predict(spec.id, path)]
     snap = rag_store.add_tag_snapshot(asset_id, repo_id, cfg, tags,
-                                      model=spec.id, label=spec.name)
+                                      model=spec.id, label=spec.name,
+                                      keep_active=keep_active)
     if snap is None:
         raise ValueError("无法写入标签快照（条目被锁定或不存在）")
     return {"ok": True, "model": spec.id, "snapshot_id": snap["id"],
@@ -385,10 +399,7 @@ def describe_from_tags(asset_id: str, repo_id: str, cfg: EmbedConfig,
     """
     from app.services import tipo_captioner
 
-    items = rag_store.list_generations(repo_id, cfg)
-    item = next((i for i in items if i.get("id") == asset_id), None)
-    if item is None:
-        raise AssetMissing("资产不存在")
+    item = _tag_target(asset_id, repo_id, cfg)
     tags = [str(tag).strip() for tag in (item.get("tags") or []) if str(tag).strip()]
     if not tags:
         raise ValueError("该资产还没有标签：先用 WD14 / PixAI 打标，再回来生成描述")
@@ -400,8 +411,8 @@ def describe_from_tags(asset_id: str, repo_id: str, cfg: EmbedConfig,
         tags, mechanical=gbc_tagger.caption_from_tags(tags), model_dir=model_dir)
     if source != "tipo" or not text.strip():
         raise ValueError("TIPO 未产出可用文段（判违规或推理失败）；原描述未改动")
-    if not rag_store.set_generation_description(asset_id, repo_id, cfg, text):
-        raise ValueError("描述写入失败（资产不在向量库？重启后端后再试）")
+    if not rag_store.set_generation_description(asset_id, repo_id, cfg, text, model="tipo"):
+        raise ValueError("描述写入失败（资产记录不存在或不可写）")
     return {"ok": True, "description": text, "source": source,
             "tags": len(tags), "model": "tipo"}
 
@@ -418,9 +429,8 @@ def _save_fallback_description(asset_id: str, repo_id: str, cfg: EmbedConfig,
     if not value:
         return False
     try:
-        items = rag_store.list_generations(repo_id, cfg)
-        item = next((i for i in items if i.get("id") == asset_id), None)
-        if item is None or str(item.get("description") or "").strip():
+        item = _tag_target(asset_id, repo_id, cfg)
+        if str(item.get("description") or "").strip():
             return False
         return bool(rag_store.set_generation_description(asset_id, repo_id, cfg, value))
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 兜底文段写失败不阻断原 502
@@ -431,7 +441,8 @@ def _save_fallback_description(asset_id: str, repo_id: str, cfg: EmbedConfig,
 def gbc_tag_asset(asset_id: str, repo_id: str, *,
                   runtime: gbc_tagger.GbcRuntime, vlm_base_url: str, vlm_model: str,
                   vlm_api_key: str, vlm_proxy: str = "", cfg: EmbedConfig,
-                  tagger: str | None = None) -> dict[str, object]:
+                  tagger: str | None = None, keep_active: bool = False,
+                  reuse_active: bool = False) -> dict[str, object]:
     """GBC 场景图打标：本地打标器标签 → 种子描述 → 实体/关系图 + MOSS 布局 JSON。
 
     `tagger` 指定出标签的引擎（spec id 或家族名 `wd14` / `pixai`；空＝默认 WD14）。
@@ -439,6 +450,11 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
     画师/角色/版权/风格分桶更全。
     与本地打标同样走「本机留存图片 + 新建标签快照」；图本身落 `asset_gbc` 侧表
     （一次跑几分钟，重开详情不该再跑一遍）。GBC 环境/权重缺失抛 GbcUnavailable。
+    `keep_active=True` ⇒ 新快照只并存、已有当前版保持生效（批量「新建快照并存」）。
+    `reuse_active=True`（2026-11-18 用户定案「GBC 复用现有标签」）⇒ **不重新打标、不新建
+    标签快照**：直接拿资产当前标签（＝上方生效快照）当物体真源，只跑 GBC 构图。省的就是
+    「已经 WD14/PixAI 打过一遍、点 GBC 又打一遍」那遍推理；仍按 general 桶过滤（词表类别
+    查表，不推理），角色名/作品名/画风不进场景图。无标签时报错提示先打标。
     种子描述的**物体清单只由标签决定**（视觉模型不参与「图里有什么」）：主路径恒为
     `gbc_tagger.caption_from_tags`（机械拼装），TIPO 只在 GBC 没产出时兜一段文段
     （无构图，写 description + 进错误详情），见下面的 fallback 分支。
@@ -446,28 +462,47 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
     from app.services import gbc_store, tagger_registry, thumbnail_store, tipo_captioner
 
     spec = tagger_registry.resolve(tagger)
-    if not tagger_registry.model_available(spec):
+    if not reuse_active and not tagger_registry.model_available(spec):
         hint = tagger_registry.install_hint(spec)
         raise TaggerUnavailable(
             f"打标模型未安装：GBC 路线仍需本地打标器出标签"
             f"（{spec.name} → {spec.dir}{'；' + hint if hint else ''}）")
-    items = rag_store.list_generations(repo_id, cfg)
-    item = next((i for i in items if i.get("id") == asset_id), None)
-    if item is None:
-        raise AssetMissing("资产不存在")
+    item = _tag_target(asset_id, repo_id, cfg)
     path = thumbnail_store.local_path_of_url(str(item.get("image_url") or ""))
     if path is None:
         raise ValueError("仅支持本机留存图片（远程图取不到字节）")
 
     # 只要 general 桶：角色名/作品名/画风不是画面物体。PixAI 的 character(8308)/copyright(2460)/
     # style(4917) 词表又大又准，混进种描述会凭空长出实体与框（WD14 同口径，只是它这几类很少命中）。
-    scored = tagger_registry.predict(spec.id, path, categories=(0,))[:gbc_tagger.MAX_TAGS]
+    if reuse_active:
+        # 复用当前标签（＝上方生效快照），不重新推理。快照只存名字不存分 ⇒ 一律记 1.0
+        # （它们本就是打标时过线留下的），门槛照常按家族取，全部过线。general 桶用词表类别
+        # 查表过滤（与 predict(categories=(0,)) 同口径，只读 CSV 不上 GPU）；词表读不到就不过滤。
+        current = [str(t).strip() for t in (item.get("tags") or []) if str(t).strip()]
+        if not current:
+            raise ValueError(
+                "该资产还没有标签：先用 WD14 / PixAI 打标，再生成场景图"
+                "（GBC 复用现有标签，不重新打标）")
+        try:
+            cats = tagger_registry.engine_of(spec).tag_categories(spec.dir)
+        except Exception:  # noqa: BLE001 词表读不到就不过滤（退回老行为，别让复用整条挂）
+            cats = {}
+        scored = [(name, 1.0) for name in current if cats.get(name, 0) == 0]
+    else:
+        scored = tagger_registry.predict(spec.id, path, categories=(0,))[:gbc_tagger.MAX_TAGS]
     # 种子描述只写标签里真有的物体（VLM 写描述会添剑/标题、把泳衣写成比基尼，
     # 2026-11-07 实锤）。门槛与 GBC 的 tag_threshold 同源：按打标器家族的 general 阈值
     # （WD14 0.35 / PixAI 0.17），否则一家的标签会被另一家的门槛全挡掉。
     threshold = tagger_registry.seed_threshold(spec)
     object_tags = [name for name, score in scored if score >= threshold]
-    mechanical = gbc_tagger.caption_from_tags(object_tags)
+    tag_scores = {name: score for name, score in scored}
+    # POV / 对方身体入画：肢体词是部位词，进不了种子描述也排不进顶层名额 ⇒ 置顶**一条**部位候选。
+    # 2026-11-19 起候选不再固定为 hand：体位点明「从后面」时提案对方下腹（belly），
+    # 只有 sex/hetero 没点位时不提案（动作由 caption 承载）。只出一条是硬约束：引擎的
+    # `register` 只在跨 wave 合并，同一 wave 的两个 region 不去重（2026-11-18 实测 3 个重叠
+    # 手部实体）。
+    boost = gbc_tagger.boost_candidates(tag_scores)
+    mechanical = gbc_tagger.caption_from_tags(object_tags, proxies=boost)
     if not mechanical:
         raise ValueError(
             f"{spec.name} 没有识别出可用于 GBC 的物体标签（只有场景/身体/姿态标签），"
@@ -477,8 +512,9 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
     try:
         graph = gbc_tagger.run_one(
             image_path=path, caption=mechanical,
-            tags={name: score for name, score in scored},
-            rt=runtime, vlm_base_url=vlm_base_url, vlm_model=vlm_model,
+            tags={**tag_scores, **boost},
+            rt=runtime,
+            vlm_base_url=vlm_base_url, vlm_model=vlm_model,
             vlm_api_key=vlm_api_key, vlm_proxy=vlm_proxy, key=asset_id,
             tag_threshold=threshold,
         )
@@ -494,9 +530,23 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
         raise type(exc)(
             f"{exc}｜已按标签生成兜底文段（无构图，来源 {source}），见资产描述：{preview}"
         ) from exc
-    moss = gbc_tagger.to_moss(graph)
-    moss_draft = gbc_tagger.to_moss(graph, draft=True)
+    # 空跑不得覆盖好数据（2026-11-18 真机：gemma4 thinking 默认开，引擎默认 512 输出预算
+    # 被思考 tokens 烧光 ⇒ 解析不出描述 ⇒ 0 实体"成功" ⇒ 有实体有布局的旧场景图被整行清掉）。
+    # 本轮 0 实体而存档里已有实体 ⇒ 判失败（502）、不写任何东西——没有实体的标签快照毫无价值。
+    entities = [v for v in graph.get("vertices") or [] if v.get("label") == "entity"]
+    prior = gbc_store.get(asset_id)
+    prior_entities = [v for v in ((prior or {}).get("graph") or {}).get("vertices") or []
+                      if v.get("label") == "entity"]
+    if not entities and prior_entities:
+        raise gbc_tagger.GbcFailed(
+            "本轮 GBC 没有产出实体（常见原因：视觉模型思考 tokens 烧光输出预算，回复解析不出）"
+            "——已保留原有场景图与官方布局，本次不写入任何数据；重试或换视觉模型再跑")
     tags = [name for name, _score in scored]
+    # 代理词只进「给布局模型看的词表」与 to_moss，不进标签快照：快照是打标器的真实产出，
+    # 掺进派生词会污染后续按标签的描述/嵌入与用户可见的标签列表。
+    engine_tags = [*tags, *(name for name in boost if name not in tags)]
+    moss = gbc_tagger.to_moss(graph, tags=engine_tags)
+    moss_draft = gbc_tagger.to_moss(graph, draft=True, tags=engine_tags)
     gbc_store.save(asset_id, repo_id, graph=graph, moss=moss, moss_draft=moss_draft, engine={
         "exe": runtime.exe, "sam3_dir": runtime.sam3_dir, "embed_dir": runtime.embed_dir,
         "device": runtime.device, "max_top_level": runtime.max_top_level,
@@ -504,10 +554,23 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
         # 主路径种子描述恒为机械拼装（TIPO 只在失败分支兜底，不进这张图）
         "caption_source": "mechanical",
         "tagger": spec.id, "elapsed_s": graph.get("_elapsed_s") or 0,
-        "tags": tags,
+        "tags": engine_tags,
+        # 置顶的手部提案（POV 肢体）：留痕便于审计「哪条不是打标器原分」
+        "pov_boost": boost,
+        # 中途 VLM 掉线（fault.taken）留痕：图可能有实体但残缺，供审计与告警
+        "vlm_faults": graph.get("_faults") or [],
     })
-    snap = rag_store.add_tag_snapshot(asset_id, repo_id, cfg, tags,
-                                      model="gbc", label="GBC 场景图")
+    # 复用模式不新建标签快照（上方生效快照就是真源，再存一版只是重复）；其余照旧。
+    snap = None if reuse_active else rag_store.add_tag_snapshot(
+        asset_id, repo_id, cfg, tags, model="gbc", label="GBC 场景图",
+        keep_active=keep_active)
+    faults = graph.get("_faults") or []
+    warnings: list[str] = []
+    if faults:
+        warnings.append(f"{len(faults)} 处视觉调用失败，场景图可能不完整，建议重试"
+                        f"（{'；'.join(str(f) for f in faults)}）")
+    if not snap and not reuse_active:
+        warnings.append("标签快照未写入（条目被锁定）——场景图已保存")
     return {
         "ok": True,
         "model": "gbc",
@@ -516,8 +579,12 @@ def gbc_tag_asset(asset_id: str, repo_id: str, *,
         "total": len(snap["tags"]) if snap else len(tags),
         "outline": gbc_tagger.outline(graph),
         "elapsed_s": graph.get("_elapsed_s") or 0,
-        "warning": "" if snap else "标签快照未写入（条目被锁定）——场景图已保存",
+        "warning": "；".join(warnings),
     }
+
+
+#: 官方布局排队等待上限：批量打标逐张跑时不该被挤掉，但也不能无限等（前端 300s 就放弃）。
+_MOSS_QUEUE_WAIT_S = 240.0
 
 
 def moss_layout_asset(asset_id: str, *, vlm_base_url: str, vlm_model: str,
@@ -529,7 +596,8 @@ def moss_layout_asset(asset_id: str, *, vlm_base_url: str, vlm_model: str,
     """
     import time
 
-    from app.services import asset_store, gbc_store, moss_layout, thumbnail_store
+    from app.services import (asset_store, gbc_store, layout_audit, moss_layout, scene_brief,
+                              thumbnail_store, vlm_queue)
 
     saved = gbc_store.get(asset_id)
     if saved is None or not (saved.get("graph") or {}).get("vertices"):
@@ -551,34 +619,89 @@ def moss_layout_asset(asset_id: str, *, vlm_base_url: str, vlm_model: str,
     engine_tags = (saved.get("engine") or {}).get("tags")
     tags = engine_tags if isinstance(engine_tags, list) else asset_store.tags_of_row(row)
     started = time.monotonic()
-    written = moss_layout.write(
-        saved["graph"], path, base_url=vlm_base_url, api_key=vlm_api_key,
-        model=vlm_model, proxy=vlm_proxy, hint=hint, tags=tags,
-    )
+    # 整图观察（2026-11-18）：GBC 是对象优先的链路，「谁碰谁/观者身体从哪入画/哪里被裁」
+    # 没有实体可挂 ⇒ 先跑一次全图视觉描述，只作文字依据（不产生实体、不产生坐标）。
+    # 失败即降级（返回 None），主链照常走标签提示——它是增强项，不是新单点。
+    # 只给图，不给标签：观察必须独立，标签对账在 classify() 里用代码做
+    scene = scene_brief.classify(
+        scene_brief.describe(path, base_url=vlm_base_url, api_key=vlm_api_key,
+                             model=vlm_model, proxy=vlm_proxy), tags)
+    # 排队（2026-11-18）：批量打标 / 详情页自动弥补 / 手动重试同时进来时，先来先跑；
+    # 并发挤模型只会彼此拖慢并一起超时。等太久就明确报「前面还有几个」，不静默占位。
+    try:
+        with vlm_queue.moss_gate.slot(wait_s=_MOSS_QUEUE_WAIT_S, what="官方布局生成"):
+            written = moss_layout.write(
+                saved["graph"], path, base_url=vlm_base_url, api_key=vlm_api_key,
+                model=vlm_model, proxy=vlm_proxy, hint=hint, tags=tags, scene=scene,
+            )
+    except vlm_queue.GateTimeout as exc:
+        raise moss_layout.MossLayoutFailed(str(exc)) from exc
+    warnings = written.pop("_warnings", []) if isinstance(written, dict) else []
     payload = moss_layout.compose(saved["graph"], written, tags=tags)
     payload["model"] = vlm_model
     payload["elapsed_s"] = round(time.monotonic() - started, 1)
-    gbc_store.save_layout(asset_id, payload)
+    # 整图观察留痕：`unlisted` 是「标签漏了什么」的探针；`warnings` 是「文字与画面观察冲突」。
+    # `fixes`/`checks` 是确定性对账（2026-11-19 S1）：方位词与自己的框相反时**按框改写**
+    # （几何是唯一真源，S1b）；归属/身份类没有可判定的正确答案，只记录不改写。
+    # `fallbacks` 是 GBC 兜底稿：它们由 layout_gap 判「没写」并触发重生成，既不判方位也不改写，
+    # 否则等式判据被破坏（凭空造 gap / 把真 gap 抹掉）。
+    fallbacks = moss_layout.fallback_captions(saved["graph"], tags)
+    fixes = layout_audit.fix_positions(payload, saved["graph"], fallback_texts=fallbacks)
+    payload["scene"] = scene or {}
+    payload["audit"] = {
+        "warnings": warnings,
+        "checks": layout_audit.audit(payload, saved["graph"], tags=tags, scene=scene,
+                                     fallback_texts=fallbacks),
+        "fixes": fixes,
+    }
+    # 场景图在生成途中被删/回滚 ⇒ 这一行已经不在，布局写不进去。必须报失败，
+    # 不能返回 ok：否则前端把「没保存的布局」当成功显示，用户还以为已经生成好了。
+    if not gbc_store.save_layout(asset_id, payload):
+        raise moss_layout.MossLayoutFailed(
+            "GBC 场景图已被删除或回滚，本次官方布局未保存；请重跑场景图再生成布局")
+    _sync_active_gbc_version(asset_id, payload)
     return {"ok": True, **payload}
 
 
+def _sync_active_gbc_version(asset_id: str, layout: dict) -> None:
+    """官方布局生成后同步进**当前版**场景图快照——否则切走版本再切回来，布局会被
+    快照里的旧值（重跑建版当时还没有布局）顶掉。语义同 sync_active_snapshot_tags
+    （手工改动同步进当前版标签快照）。"""
+    state = asset_store.field_state(asset_id, "gbc_scene")
+    if state is None or not state.get("snapshots"):
+        return
+    active = str(state.get("active") or "")
+    new_state = {
+        "snapshots": [
+            {**s, "value": {**(s.get("value") or {}), "moss_layout": layout}}
+            if str(s.get("id")) == active and isinstance(s.get("value"), dict) else s
+            for s in state["snapshots"]
+        ],
+        "active": active,
+    }
+    asset_store.write_field_state(asset_id, "gbc_scene", new_state)
+
+
 def save_tag_text(asset_id: str, repo_id: str, *, text: str, model: str, label: str,
-                  save_description: bool, cfg: EmbedConfig) -> dict[str, object]:
+                  save_description: bool, cfg: EmbedConfig,
+                  keep_active: bool = False) -> dict[str, object]:
     """两段式反推落库：标签行 → 新标签快照；描述段 → 资产描述（重建语义索引）。
 
     视觉推理由前端发起（wire 透传对话模型配置），后端只做**解析 + 落库**，切分规则
     单一真源 = parse_tagged_text；快照/描述写入也只有这一份实现。
+    `keep_active=True` ⇒ 新快照只并存、已有当前版保持生效（批量「新建快照并存」）。
     """
     tags, description = parse_tagged_text(text)
     if not tags:
         raise ValueError("没有解析出标签：第一段应为逗号分隔的 tag 行（第二段描述用空行分隔）")
-    snap = rag_store.add_tag_snapshot(asset_id, repo_id, cfg, tags, model=model, label=label)
+    snap = rag_store.add_tag_snapshot(asset_id, repo_id, cfg, tags, model=model, label=label,
+                                      keep_active=keep_active)
     if snap is None:
         raise ValueError("无法写入标签快照（条目被锁定或不存在）")
     saved_description = False
     if save_description and description:
         saved_description = rag_store.set_generation_description(
-            asset_id, repo_id, cfg, description,
+            asset_id, repo_id, cfg, description, model=model,
         )
     return {
         "ok": True,
@@ -588,6 +711,129 @@ def save_tag_text(asset_id: str, repo_id: str, *, text: str, model: str, label: 
         "description": description if saved_description else "",
         "saved_description": saved_description,
     }
+
+
+# ─────────── 字段版本（提示词/视觉描述/GBC 场景图，2026-11-18） ───────────
+# 与标签快照（2026-10-17 定案「每次反推存一版可切回」）同构的版本机制：写入钩子在
+# set_generation_description / replace_asset / gbc_store.save 里自动建版，这里只做
+# 读 bundle 与「切版/删版 + 字段值跟着走」的值副作用。字段值与版本态必须一致：
+# description/prompt 与 assets 列同事务（asset_store.write_field_state），
+# gbc_scene 由 gbc_store.restore 整行还原。
+
+_FIELD_VERSION_FIELDS = ("prompt", "description", "gbc_scene")
+
+
+def list_asset_snapshots(asset_id: str, repo_id: str, cfg: EmbedConfig) -> dict[str, object]:
+    """详情页版本 bundle：标签 + 提示词/描述/GBC 场景图四个字段的版本状态一次带回。
+
+    打开详情时前端只发这一条请求；没有版本历史的字段给空态。标签复用标签快照
+    读路径（真源主表、未回填旧库回退 Chroma 元数据）。
+    """
+    bundle: dict[str, object] = {
+        "tags": rag_store.list_tag_snapshots(asset_id, repo_id, cfg),
+    }
+    for field in _FIELD_VERSION_FIELDS:
+        state = asset_store.field_state(asset_id, field) or {"snapshots": [], "active": ""}
+        if field == "gbc_scene":
+            # wire 上不带几十 KB 的 graph 原文：换成详情面板同构的视图（graph → outline）
+            state = {**state, "snapshots": [
+                {**s, "value": _gbc_version_view(s["value"])}
+                if isinstance(s.get("value"), dict) else s
+                for s in state["snapshots"]]}
+        bundle[field] = {"snapshots": state["snapshots"], "active": state["active"]}
+    return bundle
+
+
+def _gbc_version_view(payload: dict) -> dict[str, object]:
+    """场景图版本载荷 → 详情面板 SavedGbc 形视图（/gbc-graph 同构：graph 摘掉、换 outline）。"""
+    from app.services import gbc_tagger
+
+    return {
+        "ok": True,
+        "moss_layout": payload.get("moss_layout") or {},
+        "engine": payload.get("engine") or {},
+        "created_at": int(payload.get("created_at") or 0),
+        "outline": gbc_tagger.outline(payload.get("graph") or {}),
+    }
+
+
+def activate_field_snapshot(asset_id: str, repo_id: str, cfg: EmbedConfig,
+                            field: str, snapshot_id: str) -> dict[str, object] | None:
+    """把某字段切到某一版：版本态与字段值一起走，值副作用按字段分派。
+
+    - description：写列同事务 + 向量重嵌（描述进嵌入文本，投影语义同保存描述）；
+    - prompt：写列同事务 + mark_unindexed（交语义索引队列按新值重嵌）；
+    - gbc_scene：gbc_store.restore 整行还原（图/MOSS/官方布局/引擎一起回去）。
+    返回 `{field, value, snapshots, active}`（gbc_scene 的 value 是 SavedGbc 形视图）；
+    资产或版本不存在返回 None（端点 404）。
+    """
+    from app.services import gbc_store
+
+    state = asset_store.field_state(asset_id, field)
+    if state is None:
+        return None
+    new = asset_store.snapshot_activate(state, snapshot_id)
+    if new is None:
+        return None
+    if field == "gbc_scene":
+        payload = asset_store.field_active_value(new)
+        if not isinstance(payload, dict):
+            return None
+        gbc_store.restore(asset_id, repo_id, payload)
+        asset_store.write_field_state(asset_id, field, new)
+        return {"field": field, "value": _gbc_version_view(payload),
+                "snapshots": new["snapshots"], "active": new["active"]}
+    text = str(asset_store.field_active_value(new) or "")
+    if field == "description":
+        stamp = asset_store.write_field_state(asset_id, field, new, description=text)
+        if stamp is not None:
+            rag_store.project_description(asset_id, repo_id, cfg, text, stamp=stamp)
+    else:   # prompt
+        stamp = asset_store.write_field_state(asset_id, field, new, prompt=text)
+        if stamp is not None:
+            # 提示词进嵌入文本；标记待补交语义索引队列按新值重嵌（语义同覆盖导入）
+            asset_store.mark_unindexed([asset_id])
+    return {"field": field, "value": text,
+            "snapshots": new["snapshots"], "active": new["active"]}
+
+
+def delete_field_snapshot(asset_id: str, repo_id: str, cfg: EmbedConfig,
+                          field: str, snapshot_id: str) -> dict[str, object] | None:
+    """删某字段的一版快照；删的是当前版 ⇒ 字段值回退到最后一版，全删 ⇒ 清空字段
+    （description/prompt 置空、gbc_scene 删 asset_gbc 行），与标签快照同规。
+
+    返回更新后的 `{field, value, snapshots, active}`；资产或版本不存在返回 None。
+    """
+    from app.services import gbc_store
+
+    state = asset_store.field_state(asset_id, field)
+    if state is None:
+        return None
+    new = asset_store.snapshot_remove(state, snapshot_id)
+    if new is None:
+        return None
+    if field == "gbc_scene":
+        payload = asset_store.field_active_value(new)
+        if isinstance(payload, dict):
+            gbc_store.restore(asset_id, repo_id, payload)
+            value: object = _gbc_version_view(payload)
+        else:
+            gbc_store.drop(asset_id)
+            value = None
+        asset_store.write_field_state(asset_id, field, new)
+        return {"field": field, "value": value,
+                "snapshots": new["snapshots"], "active": new["active"]}
+    text = str(asset_store.field_active_value(new) or "")
+    if field == "description":
+        stamp = asset_store.write_field_state(asset_id, field, new, description=text)
+        if stamp is not None:
+            rag_store.project_description(asset_id, repo_id, cfg, text, stamp=stamp)
+    else:   # prompt
+        stamp = asset_store.write_field_state(asset_id, field, new, prompt=text)
+        if stamp is not None:
+            asset_store.mark_unindexed([asset_id])
+    return {"field": field, "value": text,
+            "snapshots": new["snapshots"], "active": new["active"]}
 
 
 def index_visual_generations(repo_id: str, repo_ids: list[str],
@@ -687,22 +933,41 @@ def list_groups() -> dict[str, object]:
     return {"items": asset_store.list_groups()}
 
 
-def create_group(name: str, parent_id: str = "") -> dict[str, object]:
-    """新建组（parent_id 非空＝建在组内，组中组任意层）。"""
+def create_group(name: str, parent_id: str = "", repo_id: str = "") -> dict[str, object]:
+    """新建组（parent_id 非空＝建在组内，组中组任意层）。
+
+    `repo_id` 是**显示归属**（2026-11-25）：空＝资产库根目录；非空＝挂在该仓库视图下
+    （如「anima / 素材」）。只在顶层组生效——子组一律继承父组的归属，避免同一棵子树
+    跨两个仓库显示。组成员仍可来自任意仓库（归属不是成员约束）。
+    """
     clean = (name or "").strip()
     if not clean:
         raise ValueError("组名不能为空")
     if len(clean) > _GROUP_NAME_MAX:
         raise ValueError(f"组名最多 {_GROUP_NAME_MAX} 个字符")
     parent_id = (parent_id or "").strip()
-    if parent_id and not any(g["id"] == parent_id for g in asset_store.list_groups()):
-        raise GroupMissing("父组不存在或已被删除")
-    if asset_store.group_name_taken(clean, parent_id=parent_id):
+    home_repo = (repo_id or "").strip()
+    if parent_id:
+        parent = next((g for g in asset_store.list_groups() if g["id"] == parent_id), None)
+        if parent is None:
+            raise GroupMissing("父组不存在或已被删除")
+        home_repo = str(parent.get("repo_id") or "")
+    elif not home_repo:
+        # 顶层组未显式指定归属 ⇒ 同名仓库自动融合（2026-12-01 用户定案）：
+        # 组名与某个仓库同名时，把显示归属设成该仓库，使前端根视图能把两者合成一张卡；
+        # 组本身仍是虚拟分组、不进仓库注册表、不出现在「发送至对话」的仓库选择器。
+        # 显式传 repo_id 一律尊重调用方（例如刻意把组挂到别的仓库），不自动改。
+        for rec in repo_meta.load_user_state().get("repos") or []:
+            if isinstance(rec, dict) and (rec.get("name") or "").strip() == clean:
+                home_repo = str(rec.get("id") or "")
+                break
+    if asset_store.group_name_taken(clean, parent_id=parent_id, repo_id=home_repo):
         raise ValueError(f"已存在同名组「{clean}」")
     group_id = f"grp-{uuid.uuid4().hex[:12]}"
-    asset_store.insert_group(group_id, clean, int(time.time() * 1000), parent_id=parent_id)
+    asset_store.insert_group(group_id, clean, int(time.time() * 1000),
+                            parent_id=parent_id, repo_id=home_repo)
     return {"group": {"id": group_id, "name": clean, "parent_id": parent_id,
-                      "count": 0, "latest": None}}
+                      "repo_id": home_repo, "count": 0, "latest": None}}
 
 
 def rename_group(group_id: str, name: str) -> dict[str, object]:
@@ -715,7 +980,8 @@ def rename_group(group_id: str, name: str) -> dict[str, object]:
     if target is None:
         raise GroupMissing("组不存在或已被删除")
     if asset_store.group_name_taken(
-            clean, parent_id=str(target.get("parent_id") or ""), exclude_id=group_id):
+            clean, parent_id=str(target.get("parent_id") or ""),
+            repo_id=str(target.get("repo_id") or ""), exclude_id=group_id):
         raise ValueError(f"已存在同名组「{clean}」")
     if not asset_store.rename_group(group_id, clean):
         raise GroupMissing("组不存在或已被删除")

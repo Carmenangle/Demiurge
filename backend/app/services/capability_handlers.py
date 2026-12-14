@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger("uvicorn.error")
 
+# read_text_file 的流式读取块大小（2026-11-29 审计 R4 P3-5）：只决定峰值内存的粒度，
+# 不改变任何接口语义——整文件只留 [offset, offset+max_chars) 这一段在内存里。
+_READ_BLOCK_BYTES = 64 * 1024
+
 
 def list_templates() -> dict[str, Any]:
     """列出全部工作流模板（dict 形态，产出键 templates，供 inputs_from 点引用）。"""
@@ -98,7 +102,14 @@ def read_text_file(path: str, max_chars: int = 20000, offset: int = 0) -> dict[s
     返回带 offset/total/chars_read/has_more，模型据此续读下一页。
     安全边界：仅 UTF-8 文本、字符数上限、拒绝二进制；目录列举/写操作不存在。
     越出作品域的读取由执行器在执行前走 capability_sandbox 租约授权（审批卡明示）。
+
+    内存边界（2026-11-29 审计 R4 P3-5）：旧实现 `target.read_bytes()` 把整文件读进内存
+    再切片——模型误指 GB 级日志即可打爆 RSS。现改为**分块流式**：只把 `[offset, offset+max_chars)`
+    这段留在内存，其余块读完即弃；`total` 仍是**精确字符总数**（逐块解码计数，调用方据此
+    判断 has_more 与翻页，语义与旧实现逐字一致）。流式解码用 `codecs.getincrementaldecoder`
+    保证多字节字符跨块边界不被劈开。
     """
+    import codecs
     from pathlib import Path as _Path
 
     target = _Path(path).expanduser()
@@ -108,14 +119,44 @@ def read_text_file(path: str, max_chars: int = 20000, offset: int = 0) -> dict[s
         raise ValueError(f"文件不存在：{path}")
     if offset < 0:
         raise ValueError("offset 不能为负数")
-    data = target.read_bytes()
+
+    window = max(0, int(max_chars))
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    segment_parts: list[str] = []
+    total = 0          # 已解码的字符总数（流式累计，等价于旧 len(text)）
+    kept = 0           # 已收进 window 的字符数
+    chunk_bytes = _READ_BLOCK_BYTES
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("仅支持 UTF-8 文本文件（拒绝二进制）") from exc
-    total = len(text)
+        with target.open("rb") as handle:
+            while True:
+                block = handle.read(chunk_bytes)
+                if not block:
+                    break
+                try:
+                    text = decoder.decode(block)
+                except UnicodeDecodeError as exc:
+                    raise ValueError("仅支持 UTF-8 文本文件（拒绝二进制）") from exc
+                if not text:
+                    continue  # 块正好落在多字节字符中间，留给下一轮
+                block_start = total
+                total += len(text)
+                # 只保留与本页窗口有交集的部分：窗口之前/之后的字符读完即弃。
+                from_index = max(0, offset - block_start)
+                to_index = min(len(text), offset + window - block_start)
+                if to_index > from_index:
+                    segment_parts.append(text[from_index:to_index])
+                    kept += to_index - from_index
+            try:
+                tail = decoder.decode(b"", final=True)
+            except UnicodeDecodeError as exc:
+                raise ValueError("仅支持 UTF-8 文本文件（拒绝二进制）") from exc
+            if tail:
+                total += len(tail)
+    except OSError as exc:
+        raise ValueError(f"读取文件失败：{exc}") from exc
+
+    segment = "".join(segment_parts)
     start = min(offset, total)
-    segment = text[start:start + max_chars]
     has_more = start + len(segment) < total
     return {
         "path": str(target),
@@ -1538,6 +1579,44 @@ def knowledge_load_doc(name: str) -> dict[str, Any]:
         return agent_knowledge.read_doc(raw)
     except FileNotFoundError as exc:
         raise ValueError(f"知识文档不存在：{raw}") from exc
+
+
+def skill_load(name: str) -> dict[str, Any]:
+    """按名装载已启用的技能扩展（readonly，2026-11-17 第③刀）。
+
+    与 knowledge_load_doc 同形态（content/skill/whenToUse/tools），真源是
+    skills.json（技能扩展）而非固化知识库：正文可能是 Smithery 外部内容，
+    一律过低信任包裹；tools 声明随结果走 fabric 同一解锁钩子（解锁≠免批）。
+    禁用/缺失/无正文 fail-closed 拒绝——启用是用户的显式信任决定。
+    """
+    from app.services import instruction_provenance, skills_store
+
+    raw = str(name or "").strip()
+    if not raw:
+        raise ValueError("name 必须是技能扩展的名称或 id")
+    for s in skills_store.load_skills():
+        if raw not in (str(s.get("name") or ""), str(s.get("id") or "")):
+            continue
+        if not s.get("enabled"):
+            raise ValueError(f"技能扩展未启用：{raw}（启用后才能装载）")
+        body = str(s.get("prompt_fragment") or "").strip()
+        if not body:
+            raise ValueError(f"技能扩展无正文：{raw}")
+        label = str(s.get("name") or s.get("id") or "未命名")
+        doc: dict[str, Any] = {
+            "name": label,
+            "skill": str(s.get("id") or ""),
+            "content": instruction_provenance.wrap(f"技能扩展：{label}", body),
+        }
+        trigger = str(s.get("whenToUse") or "").strip()
+        if trigger:
+            doc["whenToUse"] = trigger
+        tools = [str(t).strip() for t in (s.get("tools") or []) if str(t).strip()]
+        if tools:
+            doc["tools"] = tools
+        return doc
+    raise ValueError(f"技能扩展不存在：{raw}")
+
 
 def worldbook_replace_protagonist(base: str, repo_id: str, protagonist: str) -> dict[str, Any]:
     """把作品世界书快照里非主角条目正文/keys 中的主角名全局替换为 {{user}}（durable）。

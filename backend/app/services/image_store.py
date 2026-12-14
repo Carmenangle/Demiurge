@@ -637,6 +637,20 @@ def ensure_web_material_assets(output_dir: str, asset_ids: list[str] | None = No
     return result
 
 
+def resolve_web_material_path(output_dir: str, filename: str) -> Path | None:
+    """把素材文件名解析成 _web_materials/ 下的绝对路径（目录 jail，不逃逸）。
+
+    供「在系统资源管理器中定位」端点复用：前端只给 filename（不是绝对路径），
+    这里与 `delete_web_material` 同款 `Path(filename).name` 收窄，防 `../` 越界；
+    文件不存在返回 None，调用方据此提示降级。
+    """
+    if not output_dir or not filename:
+        return None
+    d = web_materials_dir(output_dir)
+    target = d / Path(filename).name
+    return target if target.is_file() else None
+
+
 def delete_web_material(output_dir: str, filename: str) -> bool:
     """删除 _web_materials/ 下的指定文件（同步清理 provenance 记录）。"""
     if not output_dir:

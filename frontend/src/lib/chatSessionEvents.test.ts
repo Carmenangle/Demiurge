@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { ChatStreamEvent } from "../api/chatStreamProtocol";
 import type { ChatMessage } from "../types/chat";
 import {
-  appendAudioSlot, appendImageSlot, appendTransitionSlot, appendUnknownMessages, appendVideoSlotAfter, applyInterruptedStop, bindMediaSlotPrompt, dropMediaSlot, markMediaSlotFailed, markMediaSlotKind, overrideRetryPrompt, pickFreshAssistantMedia, pruneUnsubmittedMediaSlots, reduceChatStreamEvent, resetMediaSlotForRetry, resolveMediaSlot, retryPromptText,
-  restoreSubmittedMediaSlots,
+  appendAudioSlot, appendImageSlot, appendTransitionSlot, appendUnknownMessages, appendVideoSlotAfter, applyInterruptedStop, bindMediaSlotPrompt, dedupeSlotParts, dropMediaSlot, markMediaSlotFailed, markMediaSlotKind, overrideRetryPrompt, pickFreshAssistantMedia, pruneUnsubmittedMediaSlots, reduceChatStreamEvent, resetMediaSlotForRetry, resolveMediaSlot, retryPromptText,
+  restoreSubmittedMediaSlots, upsertMessages,
 } from "./chatSessionEvents";
 
 const base = (): ChatMessage[] => [
@@ -669,10 +669,104 @@ describe("markMediaSlotFailed（2026-08-29 失败槽保留+重新生成）", () 
     expect((slot as { retryArgs?: unknown[] }).retryArgs).toEqual(["p", 0]);
   });
 
-  it("槽不存在时原样返回", () => {
+  it("槽不存在时补一条 failed 槽（第 137 刀：失败绝不静默消失）", () => {
+    // 真机实锤：插画链与流事件并发，标记落地时槽可能还没进布局 ⇒ 旧实现 index===-1
+    // 直接 return message，失败被静默吞掉，楼层永久停在「插画生成中…」或什么都没有。
     const messages: ChatMessage[] = [{ id: "bot", role: "assistant", text: "正文" }];
+    const next = markMediaSlotFailed(messages, "bot", "ghost", "prompt_only", "试跑", ["p", 0]);
+    const parts = next[0].parts!;
+    expect(parts[0]).toEqual({ type: "text", text: "正文" });
+    expect(parts[1]).toMatchObject({
+      type: "media-slot", slotId: "ghost", status: "failed", kind: "image",
+      error: "[prompt_only] 试跑", retryArgs: ["p", 0],
+    });
+  });
+
+  it("同一 slotId 已有成品：失败不得覆盖成品，也不追加重复槽（2026-11-23）", () => {
+    const messages: ChatMessage[] = [{ id: "bot", role: "assistant", text: "", parts: [
+      { type: "text", text: "正文" },
+      { type: "image", slotId: "s1", status: "ready", url: "/img.png" },
+    ] }];
+    const next = markMediaSlotFailed(messages, "bot", "s1", "prompt_only", "试跑", { prompt: "P" });
+    const parts = next[0].parts!;
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toMatchObject({ type: "image", status: "ready", url: "/img.png" });
+    expect((parts[1] as { error?: string }).error).toBeUndefined();
+  });
+
+  it("已有成品且历史遗留同槽失败槽：失败标记顺手清掉重复（2026-11-23）", () => {
+    const messages: ChatMessage[] = [{ id: "bot", role: "assistant", text: "", parts: [
+      { type: "image", slotId: "s1", status: "ready", url: "/img.png" },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[旧] 失败" },
+    ] }];
+    const next = markMediaSlotFailed(messages, "bot", "s1", "prompt_only", "试跑", { prompt: "P" });
+    expect(next[0].parts).toEqual([
+      { type: "image", slotId: "s1", status: "ready", url: "/img.png" },
+    ]);
+  });
+
+  it("已产生的同 slotId 重复槽只保留一条，且保留已有快照（2026-11-23）", () => {
+    const messages: ChatMessage[] = [{ id: "bot", role: "assistant", text: "", parts: [
+      { type: "text", text: "正文" },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[x] 旧", retryArgs: { prompt: "P" } },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[x] 重复" },
+    ] }];
+    const next = markMediaSlotFailed(messages, "bot", "s1", "prompt_only", "试跑");
+    const parts = next[0].parts!;
+    expect(parts.filter((part) => part.slotId === "s1")).toHaveLength(1);
+    expect(parts[1]).toMatchObject({ status: "failed", retryArgs: { prompt: "P" } });
+    expect(String((parts[1] as { error?: string }).error)).toContain("试跑");
+  });
+
+  it("别的楼层不受影响（补槽只落在目标楼层）", () => {
+    const messages: ChatMessage[] = [
+      { id: "bot", role: "assistant", text: "正文" },
+      { id: "user", role: "user", text: "需求" },
+    ];
     const next = markMediaSlotFailed(messages, "bot", "ghost", "stage", "err");
-    expect(next).toEqual(messages);
+    expect(next[1]).toBe(messages[1]);
+  });
+});
+
+describe("dedupeSlotParts（2026-11-23 用户实锤：同槽成品与失败槽并存）", () => {
+  const floor = (parts: NonNullable<ChatMessage["parts"]>): ChatMessage[] => (
+    [{ id: "bot", role: "assistant", text: "", parts }]
+  );
+
+  it("ready 成图与同 slotId 的失败槽并存 → 只留成图", () => {
+    const messages = floor([
+      { type: "image", slotId: "s1", status: "ready", url: "/a.png" },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[prompt_only] 试跑" },
+    ]);
+    const next = dedupeSlotParts(messages);
+    expect(next[0].parts).toEqual([
+      { type: "image", slotId: "s1", status: "ready", url: "/a.png" },
+    ]);
+  });
+
+  it("重复失败槽合并成一条并保留 retryArgs（编辑提示词/重新生成不再失效）", () => {
+    const messages = floor([
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image",
+        error: "[x] 旧", retryArgs: { prompt: "P" } },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[x] 重复" },
+    ]);
+    const next = dedupeSlotParts(messages);
+    expect(next[0].parts).toHaveLength(1);
+    expect(next[0].parts![0]).toMatchObject({ retryArgs: { prompt: "P" }, error: "[x] 旧" });
+  });
+
+  it("没有重复槽时返回原数组（加载路径不制造无谓快照保存）", () => {
+    const messages = floor([{ type: "media-slot", slotId: "s1", status: "failed", kind: "image" }]);
+    expect(dedupeSlotParts(messages)).toBe(messages);
+  });
+
+  it("pruneUnsubmittedMediaSlots 顺带清掉已有重复槽", () => {
+    const messages = floor([
+      { type: "image", slotId: "s1", status: "ready", url: "/a.png" },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[x]" },
+    ]);
+    const result = pruneUnsubmittedMediaSlots(messages);
+    expect(result.messages[0].parts).toHaveLength(1);
   });
 });
 
@@ -942,5 +1036,79 @@ describe("reduceChatStreamEvent · error 事件（2026-10-23 断流留痕）", (
       message: "连接中断：与后端的流式连接已断开",
     } as ChatStreamEvent);
     expect(messages[0].text).toBe("正文前半\n\n⚠ 连接中断：与后端的流式连接已断开");
+  });
+});
+
+describe("upsertMessages 快照合并不得回退槽位终态（第 137 刀 (E)：恢复快照晚到）", () => {
+  // 真机 2026-11-21 12:01 实锤（堕胎魔戒 SAVE04 试跑全链，17 槽）：
+  //   12:01:02.033 客户端 failSlot(-13) → 本地 failed；12:01:02.079 快照保存 client=13:failed；
+  //   12:01:02.201 failSlot(-14)；12:01:02.293/02.412 failSlot(-15/-16)。
+  //   turn.completed(12:01:01.961) 后 onDone → startAgentRecovery 的 GET 快照在标记落地前取、
+  //   响应在标记之后到（浏览器 6 连接上限下排队数百 ms）⇒ upsertMessages 用旧 parts 整条替换，
+  //   把 -13/-14 打回 pending；-15/-16 的标记在合并之后才到故幸存。
+  //   12:01:03.065 最终保存 client=13:pending 14:pending，而同一时刻 server=17 槽全 failed。
+  // 纪律：槽位状态单调不退——本地已落定的终态（failed/ready）不能被旧快照的 pending 覆盖。
+  const floor = (parts: NonNullable<ChatMessage["parts"]>): ChatMessage[] => (
+    [{ id: "bot", role: "assistant", text: "正文", parts }]
+  );
+
+  it("旧快照把本地已 failed 的槽写成 pending → 保持 failed 并保留重试快照", () => {
+    const local = floor([
+      { type: "text", text: "正文" },
+      { type: "media-slot", slotId: "s13", status: "failed", kind: "image",
+        error: "[prompt_only] 试跑", retryArgs: { prompt: "P13" } },
+      { type: "media-slot", slotId: "s14", status: "failed", kind: "video",
+        error: "[prompt_only] 试跑", retryArgs: { prompt: "P14" } },
+    ]);
+    const staleSnapshot = floor([
+      { type: "text", text: "正文" },
+      { type: "media-slot", slotId: "s13", status: "pending", kind: "image" },
+      { type: "media-slot", slotId: "s14", status: "pending", kind: "video" },
+    ]);
+    const next = upsertMessages(local, staleSnapshot);
+    const parts = next[0].parts!;
+    expect(parts[1].status).toBe("failed");
+    expect(parts[1].error).toBe("[prompt_only] 试跑");
+    expect((parts[1] as { retryArgs?: unknown }).retryArgs).toEqual({ prompt: "P13" });
+    expect(parts[2].status).toBe("failed");
+    expect((parts[2] as { retryArgs?: unknown }).retryArgs).toEqual({ prompt: "P14" });
+  });
+
+  it("旧快照缺的客户端槽不得被并掉（15 槽只剩 13 的同族：只增不删）", () => {
+    const local = floor([
+      { type: "text", text: "正文" },
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image" },
+      { type: "media-slot", slotId: "s2", status: "failed", kind: "image" },
+      { type: "media-slot", slotId: "s3", status: "pending", kind: "video" },
+    ]);
+    const staleSnapshot = floor([
+      { type: "text", text: "正文" },
+      { type: "media-slot", slotId: "s1", status: "pending", kind: "image" },
+    ]);
+    const next = upsertMessages(local, staleSnapshot);
+    expect(next[0].parts!.map((part) => part.slotId).filter(Boolean)).toEqual(["s1", "s2", "s3"]);
+  });
+
+  it("快照的终态仍可推进本地：pending→failed、failed→ready 都生效", () => {
+    const local = floor([
+      { type: "media-slot", slotId: "s1", status: "pending", kind: "image" },
+      { type: "media-slot", slotId: "s2", status: "failed", kind: "image",
+        error: "[upload] 旧错误", retryArgs: { prompt: "P2" } },
+    ]);
+    const snapshot = floor([
+      { type: "media-slot", slotId: "s1", status: "failed", kind: "image", error: "[prompt_only] 试跑" },
+      { type: "image", slotId: "s2", status: "ready", url: "/api/x.png" },
+    ]);
+    const next = upsertMessages(local, snapshot);
+    const parts = next[0].parts!;
+    expect(parts[0]).toMatchObject({ slotId: "s1", status: "failed", error: "[prompt_only] 试跑" });
+    expect(parts[1]).toMatchObject({ slotId: "s2", status: "ready", url: "/api/x.png" });
+  });
+
+  it("快照没有 parts（图片/视频事件式消息）时本地 parts 原样保留", () => {
+    const local = floor([{ type: "media-slot", slotId: "s1", status: "failed", kind: "image" }]);
+    const next = upsertMessages(local, [{ id: "bot", role: "assistant", text: "收尾正文" }]);
+    expect(next[0].parts).toBe(local[0].parts);
+    expect(next[0].text).toBe("收尾正文");
   });
 });

@@ -9,10 +9,11 @@ agent_agency 门面直调会被绕过，故 writeback 侧已改为模块属性�
 from __future__ import annotations
 
 from app.services.agent_contracts import CtxLike
+from app.services.output_lang import output_lang_from_state
 import logging
 from typing import Any
 
-from app.services import llm as _llm, prompt_clean, run_trace
+from app.services import character_state_card, llm as _llm, prompt_clean, run_trace
 from app.services.agency_illustration_actors import (
     _anchor_batch_count,
     _filter_illustration_appearance,
@@ -112,6 +113,35 @@ def _video_caps_for(ctx: CtxLike) -> dict | None:
     if not isinstance(record, dict):
         return None
     return template_store.video_template_caps(record)
+
+
+# 生成输出语言（2026-11-29）：非 zh 时提取产物的视觉描述改用目标语言。
+# 指令语言保持中文（system 本身是中文模板），只覆盖「用简洁英文视觉描述」那一句。
+_OUTPUT_LANG_LABELS = {"en": "English", "ja": "日语（日本語）", "ko": "韩语（한국어）"}
+
+
+def _output_lang(ctx: CtxLike) -> str:
+    """wire/ctx 的 output_lang 优先；无 ctx 值回退 user_state（zh 恒等改前行为）。"""
+    raw = str(ctx.get("output_lang") or "").strip().lower()
+    return raw if raw in ("zh", "en", "ja", "ko") else output_lang_from_state()
+
+
+def _video_output_lang_rule(ctx: CtxLike) -> str:
+    """提取合同的语言条款：zh ⇒ 空串（system 逐字节等于旧文案）。
+
+    非 zh：desc/scene/subject_scene/sfx 的视觉描述改用目标语言（覆盖上文「用简洁
+    英文视觉描述」类指令）；lines 引语与 narrative 摘录永远剧情原文（引语逐字命中
+    机制依赖），不翻译。
+    """
+    lang = _output_lang(ctx)
+    if lang == "zh":
+        return ""
+    label = _OUTPUT_LANG_LABELS.get(lang, "English")
+    return (
+        "【最高优先级·输出语言】本次生成面向 {label} 用户：action_sequence[].desc 与 scene、"
+        "subject_scene、sfx 的视觉描述一律改用 {label} 书写（此条覆盖上文所有"
+        "「用简洁英文视觉描述」类指令）；lines 台词引语保持剧情原文，不翻译。" + chr(10)
+    ).format(label=label)
 
 
 def _extract_video_action_plan(
@@ -344,6 +374,7 @@ def _extract_video_action_plan(
         "用简洁英文描述，不写『环境声』这类抽象词。\n"
         "   - music/sync：各一句话即可。\n"
         + duration_rule
+        + _video_output_lang_rule(ctx)
         + ("5. 只输出 JSON，不要解释。" if climax_mode else "4. 只输出 JSON，不要解释。")
     )
     # 生图链同款：把当前防拦截预设组装进 system（含「不得拒答」任务框定）。
@@ -483,6 +514,8 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
                            pool: dict, *, prompt_override: str, motion: int,
                            user_text: str, anchor_override: str = "",
                            subjects_override: list | None = None,
+                           pose_facts_override: dict | None = None,
+                           image_facts_override: list | None = None,
                            expand_to_scene: bool = True) -> dict:
     """comfy 路径②：提示词落定 + 锚点定位 + 高潮重定向 + 终选角色与外貌。
 
@@ -494,6 +527,7 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     默认空串 ⇒ 走**原有**判据档 / 词表档 / 计划档，逐字节不变（零回归锁）。
     """
     from app.services import image_prompt_extract, scene_illustration
+    from app.services import pose_facts as _pose_facts
 
     visible_story = sig["visible_story"]
     present = sig["present"]
@@ -522,15 +556,6 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
 
     request_prompt = prompt_override.strip()
     prompt_source = "extracted"
-    if sig["at_climax"] and not request_prompt:
-        request_prompt = scene_illustration.build_scene_request(
-            paragraph=encounter_narrative if character_encounter else visible_story,
-            appearance=request_appearance,
-            wardrobe=sig["wardrobe"],
-            locale=sig["locale"],
-            actors=request_actors,
-        ).prompt
-        prompt_source = "fallback"
     fallback_anchor = ""
     # A′（2026-09-18 拍板）：本帧主体名集合，随锚点档一起决定取材是否扩窗。
     # 只有「缺块 + 判据/词表」这条支路会填；有计划那条支路保持旧行为（§7.3 第 4 条）。
@@ -540,6 +565,13 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     # 故另起一份只装判据结论的副本，随 scene_spec 下传，供多人契约按**画面主体数**判
     # （用户口径：不按角色表人数、也不按在场人数）。
     frame_subjects: list[str] = []
+    # 第 149 刀：本帧姿势方位事实（单一属主 `pose_facts`）。只有「判据档锚点 / 多批指定
+    # 锚点」带得来；计划档与词表档恒 `{}` ⇒ 下游逐字节旧行为（零回归锁）。
+    pose_facts_value: dict = {}
+    # 第 150 刀（审计 §48）：判据直出的**英文可见事实**。此前只有全局分镜消费
+    # （`build_shot_requests` 自己写 scene_spec），高潮点单图算出来却丢掉 ⇒ 两链内容
+    # 主路径不同。现在统一随 target 下传，由 `_wb_comfy_scene_spec` 单点写入。
+    image_facts_value: list[str] = []
     # 第 50 刀（2026-09-22 用户口径「主人公**不是被剔除，而是等效镜头**」）：判据**未经收敛**的
     # 原始主体名。锚点句点名收敛**只看字面名字**，而锚点句常用**代词**指代真正的主体（"她…"）、
     # 用**名字**指代镜头（被看向/被亲吻的主人公）⇒ 收敛会把「镜头」误当成本帧唯一主体。
@@ -557,13 +589,22 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     # 2026-10-31：锚点是否出自「判据档 / 词表档」这条**无计划**支路。是 ⇒ 仲裁机不再
     # 认时间跳转那道闸（`resolve_illustration_anchor` 的 `respect_scene_boundary`）。
     anchor_from_local_judge = False
-    if anchor_override and not character_encounter and not plan:
+    # 🔴 T178 修（2026-11-27）：**去掉 `and not plan`**。原条件只让「多批派发」在
+    # **没有整轮计划**时才认 `anchor_override`；而全局分镜模式恒有 `plan`（主模型同轮给的
+    # illustration 块非空）⇒ 每镜显式下传的锚点全部被丢弃，落到 `plan["anchor"]`（整轮一个）
+    # 或 `fallback_anchor`（整段正文）⇒ **21 镜共用同一个锚点**（真机实测：每镜入画块都是
+    # 同一段 132 字）。`anchor_override` 与 `plan` 本来就不互斥：前者是「这一镜画哪里」，
+    # 后者提供风格/外貌/动作等**整轮**事实，两者应各司其职。
+    if anchor_override and not character_encounter:
         # 第 57 刀 · 多批派发（2026-09-24）：锚点由调用方指定 —— 判据已在本轮主路径跑过一次，
         # **不再重复调用判据 LLM**（否则 N 张图会多花 N-1 次判据调用）。
         # 主体名沿用该锚点自己的 `subjects`，走与判据档**同一条**过滤链（口径不分叉）。
         # ⚠ 仲裁策略见分支末尾的 B′ 说明（定位成功即不过仲裁）。
         fallback_anchor = anchor_override
         judge_subjects = _frame_subject_names(subjects_override)
+        # 第 149 刀：多批帧的姿势事实随锚点一起下来（判定已在主路径跑过，不重复调 LLM）。
+        pose_facts_value = _pose_facts.normalize(pose_facts_override)
+        image_facts_value = scene_illustration._normalize_image_facts(image_facts_override)
         _vp_anchor = scene_illustration.frame_viewpoint_detail(
             fallback_anchor, known=known,
             override=str(ctx.get("illustration_viewpoint") or ""),
@@ -605,6 +646,10 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
             # 只认字面名字（见 filter_anchor_subjects 第 ③ 步），会因「代词指主体、名字指
             # 镜头」而收敛错；故留一份未收敛的原件，供后文「收敛失败回退」。仅判据档会填。
             judge_subjects = _frame_subject_names(intent_detail.get("subjects"))
+            # 第 149 刀：判据直出的姿势方位事实（承重/朝向/双手在哪）——本帧唯一事实源。
+            pose_facts_value = _pose_facts.normalize(intent_detail.get("pose_facts"))
+            # 第 150 刀（审计 §48）：判据英文可见事实也在高潮点单图落地（此前只在 shots 消费）。
+            image_facts_value = list(intent_detail.get("image_facts") or [])
             # 第 51 刀（人称单一真源，修 D1）：`viewpoint` 由上游唯一接缝算好传入
             # （已含手选 override 优先），`narrator` 取三段读取结果；filter_anchor_subjects
             # 不再内部自判人称。
@@ -631,7 +676,15 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     # 分镜按锚点段落取材：给 subjects 会让摘录回扫到该角色首次出现的场景起点，
     # 后续镜全撞到第一段；高潮点仍保留 subjects 的场景扩窗。
     excerpt_subjects = list(anchor_subjects) if expand_to_scene else None
-    if plan or fallback_anchor_needs_arbitration:
+    # 🔴 T178 修（2026-11-27）：`anchor_override` 已显式指定**且能在正文定位**时，不得再仲裁。
+    # 原条件 `if plan or fallback_anchor_needs_arbitration:` 在分镜模式（plan 恒非空）里
+    # **无条件**走仲裁，哪怕上一段刚算出 `fallback_anchor_needs_arbitration=False`。
+    # 而仲裁的对照物是 `fallback_illustration_anchor(clean)`——**整段正文**里词表选出的
+    # 最优段，对每一镜都是同一个 ⇒ 21 镜里 18 镜的低分锚点被统一收敛到那一段
+    # （真机实测：offset 全为 2207、锚点全是同一段 132 字）。
+    # 判据已经替这一镜挑好了落点，仲裁只应处理「调用方没指定」或「指定了但定位不到」。
+    anchor_override_locked = bool(anchor_override) and not fallback_anchor_needs_arbitration
+    if (plan or fallback_anchor_needs_arbitration) and not anchor_override_locked:
         requested_anchor = scene_illustration.resolve_illustration_anchor(
             clean, requested_anchor,
             respect_scene_boundary=not anchor_from_local_judge,
@@ -663,6 +716,19 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
                 expand_context=expand_to_scene,
             )
         )
+    # 第 150 刀（审计 §48）：缺块兜底的 draft 必须取**本帧叙事摘录**，不能拿 `visible_story`
+    # 全文——`build_scene_request` 会把整段原样拼进去 ⇒ 全篇动作污染本帧的模型输入与取景
+    # 判定（全局分镜尤其明显：每镜 draft 都变成整篇）。`scene_narrative` 就是本帧取材窗口，
+    # 与后面 Profile 的叙事真源同源；计划重定向分支已写好 corrected 稿，不覆盖。
+    if sig["at_climax"] and not request_prompt:
+        request_prompt = scene_illustration.build_scene_request(
+            paragraph=scene_narrative,
+            appearance=request_appearance,
+            wardrobe=sig["wardrobe"],
+            locale=sig["locale"],
+            actors=request_actors,
+        ).prompt
+        prompt_source = "fallback"
     final_actors = _resolve_illustration_request_actors(
         known,
         planned=actor_values if plan else [],
@@ -736,6 +802,17 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     )
     # 第 36 刀：表格只读一次、两处复用（① 与条目融合 ② 确定性来源诊断）。
     tables_for_facts = _repo_tables_for_facts(ctx, repo_id)
+    # 第 143 刀（2026-11-22 用户定案「外貌基础取条目，服装状态取剧情和表格」）：
+    # 条目【外貌】段兜底补取 + 基础外貌权威裁决——正文轮视觉锚可能为空
+    # （query 未命中/预算被吃/时机），分镜组装时按 actor 补拉条目【外貌】段
+    # （实测「腓特烈」命中「腓特烈大帝」197 字符权威段），并剔除条目已覆盖
+    # actor 的表格「外貌特征」旧值（黑长发 vs 暗黄长发 10+ 次丢失根因）；
+    # 「穿着打扮」列照旧（服装状态=剧情+表格）。
+    request_appearance, tables_for_facts = scene_illustration.supplement_entry_base_appearance(
+        request_appearance, request_actors,
+        output_dir=str(ctx.get("output_dir") or ""), repo_id=repo_id,
+        tables=tables_for_facts,
+    )
     appearance_sources = scene_illustration.actor_appearance_sources(
         request_appearance, request_actors, tables_for_facts,
     )
@@ -770,6 +847,8 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
         "viewpoint_detail": viewpoint_detail,
         "narrator": protagonist_name,
         "narrator_source": protagonist_source,
+        "pose_facts": pose_facts_value,
+        "image_facts": image_facts_value,
     }
 
 def _wb_first_person_frame_filter(ctx: CtxLike, scene_spec: dict) -> dict:
@@ -792,11 +871,65 @@ def _wb_first_person_frame_filter(ctx: CtxLike, scene_spec: dict) -> dict:
         return {}
     scene_spec["appearance"] = verdict["appearance"]
     scene_spec["wardrobe"] = verdict["wardrobe"]
+    # 第 150 刀（审计 §48）：全局分镜的 `wardrobe_anchor` / `image_facts` 是筛分之后才写入
+    # 的全局专属事实源；不在这里同步改写，字段账本会把它们当 required 把下半身补回成稿。
+    if "wardrobe_anchor" in verdict:
+        scene_spec["wardrobe_anchor"] = verdict["wardrobe_anchor"]
+    # 场景锚点同样会进提示词；上半身帧若不剔掉它的下半身/身体句，字段账本会把
+    # 「臀部/大腿/丝袜」补回成稿（2026-11-23 用户实锤：场景锚点从槽2起全是同一段露骨动作）。
+    if "scene_anchor" in verdict:
+        scene_spec["scene_anchor"] = verdict["scene_anchor"]
+    if "image_facts" in verdict:
+        scene_spec["image_facts"] = verdict["image_facts"]
     run_trace.emit(
         ctx, "illustration.first_person_filter", status="applied",
         scope=verdict["scope"], removed=verdict["removed"],
     )
     return verdict
+
+
+def _narrator_limbs_for_spec(scene_spec: dict, image_prompt: str) -> list[str]:
+    """第一人称「叙事者局部肢体入画」事实的**唯一计算口**（第 84 刀口径）。
+
+    三路按序去重：① 本帧**成稿出图提示词**首行的 `lower frame edge` tag（真源——
+    视频契约就是逐字复现这一格）；② 本帧 `pose_facts` 里 owner=narrator 的手
+    （第 149 刀：结构化事实，与首帧姿态同源）；③ 图片侧 `_narrator_limb_facts`
+    （正文肢体句，兜底：那一帧正文全是台词＋心理时前两路抽不出事实）。
+
+    ⚠ 三条视频链（climax／firstlast／**全局分镜**）必须共用本函数：各写一份就会出现
+      「同一条口径两个属主」，而漏接的那条链只剩一句抽象 POV 声明、说不出
+      「哪只手·在画框哪一侧·属谁」⇒ 第一人称与第三人称的稿件结构上无从区分
+      （2026-11-13 用户实锤：全局模式镜5 牵手没表现，`build_shot_requests` 从不写本键）。
+    ⚠ 非第一人称／三路皆空 ⇒ 空表 ⇒ 调用方不写键 ⇒ 视频稿逐字节不变（零回归锁）。
+    """
+    if str(scene_spec.get("viewpoint") or "").strip() != "first_person":
+        return []
+    from app.services import image_prompt_profiles as _ipp, video_prompt as _vp
+    from app.services import pose_facts as _pose_facts
+
+    limbs = list(_vp.frame_limb_facts(str(image_prompt or "")))
+    for fact in _pose_facts.narrator_limb_facts(scene_spec.get("pose_facts")):
+        if fact not in limbs:
+            limbs.append(fact)
+    for fact in (_ipp._narrator_limb_facts(scene_spec) or []):
+        if fact not in limbs:
+            limbs.append(fact)
+    return limbs
+
+
+def _scene_facts_digest(facts: object) -> dict:
+    """本场空间事实的**紧凑摘要**（第 162 刀 · T4：只进 trace，不进提示词）。"""
+    if not isinstance(facts, dict) or not facts:
+        return {}
+    lighting = facts.get("lighting")
+    sources = lighting.get("sources") if isinstance(lighting, dict) else None
+    return {
+        "scene_key": str(facts.get("scene_key") or ""),
+        "landmarks": [str(item) for item in (facts.get("landmarks") or [])][:8],
+        "actors_present": [str(item) for item in (facts.get("actors_present") or [])][:8],
+        "lighting_sources": [str(item) for item in (sources or [])][:6],
+    }
+
 
 def _wb_comfy_scene_spec(ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict,
                          pool: dict, target: dict) -> dict:
@@ -805,6 +938,7 @@ def _wb_comfy_scene_spec(ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict
     逐字自 `_agency_writeback` 搬移。
     """
     from app.services import image_prompt_extract, scene_illustration
+    from app.services import pose_facts as _pose_facts
     from app.services.regex_engine import Placement
 
     character_encounter = sig["character_encounter"]
@@ -830,15 +964,29 @@ def _wb_comfy_scene_spec(ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict
             clean, scene_narrative,
         )
     )
+    # 第 120 刀：角色卡宏（{{user}}/{{char}}）在进提示词前解析成真实称呼——
+    # 原样保留会触发第 67 刀 `_json_residue_hits` 花括号闸 ⇒ 整稿判空
+    # （真机实锤：条目外貌「比 {{user}} 高出一个头」让 18/19 镜 image_prompt 全空）。
+    _macro_user = str(ctx.get("user_name") or "").strip()
+    _macro_char = next(
+        (str(name).strip() for name in (request_actors or []) if str(name).strip()), "")
+    request_appearance = prompt_clean.resolve_card_macros(
+        str(request_appearance or ""), user_name=_macro_user, char_name=_macro_char,
+    )
     scene_spec = {
         "narrative": image_prompt_extract.restore_jailbreak(scene_narrative),
         "protected_narrative": protected_narrative,
         "draft_prompt": profile_draft_prompt,
         "appearance": request_appearance,
-        "wardrobe": sig["wardrobe"],
+        "wardrobe": prompt_clean.resolve_card_macros(
+            str(sig["wardrobe"] or ""), user_name=_macro_user, char_name=_macro_char,
+        ),
         "locale": sig["locale"],
         "actors": request_actors,
         "rating": sig["image_rating"],
+        # 第 150 刀（审计 §48）：**全局分镜有意共用同一画幅**（同一轮视频模板/首尾帧需要
+        # 一致尺寸，逐镜换画幅会让视频尺寸与前端槽位漂移）。画幅由整场 scene_text 推断，
+        # 不按单镜构图另算；若产品要「一镜一画幅」，改这里并同步前端模板选择。
         "aspect_ratio": (
             "" if plan_retargeted else plan.get("aspect_ratio")
         ) or (
@@ -852,6 +1000,36 @@ def _wb_comfy_scene_spec(ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict
     }
     if ctx.get("appearance_source") in {"worldbook", "character_card"}:
         scene_spec["appearance_source"] = ctx.get("appearance_source")
+    # 第 150 刀（审计 §48）：判据直出的英文可见事实＝内容段事实主路径。统一从 target 写入
+    # ⇒ 高潮点单图与全局分镜同一入口（旧实现只有 shots 自己写，高潮点算出来却丢掉）。
+    image_facts = [
+        str(item).strip() for item in (target.get("image_facts") or [])
+        if str(item).strip()
+    ]
+    if image_facts:
+        scene_spec["image_facts"] = image_facts
+    # 第 149 刀：姿势方位事实＝本帧**唯一**手/承重/朝向事实源。仲裁掉正文里与事实矛盾的
+    # 分句（不改原文就进 prompt ⇒ 模型按叙事先验走），再补一句带方位的英文硬事实，
+    # narrative 与 protected 同源同步——图片编译与视频链各自只读这一个键。
+    pose = _pose_facts.normalize(target.get("pose_facts"))
+    if pose:
+        scene_spec["pose_facts"] = pose
+        pose_line = _pose_facts.hard_fact_sentence(pose)
+        for key in ("narrative", "protected_narrative"):
+            value = str(scene_spec.get(key) or "")
+            if not value:
+                continue
+            report: dict = {}
+            value = _pose_facts.arbitrate_text(value, pose, report)
+            if report.get("rewritten"):
+                run_trace.emit(
+                    ctx, "illustration.pose_arbitration", field=key,
+                    rewritten=report["rewritten"],
+                    reverted=bool(report.get("reverted")),
+                )
+            if pose_line and pose_line not in value:
+                value = f"{value}\n{pose_line}"
+            scene_spec[key] = value
     if target.get("appearance_sources"):
         # 第 36 刀：逐角色外观事实来源（entry/table/merged/none），确定性诊断量。
         scene_spec["appearance_sources"] = target["appearance_sources"]
@@ -917,6 +1095,9 @@ def _wb_comfy_scene_spec(ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict
         scene_spec["composition"] = plan["composition"]
     if not plan_retargeted and plan.get("action_sequence"):
         scene_spec["action_sequence"] = plan["action_sequence"]
+    # 第 167 刀（T9 shot 2 深挖）：判据 image_facts 常漏同段后文的状态事实
+    # （暴露/湿透/敞开/移位）；在进筛分/编译器前按通用维度补一条英文事实。
+    scene_illustration.backfill_state_facts(scene_spec)
     return scene_spec
 
 def _wb_comfy_profile(ctx: CtxLike, plan, scene_spec: dict, plan_retargeted: bool) -> dict:
@@ -985,6 +1166,7 @@ def _wb_comfy_profile(ctx: CtxLike, plan, scene_spec: dict, plan_retargeted: boo
         name for name in (scene_spec.get("actors") or [])
         if name and name not in str(scene_spec.get("appearance") or "")
     ]
+    _scene_digest = _scene_facts_digest(scene_spec.get("scene_facts"))
     run_trace.emit(
         ctx, "illustration.profile", profile=scene_spec["profile"],
         strategy=profile_strategy, inline_chars=len(inline_profile),
@@ -1004,6 +1186,10 @@ def _wb_comfy_profile(ctx: CtxLike, plan, scene_spec: dict, plan_retargeted: boo
         viewpoint_coverage_warning=image_prompt_profiles.viewpoint_coverage_warning(
             scene_spec["profile"], scene_spec,
         ),
+        # 第 162 刀（T4）：本场空间事实摘要（地标/光/在场角色集）。**只进 trace**——
+        # 证明「每帧都拿得到本场事实」这条管道通了，T5 才有真源可吃。
+        # 旧路径没有本键 ⇒ 摘要为空 ⇒ 不写该字段（events 形状不变）。
+        **({"scene_facts": _scene_digest} if _scene_digest else {}),
     )
     profile_negative = image_prompt_profiles.negative_prompt(
         scene_spec["profile"], scene_spec,
@@ -1102,21 +1288,11 @@ def _wb_frames_and_video(ctx: CtxLike, illustrate_req: dict, scene_spec: dict,
                 _merged_spec["motion"] = int(motion or 0)
             # 第 84 刀（2026-11-05）：第一人称下「叙事者局部肢体入画」的事实随视频链下发
             # ——① 的 POV 声明与 ② 的提取合同都只**消费**它，不在视频侧重推部位归属。
-            # 两路按序去重：① 本帧**成稿出图提示词**里的 `lower frame edge` tag（真源——
-            # 视频契约就是逐字复现这一格，图链写了什么就是什么）；② 图片侧
-            # `_narrator_limb_facts`（从正文抽的肢体句，兜底：真机那一帧正文全是台词＋心理，
-            # ② 抽不出任何事实，全靠 ① 才把「一只从画框下缘进来的手」带进 ①）。
-            # 非第一人称／两路皆空 ⇒ 不写本键 ⇒ 视频稿逐字节不变（零回归锁）。
-            if str(_merged_spec.get("viewpoint") or "").strip() == "first_person":
-                from app.services import image_prompt_profiles as _ipp
-                _limbs: list[str] = list(_vp_mod.frame_limb_facts(
-                    str(illustrate_req.get("prompt") or "")
-                ))
-                for _fact in (_ipp._narrator_limb_facts(_merged_spec) or []):
-                    if _fact not in _limbs:
-                        _limbs.append(_fact)
-                if _limbs:
-                    _merged_spec["narrator_limbs"] = _limbs
+            # 计算口＝`_narrator_limbs_for_spec`（全局分镜链共用，见该函数注释）。
+            _limbs = _narrator_limbs_for_spec(
+                _merged_spec, str(illustrate_req.get("prompt") or ""))
+            if _limbs:
+                _merged_spec["narrator_limbs"] = _limbs
             # V1.6/W3：视频模式先定（前端「首尾帧生成」选项推导，缺省 climax
             # 兼容旧预设）——提取协议按模式分支：climax 定格窗口无对白，
             # firstlast 从头到尾含全部对白。
@@ -1197,6 +1373,7 @@ def _wb_frames_and_video(ctx: CtxLike, illustrate_req: dict, scene_spec: dict,
                     pending_frame=True,
                     skeleton=_vsk,
                     caps=_vcaps,
+                    lang=_output_lang(ctx),
                 )
             else:
                 illustrate_req["video_request"] = _vp_mod.build_video_request(
@@ -1209,6 +1386,7 @@ def _wb_frames_and_video(ctx: CtxLike, illustrate_req: dict, scene_spec: dict,
                     # 否则模型拿到这段文字时以为自己是文生视频，首帧自己重新构图。
                     pending_frame=True,
                     skeleton=_vsk,
+                    lang=_output_lang(ctx),
                 )
             video_prompt_text = str(
                 (illustrate_req["video_request"].get("submit") or {}).get("prompt") or ""
@@ -1229,6 +1407,7 @@ def _wb_frames_and_video(ctx: CtxLike, illustrate_req: dict, scene_spec: dict,
                     pending_frame=True,
                     skeleton=_video_skeleton_for(ctx, "transition"),
                     caps=_vcaps,
+                    lang=_output_lang(ctx),
                 )
         except Exception as exc:
             _LOG.debug("agency_scene_comfy::_wb_frames_and_video 兜底异常: %s", exc)
@@ -1350,6 +1529,13 @@ def _wb_bridge_chain(ctx: CtxLike, pending: list[dict], primary_off: int,
         try:
             merged_spec = dict(item.get("scene_spec") or {})
             merged_spec.setdefault("motion", int(item.get("motion") or 0))
+            # 第 132 刀：段桥与 W3 转场同口径——叙事者肢体事实随 spec 下发。此前只有
+            # `_wb_frames_and_video` 的 `_merged_spec`（副本）写过本键，段桥走的是
+            # `scene_spec` 原件 ⇒ POV 桥段只有声明、没有归属主句。
+            limbs = _narrator_limbs_for_spec(
+                merged_spec, str(request.get("prompt") or ""))
+            if limbs:
+                merged_spec["narrator_limbs"] = limbs
             request["transition_video_request"] = _vp_mod.build_video_request(
                 mode="transition", spec=merged_spec,
                 video_config=request.get("video_config") or {},
@@ -1361,6 +1547,7 @@ def _wb_bridge_chain(ctx: CtxLike, pending: list[dict], primary_off: int,
                 # 并只声明视频模板真有的图片位（发现 1）。
                 pending_frame=True,
                 caps=_video_caps_for(ctx),
+                lang=_output_lang(ctx),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1429,10 +1616,20 @@ def _wb_comfy_extra_requests(ctx: CtxLike, repo_id: str, plan, clean: str, sig: 
         if not anchor or anchor in seen:
             continue
         seen.add(anchor)
+        # 第 149 刀：多批每一张的姿势事实随判据锚点下传（判定已在主路径跑过，不重复调 LLM）。
+        # ⚠ 只在事实非空时传该关键字：旧判据锚点没有本字段 ⇒ 调用形状与旧版逐字节一致
+        #   （既有测试替身/第三方实现的显式签名不会被新关键字打断，零回归）。
+        target_kwargs: dict = {}
+        if item.get("pose_facts"):
+            target_kwargs["pose_facts_override"] = item.get("pose_facts")
+        # 第 150 刀（审计 §48）：判据英文事实随锚点下传（同一条件式口径，旧锚点零回归）。
+        if item.get("image_facts"):
+            target_kwargs["image_facts_override"] = item.get("image_facts")
         target = _wb_comfy_scene_target(
             ctx, repo_id, plan, clean, sig, pool,
             prompt_override=prompt_override, motion=primary_motion, user_text=user_text,
             anchor_override=anchor, subjects_override=item.get("subjects"),
+            **target_kwargs,
         )
         final_anchor = str(target.get("requested_anchor") or "").strip()
         final_off = _para_off(final_anchor)
@@ -1491,8 +1688,12 @@ def _environment_scene_spec(scene_spec: dict, anchor: dict) -> dict:
     spec["appearance"] = ""
     spec["wardrobe"] = ""
     spec["actors"] = []
+    # 第 150 刀（审计 §48）：空镜只留空间/道具/光线——人物姿势、状态服装与遭遇事实
+    # 若随 `_wb_comfy_scene_spec` 一起带进来，Profile 会把它们画成人物特写。
     for key in ("subjects", "frame_subjects", "role_refs",
-                "appearance_sources", "subject_genders"):
+                "appearance_sources", "subject_genders",
+                "wardrobe_anchor", "pose_facts", "encounter",
+                "visual_facts", "action_sequence"):
         spec.pop(key, None)
     spec["establish"] = True
     framing = str(anchor.get("framing") or "").strip()
@@ -1503,6 +1704,55 @@ def _environment_scene_spec(scene_spec: dict, anchor: dict) -> dict:
     return spec
 
 
+def _slot_channel_warnings(ctx: CtxLike, channels: dict[str, str]) -> list[str]:
+    """关了 ComfyUI 槽却没有对应云端模型 ⇒ 明确告警。
+
+    ⛔ 不静默回落 ComfyUI：那是无视用户的显式选择。前端据通道提交云端，缺模型时
+    把槽判失败并给出可操作文案，比「悄悄用了另一条路」诚实。
+    """
+    warnings: list[str] = []
+    if channels.get("image_channel") == "cloud" and not (
+        str(ctx.get("gen_base") or "").strip() and str(ctx.get("gen_model") or "").strip()
+    ):
+        warnings.append("已关闭 ComfyUI 图片模板，但设置里没有可用的云端生图模型")
+    if channels.get("video_channel") == "cloud" and not (
+        str(ctx.get("vid_base") or "").strip() and str(ctx.get("vid_model") or "").strip()
+    ):
+        warnings.append("已关闭 ComfyUI 视频模板，但设置里没有可用的云端视频模型")
+    return warnings
+
+
+def _shot_audit_warnings(plan, anchors: list) -> list[str]:
+    """分镜体检的 **blocker** → `plan.warnings` 文案（第 159 刀 · T3）。
+
+    过去 `shot_audit` 只在审阅页跑：真实构建时 `HAND_OCCUPIED`（本帧手被占、下一拍要用手
+    ⇒ 动作承接必然断、提示词修不了）**没有任何人知道**。这里把 blocker 并进既有告警通道。
+
+    三条硬约束：
+      · **只合并 blocker**：warn/info（`FRAMING_TOO_WIDE`、`NO_POSE_FACTS` 等）留在审阅页，
+        否则告警会被噪音淹没（第 151 刀的教训：人一学会忽略 yellow，真 blocker 也没人看）；
+      · **不改选镜、不阻断提交**：`build_plan` 一行未动，warnings 的消费方只有 trace；
+      · **配对按位置**，数量不一致时宁可**跳过**也不许错位——给错帧报阻断比不报更糟。
+    """
+    from app.services import shot_audit
+
+    items = getattr(plan, "items", []) or []
+    if len(items) != len(anchors or []):
+        return [
+            f"分镜体检跳过：计划 {len(items)} 镜与锚点 {len(anchors or [])} 条数量不一致"
+            "（错配会给错帧报阻断）"
+        ]
+    warnings: list[str] = []
+    for report in shot_audit.audit_plan_items(plan, anchors)["shots"]:
+        for issue in report["issues"]:
+            if issue["severity"] != "blocker":
+                continue
+            warnings.append(
+                f"第 {report['index']} 镜体检 blocker（{issue['code']}）：{issue['detail']}"
+            )
+    return warnings
+
+
 def build_shot_requests(
     ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict, pool: dict,
     *, primary_motion: int, user_text: str,
@@ -1510,20 +1760,41 @@ def build_shot_requests(
     """全局模式分镜序列：每个保留锚点编译一条出图请求 + 该锚点的镜头视频请求。
 
     镜头归属采用**出发锚点**语义：
-    - cut / move_single：本锚点出图后挂本镜视频（`video_request`）；
-    - move：本锚点 → 下一锚点的双图运镜，挂在**下一锚点**的请求上
-      （`transition_video_request` + `incoming_shot_index`），复用前端
-      `bridge_prev_slot` 有界等待。
+    - cut / move / move_single：本锚点出图后挂本镜单图视频（`video_request`）；
+    - move 仍消费下一锚点前的正文并保留运镜语义，但不再产出尾帧或跨镜视频请求。
     返回按**正文序**排列的请求列表；第一条作为主请求，其余进 `extra_requests`。
     """
     from app.services import scene_illustration, shot_plan, video_prompt as _vp_mod
+    from app.services import pose_facts as _pose_facts
 
     anchors = list(ctx.get("illustration_anchor_intents") or [])
+    if not anchors and str(sig.get("visible_story") or "").strip():
+        # 生产 shots 分支在 `_wb_comfy_scene_target`（判据唯一生产调用点）之前就 return，
+        # 不自己取一次锚点就恒空 ⇒ 全局模式永不出镜。不套单图那三个启发式闸：与全文覆盖正交。
+        _illustration_anchor_intent(ctx, clean, sig)
+        anchors = list(ctx.get("illustration_anchor_intents") or [])
     if not anchors:
         return []
     main_actors = [str(name).strip() for name in (pool.get("known") or []) if str(name).strip()]
+    # T177：判据的中性指代必须在这里就归一（**本函数所有下游消费点都从 `anchors` 取**：
+    # `shot_cast_names` 的 anchor_subjects、角色底图绑定、`subjects_override`、外貌条目查找）。
+    # 只在 `build_shot_plan` 内部归一，本层拿到的仍是标签 ⇒ characters 与角色绑定继续落空
+    # （真机实测：characters 5 镜仍是 `The primary adult character`）。幂等，内部再跑一次无害。
+    anchors = shot_plan.normalize_anchor_subjects(anchors, main_actors)
     # 覆盖式分镜：保证开场有 establish；判据漏了就从开场正文补一条（不另调 LLM）。
-    anchors = shot_plan.prepare_storyboard_anchors(anchors, clean, main_actors)
+    # 碎片镜头合并（2026-11-20 用户实锤「镜头拆分细碎」）：同场景相邻 cut 锚点并成
+    # 「一图多拍」——否则 51 镜 / 244s / 单镜中位 3s，成本全花在每镜一张图一支视频上。
+    # 阈值可由 ctx 覆盖（0=关闭）；测试用它锁「不合并」的旧接线语义。
+    merge_seconds = int(
+        ctx.get("shot_fragment_merge_seconds", shot_plan.MAIN_SHOT_MAX_SECONDS) or 0
+    )
+    # 第 167 刀（C 三级定位）：定位失败/幽灵重复锚点在这里就被丢槽并记警告；
+    # 第二次 build_shot_plan 内部再跑 prepare 时已干净（幂等），故这里接住首轮警告。
+    anchor_warnings: list[str] = []
+    anchors = shot_plan.prepare_storyboard_anchors(
+        anchors, clean, main_actors, max_shot_seconds=merge_seconds,
+        warnings=anchor_warnings,
+    )
     sequence_id = f"shotseq-{repo_id}-{ctx.get('turn_id') or ctx.get('turn') or ''}"
     total_s = int(ctx.get("video_duration_hint") or 0)
     caps = _video_caps_for(ctx)
@@ -1538,28 +1809,138 @@ def build_shot_requests(
         anchors, clean, sequence_id=f"{sequence_id}-pre",
         total_s=total_s, caps_duration=caps_duration, main_actors=main_actors,
         present=present,
+        # 合并只在上面 `prepare_storyboard_anchors` 做一次；这里再传会链式二次合并
+        # （把已经独立的相邻镜又吞掉，2026-11-20 堕落 51→39→36 实测）。
+        max_shot_seconds=0,
     )
+    reference_form_override = str(ctx.get("reference_form_override") or "")
+    disabled_slots = ctx.get("template_disabled_slots")
+    reference_form = scene_illustration.reference_form(reference_form_override, disabled_slots)
+    reference_form_source = scene_illustration.reference_form_source(reference_form_override)
+    video_channel = scene_illustration.shot_channels(disabled_slots).get("video_channel", "")
+    if reference_form == "cloud":
+        # 云端 API 按 images 数组收图；本地工作流的 reference_slots 不是它的上限。
+        caps = {**caps, "reference_slots": 99} if caps else caps
+    scene_refs: dict[str, dict] = {}
+    character_refs: dict[str, dict] = {}
+    reference_warnings: list[str] = []
+    if reference_form == "cloud":
+        from app.services import shot_references
+
+        kind, record, _missing = _resolve_prompt_template(ctx)
+        scene_refs, character_refs, reference_warnings = shot_references.prepare_shot_references(
+            ctx, repo_id, pre_plan, prompt_profile=kind,
+            prompt_overrides=_template_overrides(kind, record),
+        )
+    if reference_warnings:
+        pre_plan.warnings.extend(reference_warnings)
     focus_seconds = [item.image_time_s for item in pre_plan.items]
+    # 第 159 刀（T3）：体检 blocker 在**建完计划、进入逐镜编译前**算好，最后并进 `sp.warnings`
+    # （与既有的 move 降级/覆盖缺口共用同一条告警通道，不新增 trace 事件）。
+    # ⚠ pre_plan 与 anchors 同序同长（`prepare_storyboard_anchors` 幂等，已实测 11/11 逐项等值）。
+    shot_audit_warnings = _shot_audit_warnings(pre_plan, anchors)
+    # T171：本帧取材窗口与视频节拍窗口的**同一性自检**（同源同界）。窗口不符只告警，
+    # 不改秒数——秒数是判据/夹值的结果，改它等于另造一套时间轴。
+    frame_scope_warnings: list[str] = []
+    # T173：机位与视角矛盾的拒写记录（同一告警通道，不新增 trace 事件）。
+    camera_warnings: list[str] = []
 
     compiled: list[dict] = []
     for index, anchor in enumerate(anchors):
-        is_establish = scene_illustration.normalize_shot_type(anchor.get("shot_type")) == "establish"
+        _shot_diag: dict = {}
+        # subjects 为空即环境图片帧；锚点 shot_type 仍按原值传给视频与分镜。
+        environment_frame = (
+            scene_illustration.normalize_shot_type(anchor.get("shot_type")) == "establish"
+            or ("subjects" in anchor and not anchor.get("subjects"))
+        )
         target = _wb_comfy_scene_target(
             ctx, repo_id, plan, clean, sig, pool,
             prompt_override="", motion=primary_motion, user_text=user_text,
             anchor_override=str(anchor.get("anchor") or ""),
             subjects_override=anchor.get("subjects"),
+            pose_facts_override=anchor.get("pose_facts"),
+            # 第 150 刀（审计 §48）：判据直出的英文可见事实随锚点下传——
+            # 与高潮点单图共用同一个 scene_spec 写入口（`_wb_comfy_scene_spec`）。
+            image_facts_override=anchor.get("image_facts"),
             # 分镜每镜按自己的锚点段落取材；不能再回扫到场景起点（镜3 重合）。
             expand_to_scene=False,
         )
         final_anchor = str(target.get("requested_anchor") or anchor.get("anchor") or "").strip()
         scene_spec = _wb_comfy_scene_spec(ctx, repo_id, plan, clean, sig, pool, target)
-        _wb_first_person_frame_filter(ctx, scene_spec)
-        if is_establish:
+        # 第 162 刀（T4）：本场**结构化空间事实**（地标/光/在场角色集）的只读引用。
+        # 这是 T5（场景图 → 简易场景）的唯一前置管道：现在只把管道跑通，**不进提示词**
+        # （`_scene_for_facts` / `_scene_for_model` 会显式丢弃本键；`scene_anchor` 字符串
+        # 一字不动，卡片只是它的解析产物）。缺失/空 ⇒ 不写键（旧行为逐字节不变）。
+        scene_facts = (pre_plan.scene_cards or {}).get(str(anchor.get("scene_key") or ""))
+        if scene_facts:
+            scene_spec["scene_facts"] = scene_facts
+        # 图片锁在视频第 N 秒：那一拍的景别才是本帧的构图（锚点句的 framing 是整镜的）。
+        # 与 `shot_image_time_s` 共用 pre_plan 的夹值后结果，避免两处各算一遍漂移。
+        plan_item = pre_plan.items[index] if index < len(pre_plan.items) else None
+        beat = shot_plan.image_beat(plan_item) if plan_item is not None else None
+        # 只在「该拍与整镜核心景别不同」时才覆盖构图（同一景别的措辞细化不覆盖，
+        # 否则会把「两人交叠姿势」「人物占画面三分之二」这类姿态/占比词塞进构图槽）。
+        beat_framing = shot_plan.image_beat_framing(plan_item) if plan_item is not None else ""
+        # T171：取材窗口进数据层（图片与视频节拍同源同界的唯一计算口），并自检同一性。
+        if plan_item is not None:
+            frame_scope = shot_plan.frame_scope_for_item(plan_item)
+            scene_spec["frame_scope"] = frame_scope
+            frame_scope_warnings.extend(
+                shot_plan.frame_scope_alignment_errors(plan_item, frame_scope))
+        # T174-1（2026-11-25）：节拍落点观测——真机判读「第 0 拍是否在演上一镜」。
+        # ⚠ **只写 trace，不裁不改**：beats 是判据改写文本、不是原文引用，片段定位命中率
+        #   实测约 50%，据此删拍会丢内容（比"看得出问题"更坏）。根因在判据侧：beats 随
+        #   锚点列表一次性生成，判据看到的是整段而非本镜窗口 —— 代码无法可靠判定归属。
+        if plan_item is not None:
+            beat_scope = shot_plan.beat_scope_report(clean, plan_item)
+            source_scope = shot_plan.beat_source_report(clean, plan_item)
+            run_trace.emit(
+                ctx, "illustration.beat_scope", shot_index=index, beats=beat_scope,
+                source_scope=source_scope,
+            )
+        # 第 146 刀续（2026-11-22 用户定案「第三人称完美信息 → 第一人称筛分」）：
+        # 图片编译只拿到 scene_spec.viewpoint='first_person'，拿不到**这一拍的叙事者眼位** ⇒
+        # 模型只能自己猜机位（-13-2 成图变成第三人称侧视）。把该拍的 camera_position 原样下传，
+        # 由 Profile 的 POV 条款锁定「从这只眼睛看出去」，而不是另选一个好看的角度。
+        beat_camera = str((beat or {}).get("camera_position") or "").strip()
+        if beat_camera and not environment_frame:
+            # T173：机位 ⊆ 视角。第一人称下机位必须能由叙事者眼位推导；矛盾值**拒写**
+            # （宁缺勿猜——留空比写一个自相矛盾的机位好），并把原因并进告警通道。
+            camera_conflict = scene_illustration.first_person_camera_conflict(
+                beat_camera, str(scene_spec.get("viewpoint") or ""))
+            if camera_conflict:
+                camera_warnings.append(f"镜 {index}：{camera_conflict}")
+            else:
+                scene_spec["camera_position"] = beat_camera
+        # 姿势可用性：趴/跪/伏 + 臀呈现 ⇒ 双手必须留在臀部上（不得撑地/枕臂），
+        # 否则下一拍的掰开/进入接不上（2026-11-22 用户定案）。
+        # 第 149 刀：判据已给 pose_facts 时，姿势事实的属主就是它 —— 旧词表合同
+        # **不再叠加**（两套中文判据同时进 prompt 正是本次要消灭的「三个属主」）。
+        anchor_pose = _pose_facts.normalize(anchor.get("pose_facts"))
+        pose_contract = ""
+        if (not environment_frame and not anchor_pose
+                and str(sig.get("image_rating") or "").strip().lower() == "nsfw"):
+            pose_contract = shot_plan.presenting_pose_contract(
+                f"{anchor.get('anchor') or ''} {anchor.get('subject_motion') or ''}",
+            )
+        if environment_frame:
             scene_spec = _environment_scene_spec(scene_spec, anchor)
+            # T177：空镜的图片视角必须与视频同源，否则第一秒机位跳变。
+            # 作品级 `viewpoint` 恒为 first_person（人在场时的口径），但空镜里没有叙事者眼位，
+            # 图片却照样写 `first person view at eye level`，而视频按判据的 observer 走
+            # 「旁观机位·侧上方俯视」⇒ 视频第 1 段要「起帧对齐图片1」，等于从站立平视
+            # 硬跳俯瞰（真机镜 12 实测）。这里让空镜图片也认判据的视角标记：
+            # `observer` 对 `_viewpoint_clause` 不合法 ⇒ 返回空串 ⇒ 图片拿到**中性**口径，
+            # 不再强行声明第一人称。判据标 pov 时仍保持 first_person（两侧一致）。
+            _beat_vp = str(
+                ((beat or {}).get("viewpoint") if isinstance(beat, dict) else "") or ""
+            ).strip().lower()
+            if _beat_vp in ("observer", "third_person", "third-person", "第三人称", "旁观", "客观"):
+                scene_spec["viewpoint"] = "observer"
         else:
             # 景别/机位由判据的覆盖式分镜给出：图片构图与视频机位都以它为准。
-            framing = str(anchor.get("framing") or "").strip()
+            # 该拍有景别 ⇒ 以该拍为准（图片就在那一秒）；没有才回落锚点整镜景别。
+            framing = beat_framing or str(anchor.get("framing") or "").strip()
             camera_motion = str(anchor.get("camera_motion") or "").strip()
             if framing:
                 scene_spec["composition"] = framing
@@ -1569,6 +1950,8 @@ def build_shot_requests(
         # 两者都由 shot_plan 从正文/`[在场]` 派生，禁止在这里逐镜写死。
         # 2026-11-12：逐镜声明图片生成能力；前端按能力槽选模板（未配则回落文生图）。
         scene_spec["image_mode"] = str(scene_spec.get("image_mode") or "text2img")
+        # 第 119 刀：判据直出的**英文可见事实**由 `_wb_comfy_scene_spec` 统一写入
+        # （target["image_facts"]；第 150 刀起高潮点单图同一入口，不再在这里各写一份）。
         scene_anchor = str(anchor.get("scene_anchor") or "").strip()
         if scene_anchor:
             scene_spec["scene_anchor"] = scene_anchor
@@ -1578,6 +1961,11 @@ def build_shot_requests(
         )
         if wardrobe_anchor:
             scene_spec["wardrobe_anchor"] = wardrobe_anchor
+            # 第 111 刀（用户定案）：服装以当前状态为准，卡服装只作补充 ⇒ 状态在场时
+            # 剔除卡外貌里的服装分句，模型不再同时看到两套衣服（状态婚纱＋卡黑丝袜）。
+            scene_spec["appearance"] = character_state_card.strip_card_wardrobe_when_state_present(
+                str(scene_spec.get("appearance") or ""), wardrobe_anchor,
+            )
         if scene_anchor or wardrobe_anchor:
             run_trace.emit(
                 ctx, "illustration.shot_anchor", shot_index=index,
@@ -1594,9 +1982,38 @@ def build_shot_requests(
             focus_seconds[index] if index < len(focus_seconds)
             else shot_plan.image_position_for_anchor(anchor)[0]
         )
+        # 第 146 刀（2026-11-22 用户定案「追根溯源，不做单例特别优化」）：分镜 narrative
+        # 只摘锚点所在自然段，体位常写在**上一拍**（真机 -13-2：锚点段只有「她把额头
+        # 抵在木板上」，跪伏与「膝盖磕在木板上」在上一镜）。本帧落点块因此补一条
+        # 「承接上一拍」——只承接分镜计划已经判对的**体位**（`subject_motion` 优先，
+        # 缺则退回上一锚点句），动作不重画；首镜/上一镜是环境空镜 ⇒ 不带（零回归）。
+        carry_pose = ""
+        if index > 0 and not environment_frame:
+            previous = anchors[index - 1]
+            if scene_illustration.normalize_shot_type(previous.get("shot_type")) != "establish":
+                carry_pose = str(previous.get("subject_motion") or "").strip()
+                if not carry_pose:
+                    carry_pose = str(previous.get("anchor") or "").strip()
+                for prefix in ("起帧对齐图片1：", "起帧对齐图片1:"):
+                    if carry_pose.startswith(prefix):
+                        carry_pose = carry_pose[len(prefix):].strip()
+                        break
+                carry_pose = carry_pose[:120]
         scene_spec["narrative"] = shot_plan.with_frame_focus(
             str(scene_spec.get("narrative") or ""), final_anchor, focus_second,
+            carry=carry_pose, pose_contract=pose_contract,
         )
+        # 该拍的景别同步进图片输入：图片就在那一秒，构图必须与视频 ④ 同一拍一致
+        # （否则会出现「图片全身、视频第 N 秒已是手部特写」）。只补景别，不补运镜/
+        # 动作过程（图片是定格，`with_frame_focus` 已限定只取锚点这一句）。
+        # 环境镜走 `_environment_scene_spec`（构图＝环境），不吃人物拍景别。
+        beat_note = (
+            shot_plan.image_beat_note(beat, focus_second, framing=beat_framing,
+                                      lang=_output_lang(ctx))
+            if not environment_frame else ""
+        )
+        if beat_note:
+            scene_spec["narrative"] = f"{scene_spec['narrative']}\n{beat_note}"
 
         protected = str(scene_spec.get("protected_narrative") or "")
         if protected:
@@ -1604,17 +2021,119 @@ def build_shot_requests(
             # 它的「本帧落点」必须与 narrative 用同一个秒数；漏传 second 会写「首帧」，
             # 把第 N 秒的图又按首帧画（用户 2026-11-10 实锤的同一条问题）。
             scene_spec["protected_narrative"] = shot_plan.with_frame_focus(
-                protected, final_anchor, focus_second,
+                protected, final_anchor, focus_second, carry=carry_pose,
+                pose_contract=pose_contract,
             )
+            if beat_note:
+                scene_spec["protected_narrative"] = (
+                    f"{scene_spec['protected_narrative']}\n{beat_note}"
+                )
+        # 第 150 刀（2026-11-23 审计 §48）：第一人称筛分必须等**全部本镜事实**装配完再跑——
+        # `image_facts`/`scene_anchor`/`wardrobe_anchor` 与【本帧落点】【本拍画面】都在上面
+        # 才写入；提前跑会让字段账本把它们当 required 把下半身补回成稿（真机 -13-5
+        # `waist-up` 稿仍 `depicted with stockings`）。
+        # ⚠ 固定顺序：refresh_entry_appearance → 筛分 → 逐镜编写 → Profile 编译。
+        _shot_base = str(ctx.get("chat_base") or "")
+        from app.services import scene_illustration
+        _shot_local = scene_illustration.is_local_chat_base(_shot_base)
+        _shot_preset_dir = str(ctx.get("preset_dir") or "")
+        _shot_preset_name = str(ctx.get("preset_name") or "")
+        _shot_authoring = bool(
+            not _shot_local and _shot_preset_dir.strip() and _shot_preset_name.strip()
+            and ctx.get("chat_base") and ctx.get("chat_key") and ctx.get("chat_model")
+        )
+        if _shot_local and _shot_preset_dir.strip() and _shot_preset_name.strip() and index == 0:
+            # 2026-11-18：本机跳过逐镜 Profile-LLM（第 123 刀口径）必须可观测——
+            # 本机中转转发云端模型会被误判 ⇒ 云端静默净化。只报首镜，避免逐镜刷屏。
+            run_trace.emit(
+                ctx, "illustration.shot_profile_llm", shot_index=0, status="info",
+                note="本机端点跳过逐镜 Profile-LLM（第 123 刀口径）；若 chat_base 是本机"
+                     "中转转发云端模型，预设与逐镜编写都被跳过会导致云端静默净化",
+            )
+        if _shot_authoring:
+            try:
+                # 第 143 刀续（2026-11-22）：编译前**强制重取条目权威外貌**——重试链用
+                # 烤进 retryArgs 的旧 sceneSpec，其 appearance 可能是表格旧 digest
+                # （黑色长发），条目权威（暗黄色长发）从未进过编译 ⇒ 外貌丢失 10+ 次。
+                # 按 actor 现取条目【外貌】段重建 appearance（基础=条目权威；
+                # 服装状态=剧情+表格照旧）。取不到 ⇒ 不动（零回归）。
+                scene_illustration.refresh_entry_appearance(
+                    scene_spec,
+                    actors=[str(a).strip() for a in (scene_spec.get("actors") or [])],
+                    output_dir=str(ctx.get("output_dir") or ""),
+                    repo_id=repo_id,
+                )
+            except Exception as exc:  # noqa: BLE001 权威重取失败保留旧 appearance（不阻断）
+                run_trace.emit(
+                    ctx, "illustration.shot_profile_llm", shot_index=index,
+                    status="error", error=f"{type(exc).__name__}: {exc}"[:200],
+                    stage="refresh_appearance",
+                )
+        # 筛分必须在 refresh 之后（否则重取回的全套外貌又把下半身带回来）。
+        _wb_first_person_frame_filter(ctx, scene_spec)
+        # 第 123 刀（2026-11-15）：云端模型 ⇒ 逐镜 **Profile-LLM 编写内容段**——
+        # 走**所选模板**合同（`image_prompt_profiles.generate`：模板结构＋归一＋账本
+        # 补齐），防拦截预设随第 121 刀口径挂载（云端必需——无预设 ⇒ 静默净化）。
+        # 本机模型 / 预设缺失 ⇒ 不调用（确定性编译逐字节不变，零回归）。
+        # 失败 ⇒ 保留既有 draft 提示词（Profile 归一保证结构），只告警不阻断。
+        # 第 150 刀（审计 §48）：authored draft 必须**先于** `_wb_comfy_profile` 写入——
+        # 旧顺序是编译后才写 `draft_prompt` ⇒ 首图用的 `profile_prompt` 吃不到逐镜编写，
+        # 只有重试/重编译才生效（且每镜仍付两次 LLM）。
+        if _shot_authoring:
+            def _shot_llm(system: str, source: str) -> str:
+                return _llm.chat(
+                    ctx["chat_base"], ctx["chat_key"], ctx["chat_model"],
+                    system, source, temperature=0.2, timeout=180.0, **_proxy_kw(ctx),
+                    # 成本观测（第 150 刀审计）：逐镜编写此前不落 usage ⇒ 一轮
+                    # 13 镜 × 2 次 LLM 的成本无法归因。
+                    on_usage=lambda stats: run_trace.emit(
+                        ctx, "model.usage", agent="shot_profile",
+                        model=str(ctx.get("chat_model") or ""), usage=stats,
+                    ),
+                )
+
+            try:
+                from app.services import image_prompt_profiles
+                scene_spec = {**scene_spec, "output_lang": _output_lang(ctx)}
+                _authored = image_prompt_profiles.generate(
+                    str(scene_spec.get("profile") or "anima_tags"), scene_spec,
+                    _shot_llm, diagnostics=_shot_diag, allow_repair=False,
+                    preset_dir=_shot_preset_dir, preset_name=_shot_preset_name,
+                    user_name=str(ctx.get("user_name") or ""),
+                )
+                if str(_authored or "").strip():
+                    scene_spec["draft_prompt"] = _authored
+                    run_trace.emit(
+                        ctx, "illustration.shot_profile_llm", shot_index=index,
+                        status="ok", chars=len(_authored),
+                        preset_delivered=bool(_shot_diag.get("preset_delivered")),
+                        # 第 160 刀（T6）：`preset_delivered=false` 从 11-22 起一直挂着，
+                        # 但事件里没有原因字段 ⇒ 无法区分「没配预设／文件缺失／读取异常／
+                        # 报告字段缺口」。补两个字段（加字段、不新增事件，与第 126 刀加
+                        # `preset_delivered` 同性质）：失败原因 + 实际使用的预设名。
+                        preset_error=str(_shot_diag.get("preset_error") or "")[:200],
+                        preset_status=str(_shot_diag.get("preset_status") or ""),
+                        preset_name=_shot_preset_name,
+                    )
+            except Exception as exc:  # noqa: BLE001 逐镜编写失败保留既有 draft（零回归）
+                run_trace.emit(
+                    ctx, "illustration.shot_profile_llm", shot_index=index,
+                    status="error", error=f"{type(exc).__name__}: {exc}"[:200],
+                )
         scene_spec = _wb_comfy_profile(ctx, plan, scene_spec, target["plan_retargeted"])
         request = _wb_comfy_illustrate_env(
             ctx, plan, sig, target, scene_spec, motion=target["motion"])
         if not request:
             continue
         request["anchor"] = final_anchor
-        if is_establish:
+        if environment_frame:
             # 环境镜不选角色 LoRA/底图；前端 actor 列表必须为空。
             request["actors"] = []
+        # 与 climax/firstlast 同一个计算口：写进 scene_spec ⇒ 下面 `spec` 与 `move_spec`
+        # 的 dict 拷贝都带上，① 的 POV 归属主句与 ② 的提取合同才有事实可消费。
+        limbs = _narrator_limbs_for_spec(scene_spec, str(request.get("prompt") or ""))
+        if limbs:
+            scene_spec["narrator_limbs"] = limbs
         compiled.append({
             "request": request,
             "scene_spec": scene_spec,
@@ -1628,9 +2147,13 @@ def build_shot_requests(
             "sound_cue": str(anchor.get("sound_cue") or "").strip()[:40],
             "image_timing": str(anchor.get("image_timing") or "start").strip()[:8] or "start",
             "video_beats": anchor.get("video_beats") or [],
+            # 图片所在拍的景别（`image_beat` 选拍结果）：可观测「图片构图跟拍」是否生效。
+            # 环境镜走 `_environment_scene_spec`（构图＝环境）⇒ 不算生效，记空。
+            "image_beat_framing": "" if environment_frame else beat_framing,
             "original_index": anchor.get("original_index", index),
             "anchor": final_anchor,
             "scene_key": str(anchor.get("scene_key") or ""),
+            "image_diagnostics": dict(_shot_diag),
         })
     if not compiled:
         return []
@@ -1646,17 +2169,43 @@ def build_shot_requests(
         "image_timing": item["image_timing"],
         "video_beats": item["video_beats"],
         "original_index": item["original_index"],
+        "scene_key": item["scene_key"],
     } for item in compiled]
     sp = shot_plan.build_shot_plan(
         anchor_dicts, clean, sequence_id=sequence_id,
         total_s=total_s, caps_duration=caps_duration, main_actors=main_actors,
+        # 同上：合并已在 `prepare_storyboard_anchors` 落过一次。
+        max_shot_seconds=0,
     )
     requests = [item["request"] for item in compiled]
+    # 第 167 刀（C）：首轮 prepare 丢的槽（定位失败/幽灵重复）并进同一告警通道。
+    if anchor_warnings:
+        sp.warnings.extend(anchor_warnings)
+    # 第 159 刀（T3）：体检 blocker 并进既有 warnings（同一事件、同类文案，字段形状不变）。
+    if shot_audit_warnings:
+        sp.warnings.extend(shot_audit_warnings)
+    # T171：窗口与节拍不自洽（图片不在自己那一拍内）——同一告警通道。
+    if frame_scope_warnings:
+        sp.warnings.extend(dict.fromkeys(frame_scope_warnings))
+    if camera_warnings:
+        sp.warnings.extend(dict.fromkeys(camera_warnings))
+    # 槽级模板开关 → 逐镜提交通道（第 134 刀）。通道是**整轮**决定，逐镜同值。
+    # 全开 ⇒ channels 为空 ⇒ 不写键 ⇒ 旧前端/旧数据逐字节不变（零回归锁）。
+    slot_channels = scene_illustration.shot_channels(ctx.get("template_disabled_slots"))
+    channel_warning = "；".join(_slot_channel_warnings(ctx, slot_channels))
     for index, shot in enumerate(sp.items):
         if index >= len(compiled):
             break
         request = requests[index]
         request["video_mode"] = "shots"
+        for channel_key, channel_value in slot_channels.items():
+            request[channel_key] = channel_value
+        if index == 0 and slot_channels:
+            # 可见性：用户要能回答「这一轮到底走的 ComfyUI 还是云端」，别到成片阶段才猜。
+            run_trace.emit(
+                ctx, "illustration.slot_channel", shot_index=0,
+                channels=slot_channels, warning=channel_warning,
+            )
         request["shot_sequence_id"] = sp.sequence_id
         request["shot_index"] = shot.shot_index
         request["shot_total"] = sp.total_shots
@@ -1671,6 +2220,10 @@ def build_shot_requests(
         request["shot_image_timing"] = shot.image_timing
         # 图片对应的具体秒数（用户 2026-11-10：必须交代图片在本镜第几秒）。
         request["shot_image_time_s"] = shot.image_time_s
+        # 图片所在拍的景别（空＝该拍没写景别，构图回落锚点整镜 framing）。
+        request["shot_image_beat_framing"] = str(
+            compiled[index].get("image_beat_framing") or ""
+        )
         request["shot_locale"] = shot.locale
         # 同场景分组键：前端/审阅据此把后续镜与建立镜归到同一空间（参考图链的上游）。
         request["shot_scene_key"] = str(compiled[index].get("scene_key") or shot.scene_key)
@@ -1678,8 +2231,9 @@ def build_shot_requests(
         # 只要角色在**视频画面里出场**（主体/场景/锚点/帧主体点名）且配了底图，就按出场
         # 顺序作为图片2、图片3…；环境镜 actors 被清空但锚点点名了角色时也要绑定。
         actual_actors = [str(name) for name in (compiled[index].get("actors") or [])]
+        current_anchor = anchors[index]
         anchor_subjects = [
-            str(name).strip() for name in (anchor.get("subjects") or []) if str(name).strip()
+            str(name).strip() for name in (current_anchor.get("subjects") or []) if str(name).strip()
         ]
         known_actors = {str(name).strip() for name in main_actors if str(name).strip()}
         scene_spec_for_cast = compiled[index]["scene_spec"]
@@ -1691,21 +2245,122 @@ def build_shot_requests(
         # 段落，下一镜才出场的角色会被提前绑定成图片2）。名单顺序＝底图编号顺序。
         shot_characters = shot_plan.shot_cast_names(
             actual_actors, anchor_subjects, frame_subjects, main_actors,
-            anchor_text=str(anchor.get("anchor") or ""), beats=shot.video_beats,
+            anchor_text=str(current_anchor.get("anchor") or ""), beats=shot.video_beats,
         )
-        character_refs, missing_character_refs = shot_plan.bind_character_images(
-            shot_characters,
-            ctx.get("character_base_images")
-            if isinstance(ctx.get("character_base_images"), dict) else {},
+        # 视频参考恒为图片1=本镜分镜图、图片2+=出场角色身份底图；场景图与当前状态图只供图片阶段。
+        video_character_refs: list[dict]
+        missing_character_refs: list[str]
+        if reference_form == "local":
+            video_character_refs, missing_character_refs = [], []
+        else:
+            from pathlib import Path
+
+            raw_images = ctx.get("character_base_images")
+            configured_images = raw_images if isinstance(raw_images, dict) else {}
+            available_images = {
+                str(name): str(source)
+                for name, source in configured_images.items()
+                if str(source or "").strip() and Path(str(source)).is_file()
+            }
+            video_character_refs, missing_character_refs = shot_plan.bind_character_images(
+                shot_characters, available_images,
+            )
+        # T15（2026-11-24）：声明侧唯一判据——参考图**真的会**被前端提交吗？
+        # 只回答接线与否（不改 `reference_form` 本身）；原因随 trace 落盘，不许静默降级。
+        role_refs = [
+            str(ref.get("name") or "").strip()
+            for ref in video_character_refs if ref.get("has_base_image")
+        ]
+        refs_wired, refs_wired_reason = scene_illustration.reference_wiring(
+            reference_form,
+            video_mode="shots",
+            reference_slots=int((caps or {}).get("reference_slots") or 0),
+            role_refs=role_refs,
+            video_channel=video_channel,
         )
-        bound_names = {str(ref.get("name") or "") for ref in character_refs}
+        if index == 0:
+            # 可见性（用户 2026-11-20：「我怎么知道什么时候用的是 ComfyUI、什么时候是云端 key」）：
+            # 每轮第一条就报一次生效形态与来源，别让用户在成片阶段才猜出来。
+            # refs_wired=False 时必须带原因（回答「为什么这轮没有参考图」），不许只给布尔值。
+            run_trace.emit(
+                ctx, "illustration.reference_form", shot_index=0,
+                form=reference_form, source=reference_form_source,
+                override=reference_form_override or "auto",
+                refs_wired=refs_wired, refs_wired_reason=refs_wired_reason,
+                cast=len(shot_characters),
+            )
+        bound_names = {str(ref.get("name") or "") for ref in video_character_refs}
+        request["shot_reference_form"] = reference_form
+        # 来源：manual＝用户在「参考形态」里选的；auto＝按槽级通道判（全开＝纯 ComfyUI）。
+        request["shot_reference_form_source"] = reference_form_source
         request["shot_characters"] = shot_characters
         request["shot_prompt_actors"] = actual_actors
-        request["shot_character_refs"] = character_refs
+        request["shot_character_refs"] = video_character_refs
         request["shot_missing_character_refs"] = missing_character_refs
         request["shot_unbound_characters"] = [
             name for name in shot_characters if name not in bound_names
         ]
+        spec = dict(compiled[index]["scene_spec"])
+        scene_key = str(shot.scene_key or current_anchor.get("scene_key") or "")
+        scene_result = scene_refs.get(scene_key, {})
+        scene_material = {
+            "kind": "scene", "name": scene_key,
+            "status": str(scene_result.get("status") or "failed"),
+            "image_path": str(scene_result.get("image_path") or ""),
+        } if reference_form == "cloud" else {}
+        image_materials: list[dict] = []
+        if scene_material.get("image_path"):
+            image_materials.append({"kind": "scene", "name": scene_key,
+                                    "status": scene_material.get("status", "generated"),
+                                    "image_path": scene_material["image_path"]})
+        for name in shot_characters:
+            material = character_refs.get(f"{scene_key}:{name}", {})
+            if material.get("image_path"):
+                image_materials.append({"kind": "character", "name": name,
+                                        "status": material.get("status", "generated"),
+                                        "image_path": material["image_path"]})
+        material_failed = reference_form == "cloud" and (
+            not scene_material.get("image_path")
+            or any(not character_refs.get(f"{scene_key}:{name}", {}).get("image_path")
+                   for name in shot_characters)
+        )
+        image_mode = "text2img"
+        if reference_form == "cloud" and image_materials and not material_failed:
+            from app.services import shot_references
+
+            if shot_references.supports_img2img(ctx, repo_id):
+                image_mode = "img2img"
+            else:
+                sp.warnings.append(f"镜 {index} 图片模板不支持 img2img，参考物料不提交")
+        request["shot_scene_reference"] = scene_material
+        request["shot_image_references"] = image_materials
+        request["shot_character_references"] = [
+            material for material in image_materials if material["kind"] == "character"
+        ]
+        spec["image_mode"] = image_mode
+        compiled[index]["scene_spec"]["image_mode"] = image_mode
+        shot_diag = compiled[index].get("image_diagnostics") or {}
+        image_diagnostics = {
+            "strategy": str(shot_diag.get("strategy") or "unknown"),
+            "pov_found": list(shot_diag.get("pov_found") or []),
+            "cjk_chars": int(shot_diag.get("cjk_chars") or 0),
+            "appearance_framing_conflict": str(
+                shot_diag.get("appearance_framing_conflict") or ""),
+        }
+        run_trace.emit(
+            ctx, "illustration.reference_material", shot_index=index,
+            image_mode=image_mode, scene_key=scene_key, material_failed=material_failed,
+            materials=image_materials, image_diagnostics=image_diagnostics,
+            refs_wired=refs_wired, refs_wired_reason=refs_wired_reason,
+        )
+        if index == 0:
+            run_trace.emit(
+                ctx, "illustration.reference_material_summary", form=reference_form,
+                scene_refs={key: str(value.get("status") or "failed")
+                            for key, value in scene_refs.items()},
+                character_refs={key: str(value.get("status") or "failed")
+                                for key, value in character_refs.items()},
+            )
         # 动作归属守卫（2026-11-11 用户实锤）：`手腕被拽`/`手探出画面` 这类没有
         # 施动者或身体部位归属的拍，直接报给调用方；NSFW 器官/性状态必须点名。
         beat_text = "\n".join(
@@ -1725,11 +2380,11 @@ def build_shot_requests(
                 ctx, "illustration.shot_ownership",
                 shot_index=shot.shot_index, errors=ownership_errors,
             )
-        spec = dict(compiled[index]["scene_spec"])
-        # 视频角色参考图：图片1=本镜画面，图片2 起=角色底图（move 由 firstlast 分支从
-        # 图片3 起）。只传有底图的角色；缺底图的已由 shot_missing_character_refs 报出。
-        if character_refs:
-            spec["role_refs"] = [str(ref.get("name") or "") for ref in character_refs]
+        # 声明 ↔ 实图同源：只声明本镜确有底图、且视频模板能接收的角色参考。
+        if refs_wired:
+            spec["role_refs"] = role_refs
+            spec["role_ref_bindings"] = video_character_refs
+        request["scene_spec"] = spec
         spec["shot_duration_s"] = shot.duration_s
         spec["shot_framing"] = shot.framing
         spec["shot_camera_motion"] = shot.camera_motion
@@ -1740,9 +2395,16 @@ def build_shot_requests(
         # 每镜地点：判据给了就覆盖全局，避免「结尾卧房」带进剑场镜头（2026-11-10 用户实锤）。
         if shot.locale:
             spec["locale"] = shot.locale
-        # 关键帧内部时间轴（近景/硬切写在这里，不再单独出图）；move 的双图运镜不吃它。
-        if shot.video_beats and shot.shot_type != "move":
+        # 关键帧内部时间轴（近景/硬切写在这里，不再单独出图）；所有镜型都消费同一节拍。
+        if shot.video_beats:
             spec["shot_video_beats"] = shot.video_beats
+            # T179（2026-11-28）：video_action 覆盖/回退/疑似原文搬运的每镜观测。
+            # ⚠ 只统计，不判死、不改稿——suspect 是结构特征近似，供真机 A/B 对比。
+            run_trace.emit(
+                ctx, "illustration.video_action",
+                shot_index=shot.shot_index,
+                **_vp_mod.video_action_beat_report(shot.video_beats),
+            )
         if shot.shot_type == "establish":
             # 环境空镜：有机位运动 ⇒ 一条连续路径；纯固定 ⇒ 固定机位（主体只有环境/群演）。
             spec["shot_camera"] = shot.transition_desc
@@ -1750,55 +2412,46 @@ def build_shot_requests(
                 mode=("shot_establish_move" if shot.transition_desc else "shot_establish"),
                 spec=spec, video_config=request.get("video_config") or {},
                 pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
+                lang=_output_lang(ctx),
             )
         elif shot.shot_type == "cut":
             request["video_request"] = _vp_mod.build_video_request(
                 mode="shot_cut", spec=spec, video_config=request.get("video_config") or {},
                 pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
+                lang=_output_lang(ctx),
             )
-        elif shot.shot_type == "move_single":
+        elif shot.shot_type in ("move", "move_single"):
             spec["shot_camera"] = shot.transition_desc
+            spec["shot_narrative"] = str(current_anchor.get("anchor") or "")
+            if shot.shot_type == "move":
+                window = ""
+                if shot.start_offset is not None and shot.end_offset is not None:
+                    start = max(0, shot.start_offset - len(shot.start_anchor))
+                    window = clean[start:shot.end_offset].strip()
+                spec["shot_narrative"] = window or shot.transition_desc
             request["video_request"] = _vp_mod.build_video_request(
                 mode="shot_move_single", spec=spec,
                 video_config=request.get("video_config") or {},
                 pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
+                lang=_output_lang(ctx),
             )
-        elif shot.shot_type == "move":
-            if index + 1 >= len(requests):
-                continue
-            next_request = requests[index + 1]
-            move_spec = dict(compiled[index + 1]["scene_spec"])
-            move_spec["shot_duration_s"] = shot.duration_s
-            move_spec["shot_camera"] = shot.transition_desc
-            # 叙事窗口＝两锚点之间的正文：④ 每拍演**中间过渡内容**（动作/画面），
-            # 机位路径只在 ① 与每拍 camera 契约里写一次。⛔ 不能把 transition_desc
-            # 当 narrative 塞进 ④——那会让每一拍都重述一遍完整运镜路径，模型会把
-            # 「一条连续路径」读成逐拍重复走一遍（离线模拟 2026-11-09 实锤）。
-            window = ""
-            if shot.start_offset is not None and shot.end_offset is not None:
-                start = max(0, shot.start_offset - len(shot.start_anchor))
-                window = clean[start:shot.end_offset].strip()
-            move_spec["narrative"] = window or shot.transition_desc
-            move_spec.pop("floor_narrative", None)
-            next_request["transition_video_request"] = _vp_mod.build_video_request(
-                mode="shot_move", spec=move_spec,
-                video_config=next_request.get("video_config") or {},
-                first_frame_desc=shot.start_anchor,
-                last_frame_desc=shot.end_anchor,
-                pending_frame=True,
-                skeleton=_video_skeleton_for(ctx, "firstlast"), caps=caps,
-            )
-            next_request["incoming_shot_index"] = shot.shot_index
-            next_request["incoming_shot_type"] = "move"
     for warning in sp.warnings:
         run_trace.emit(ctx, "illustration.shot_plan", status="warning", warning=warning)
+    # 全文覆盖残余缺口（第 113 刀）：判据补段后仍未覆盖的段必须显式告警，不静默跳段。
+    coverage_gaps = ctx.get("illustration_coverage_gaps") or []
+    if coverage_gaps:
+        run_trace.emit(
+            ctx, "illustration.shot_plan", status="warning",
+            warning=f"全文覆盖缺口：段 {coverage_gaps} 未被任何关键帧覆盖",
+        )
     run_trace.emit(
         ctx, "illustration.shot_plan", status="ok",
         sequence_id=sp.sequence_id, total_shots=sp.total_shots,
         total_duration_s=sp.total_duration_s, warnings=sp.warnings,
         shots=[
-            {"index": item.shot_index, "type": item.shot_type,
-             "duration_s": item.duration_s, "anchor": item.start_anchor[:80]}
+            {"shot_index": item.shot_index, "shot_type": item.shot_type,
+             "framing": item.framing, "duration_s": item.duration_s,
+             "anchor": item.start_anchor[:80]}
             for item in sp.items
         ],
     )

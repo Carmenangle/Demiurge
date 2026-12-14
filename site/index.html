@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demiurge · 本地优先的多智能体叙事工作台</title>
+<meta name="description" content="Demiurge 把剧情对话、角色卡与世界书、RAG 记忆、自动插画/视频/音频、ComfyUI 工作流与画布创作放进一个只跑在本机的窗口。无账号、零遥测，数据不出门。">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2.6 21.4 12 12 21.4 2.6 12Z' fill='none' stroke='%235f7350' stroke-width='2' stroke-linejoin='round'/><circle cx='12' cy='12' r='2.6' fill='%235f7350'/></svg>">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Demiurge · 本地优先的多智能体叙事工作台">
+<meta property="og:description" content="剧情往下走，画面跟着长出来。剧情、记忆、多模态生成与 ComfyUI 工作流在同一个本地系统里协作。">
+<meta property="og:image" content="assets/ui-hero.jpg">
+<script>
+(function(){
+  var forced = /[?&]theme=(dark|light)/.exec(location.search);
+  try{
+    var t = forced ? forced[1] : localStorage.getItem('demiurge-theme');
+    if(!t) t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', t);
+  }catch(e){ document.documentElement.setAttribute('data-theme', forced ? forced[1] : 'light'); }
+})();
+</script>
+<style>
+:root{
+  --wrap: 1120px;
+  --bg:#f5efe0;
+  --bg-2:#fbf7eb;
+  --surface:#fffdf6;
+  --ink:#241f18;
+  --ink-2:#5f5748;
+  --ink-3:#8d8474;
+  --line:rgba(36,31,24,.14);
+  --line-2:rgba(36,31,24,.08);
+  --accent:#5f7350;
+  --accent-soft:rgba(95,115,80,.10);
+  --brass:#a97c3f;
+  --shadow:0 1px 2px rgba(36,31,24,.05), 0 12px 28px -18px rgba(36,31,24,.35);
+  --shadow-lg:0 1px 2px rgba(36,31,24,.06), 0 32px 60px -32px rgba(36,31,24,.45);
+  --r:14px;
+  --mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+}
+html[data-theme="dark"]{
+  --bg:#14150f;
+  --bg-2:#1a1b14;
+  --surface:#21221a;
+  --ink:#efe9dc;
+  --ink-2:#b8b0a0;
+  --ink-3:#8b8474;
+  --line:rgba(239,233,220,.17);
+  --line-2:rgba(239,233,220,.09);
+  --accent:#a9bd94;
+  --accent-soft:rgba(169,189,148,.12);
+  --brass:#d3a869;
+  --shadow:0 1px 2px rgba(0,0,0,.3), 0 14px 30px -20px rgba(0,0,0,.8);
+  --shadow-lg:0 1px 2px rgba(0,0,0,.35), 0 36px 70px -36px rgba(0,0,0,.9);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth; -webkit-text-size-adjust:100%}
+@media (prefers-reduced-motion: reduce){ html{scroll-behavior:auto} }
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font-family:var(--sans); font-size:16px; line-height:1.72;
+  -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+  transition:background .3s ease, color .3s ease;
+}
+img{max-width:100%; display:block}
+a{color:inherit; text-decoration:none}
+h1,h2,h3{letter-spacing:-.02em; line-height:1.2; margin:0; font-weight:700}
+p{margin:0}
+::selection{background:var(--accent-soft)}
+.wrap{width:100%; max-width:var(--wrap); margin:0 auto; padding-inline:24px}
+figure{margin:0}
+.skip{position:absolute; left:-9999px; top:0; background:var(--surface); padding:12px 18px; z-index:99}
+.skip:focus{left:12px; top:12px; outline:2px solid var(--accent)}
+
+/* ---------- nav ---------- */
+.nav{
+  position:sticky; top:0; z-index:50;
+  background:color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter:blur(14px) saturate(140%);
+  border-bottom:1px solid transparent; transition:border-color .2s ease, background .2s ease;
+}
+.nav.stuck{border-bottom-color:var(--line-2)}
+.nav-in{display:flex; align-items:center; gap:28px; height:64px}
+.brand{display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:-.01em; font-size:17px}
+.brand svg{width:20px; height:20px; flex:none; color:var(--accent)}
+.nav-links{display:flex; gap:4px; margin-left:8px}
+.nav-links a{
+  font-size:14px; color:var(--ink-2); padding:7px 11px; border-radius:8px;
+  transition:color .15s ease, background .15s ease;
+}
+.nav-links a:hover{color:var(--ink); background:var(--accent-soft)}
+.nav-links a.active{color:var(--ink); background:var(--accent-soft)}
+.nav-right{margin-left:auto; display:flex; align-items:center; gap:8px}
+.icon-btn{
+  width:34px; height:34px; display:grid; place-items:center; border-radius:9px;
+  border:1px solid var(--line); background:transparent; color:var(--ink-2);
+  cursor:pointer; transition:.15s ease;
+}
+.icon-btn:hover{color:var(--ink); border-color:var(--ink-3)}
+.icon-btn svg{width:16px; height:16px}
+html[data-theme="dark"] .icon-sun{display:none}
+html[data-theme="light"] .icon-moon{display:none}
+.btn{
+  display:inline-flex; align-items:center; justify-content:center; gap:8px;
+  height:40px; padding:0 18px; border-radius:10px; font-size:14px; font-weight:600;
+  border:1px solid transparent; cursor:pointer; transition:transform .15s ease, box-shadow .15s ease, background .15s ease, border-color .15s ease;
+  white-space:nowrap;
+}
+.btn-primary{background:var(--ink); color:var(--bg); box-shadow:var(--shadow)}
+.btn-primary:hover{transform:translateY(-1px); box-shadow:var(--shadow-lg)}
+.btn-ghost{border-color:var(--line); color:var(--ink)}
+.btn-ghost:hover{border-color:var(--ink-3); transform:translateY(-1px)}
+.btn-lg{height:46px; padding:0 22px; font-size:15px; border-radius:11px}
+.nav .btn{height:34px; padding:0 14px; font-size:13px}
+
+/* ---------- hero ---------- */
+.hero{padding-top:76px}
+.eyebrow{
+  display:inline-flex; align-items:center; gap:8px; font-size:12.5px; letter-spacing:.02em;
+  color:var(--ink-2); border:1px solid var(--line); background:var(--surface);
+  padding:5px 12px 5px 10px; border-radius:999px; margin-bottom:26px;
+}
+.eyebrow .pulse{width:6px; height:6px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
+.hero h1{font-size:clamp(34px,5.2vw,58px); max-width:17em}
+.hero h1 em{font-style:normal; color:var(--accent)}
+.lead{margin-top:22px; font-size:17px; color:var(--ink-2); max-width:46em; text-wrap:pretty}
+.cta{display:flex; gap:12px; margin-top:30px; flex-wrap:wrap}
+.meta{display:flex; gap:20px; margin:26px 0 0; padding:0; list-style:none; font-size:13px; color:var(--ink-3); flex-wrap:wrap}
+.meta li{display:flex; align-items:center; gap:7px}
+.meta li::before{content:""; width:4px; height:4px; border-radius:50%; background:var(--ink-3)}
+
+/* ---------- shot ---------- */
+.shot{margin-top:52px}
+.shot-frame{
+  border:1px solid var(--line); border-radius:16px; overflow:hidden;
+  background:var(--surface); box-shadow:var(--shadow-lg);
+}
+.shot-bar{
+  display:flex; align-items:center; gap:10px; padding:0 14px; height:34px;
+  border-bottom:1px solid var(--line-2); font-size:12px; color:var(--ink-3);
+  font-family:var(--mono); letter-spacing:.02em;
+}
+.shot-bar b{color:var(--ink-2); font-weight:500}
+.shot-bar span:last-child{margin-left:auto}
+.shot-frame img{width:100%; height:auto; display:block; background:#f6f0e0}
+.shot figcaption{
+  margin-top:14px; font-size:13px; color:var(--ink-3); display:flex; gap:14px; flex-wrap:wrap;
+}
+.shot figcaption b{color:var(--ink-2); font-weight:600}
+
+/* ---------- section ---------- */
+section{padding:88px 0 0; scroll-margin-top:80px}
+.sec-head{margin-bottom:34px; max-width:52em}
+.sec-tag{
+  display:block; font-family:var(--mono); font-size:11.5px; letter-spacing:.14em;
+  text-transform:uppercase; color:var(--accent); margin-bottom:12px;
+}
+.sec-head h2{font-size:clamp(24px,3vw,32px)}
+.sec-head p{margin-top:12px; color:var(--ink-2); font-size:15.5px; text-wrap:pretty}
+
+/* ---------- cards ---------- */
+.grid{display:grid; gap:16px}
+.grid-3{grid-template-columns:repeat(3,1fr)}
+.grid-2{grid-template-columns:repeat(2,1fr)}
+.card{
+  padding:22px 22px 24px; border:1px solid var(--line); border-radius:var(--r);
+  background:var(--surface); transition:border-color .18s ease, transform .18s ease, box-shadow .18s ease;
+}
+.card:hover{border-color:var(--ink-3); transform:translateY(-2px); box-shadow:var(--shadow)}
+.card h3{font-size:16.5px; margin-bottom:9px; display:flex; align-items:center; gap:9px}
+.card h3 .n{
+  font-family:var(--mono); font-size:11px; color:var(--accent); border:1px solid var(--line);
+  border-radius:6px; padding:1px 6px; font-weight:500;
+}
+.card p{font-size:14.2px; color:var(--ink-2); line-height:1.7}
+.card code, .inline-code{
+  font-family:var(--mono); font-size:.88em; background:var(--accent-soft);
+  padding:1px 5px; border-radius:5px; color:var(--ink);
+}
+
+/* ---------- pipeline ---------- */
+.pipe{display:grid; gap:0; border-top:1px solid var(--line)}
+.step{
+  display:grid; grid-template-columns:64px 200px 1fr; gap:20px; align-items:start;
+  padding:20px 0; border-bottom:1px solid var(--line-2);
+}
+.step-n{font-family:var(--mono); font-size:12px; color:var(--ink-3); padding-top:3px; letter-spacing:.05em}
+.step-t{font-weight:650; font-size:15.5px}
+.step-t small{display:block; font-weight:400; font-size:12px; color:var(--accent); margin-top:3px; letter-spacing:.02em}
+.step-d{font-size:14.2px; color:var(--ink-2); line-height:1.7}
+.note{
+  margin-top:28px; padding:18px 20px; border-radius:var(--r);
+  border:1px solid var(--line); border-left:2px solid var(--accent);
+  background:var(--bg-2); font-size:14px; color:var(--ink-2);
+}
+.note b{color:var(--ink); font-weight:650}
+
+/* ---------- table ---------- */
+.table-wrap{border:1px solid var(--line); border-radius:var(--r); overflow:hidden; background:var(--surface)}
+table{width:100%; border-collapse:collapse; font-size:14.2px}
+th,td{text-align:left; padding:13px 18px; border-bottom:1px solid var(--line-2); vertical-align:top}
+tr:last-child td{border-bottom:0}
+th{background:var(--bg-2); font-weight:600; font-size:12.5px; color:var(--ink-3); letter-spacing:.04em; text-transform:uppercase}
+td:first-child{width:26%; color:var(--ink); font-weight:600}
+td{color:var(--ink-2)}
+
+/* ---------- steps list ---------- */
+ol.steps{margin:0; padding:0; list-style:none; counter-reset:s}
+ol.steps li{
+  counter-increment:s; position:relative; padding:0 0 18px 38px; font-size:14.2px; color:var(--ink-2);
+}
+ol.steps li::before{
+  content:counter(s); position:absolute; left:0; top:2px;
+  width:22px; height:22px; border-radius:50%; display:grid; place-items:center;
+  font-family:var(--mono); font-size:11px; color:var(--accent); border:1px solid var(--line);
+}
+ol.steps li:last-child{padding-bottom:0}
+ol.steps b{color:var(--ink); font-weight:650}
+
+/* ---------- download ---------- */
+.dl-grid{display:grid; grid-template-columns:repeat(2,1fr); gap:16px}
+.dl{
+  display:flex; flex-direction:column; gap:14px; padding:22px;
+  border:1px solid var(--line); border-radius:var(--r); background:var(--surface);
+  transition:border-color .18s ease, box-shadow .18s ease;
+}
+.dl:hover{border-color:var(--ink-3); box-shadow:var(--shadow)}
+.dl-main{border-color:var(--accent); background:linear-gradient(180deg,var(--accent-soft),transparent 42%), var(--surface)}
+.dl-h{display:flex; align-items:baseline; gap:10px; flex-wrap:wrap}
+.dl-h h3{font-size:16.5px}
+.dl-h .size{font-family:var(--mono); font-size:11.5px; color:var(--ink-3)}
+.dl p{font-size:13.8px; color:var(--ink-2); text-wrap:pretty}
+.dl .row{display:flex; gap:10px; flex-wrap:wrap; margin-top:auto; padding-top:4px}
+.dl .row .btn{justify-content:center}
+.dl pre{width:100%}
+.dl-main .row .btn{flex:1 1 100%}
+.tag{
+  font-size:11px; letter-spacing:.04em; padding:2px 8px; border-radius:999px;
+  border:1px solid var(--line); color:var(--ink-3);
+}
+.tag-warn{color:var(--brass); border-color:color-mix(in srgb, var(--brass) 40%, transparent)}
+.tag-ok{color:var(--accent); border-color:color-mix(in srgb, var(--accent) 40%, transparent)}
+pre.cmd{
+  margin:0; padding:14px 16px; background:var(--bg-2); border:1px solid var(--line-2);
+  border-radius:10px; font-family:var(--mono); font-size:12.5px; line-height:1.75;
+  overflow-x:auto; color:var(--ink-2); position:relative;
+  max-width:100%; min-width:0;
+}
+.grid > *, .dl-grid > *, .foot > *, .dl, .dl .row, .dl .row > *{min-width:0}
+td, .card p, .step-d{overflow-wrap:anywhere}
+pre.cmd .c{color:var(--ink-3)}
+.copy{
+  position:absolute; top:8px; right:8px; font-size:11px; font-family:var(--sans);
+  padding:3px 9px; border-radius:6px; border:1px solid var(--line); background:var(--surface);
+  color:var(--ink-3); cursor:pointer; transition:.15s ease;
+}
+.copy:hover{color:var(--ink); border-color:var(--ink-3)}
+.copy.done{color:var(--accent); border-color:var(--accent)}
+
+/* ---------- faq ---------- */
+.faq{border-top:1px solid var(--line)}
+details{border-bottom:1px solid var(--line-2)}
+summary{
+  list-style:none; cursor:pointer; padding:17px 34px 17px 0; position:relative;
+  font-size:15px; font-weight:600; color:var(--ink);
+}
+summary::-webkit-details-marker{display:none}
+summary::after{
+  content:"+"; position:absolute; right:4px; top:15px; color:var(--ink-3);
+  font-family:var(--mono); font-size:17px; font-weight:400; transition:transform .2s ease;
+}
+details[open] summary::after{content:"−"}
+details .ans{padding:0 40px 20px 0; font-size:14.2px; color:var(--ink-2); line-height:1.78}
+details .ans p + p{margin-top:10px}
+details .ans code{font-family:var(--mono); font-size:.88em; background:var(--accent-soft); padding:1px 5px; border-radius:5px; color:var(--ink)}
+
+/* ---------- footer ---------- */
+footer{margin-top:96px; border-top:1px solid var(--line); padding:48px 0 40px; background:var(--bg-2)}
+.foot{display:grid; grid-template-columns:1.6fr 1fr 1fr 1fr; gap:32px}
+.foot-brand p{font-size:13.5px; color:var(--ink-2); margin-top:12px; max-width:26em}
+.foot h4{font-size:11.5px; letter-spacing:.12em; text-transform:uppercase; color:var(--ink-3); margin:0 0 12px; font-weight:600}
+.foot ul{list-style:none; margin:0; padding:0; display:grid; gap:8px}
+.foot a{font-size:13.5px; color:var(--ink-2); transition:color .15s ease}
+.foot a:hover{color:var(--ink)}
+.foot-bot{
+  margin-top:36px; padding-top:20px; border-top:1px solid var(--line-2);
+  display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap;
+  font-size:12.5px; color:var(--ink-3);
+}
+
+/* ---------- reveal ---------- */
+.reveal{opacity:0; transform:translateY(10px); transition:opacity .55s ease, transform .55s ease}
+.reveal.in{opacity:1; transform:none}
+@media (prefers-reduced-motion: reduce){ .reveal{opacity:1; transform:none; transition:none} }
+
+/* ---------- responsive ---------- */
+@media (max-width:980px){
+  .grid-3{grid-template-columns:repeat(2,1fr)}
+  .foot{grid-template-columns:1fr 1fr}
+  .step{grid-template-columns:44px 1fr; gap:6px 14px}
+  .step-d{grid-column:2}
+}
+@media (max-width:760px){
+  .nav-links{display:none}
+  .hero{padding-top:52px}
+  section{padding-top:64px}
+  .grid-3,.grid-2,.dl-grid{grid-template-columns:1fr}
+  .foot{grid-template-columns:1fr}
+  .lead{font-size:16px}
+  th,td{padding:11px 14px}
+  td:first-child{width:34%}
+  .shot-bar span:last-child{display:none}
+  .copy{top:5px}
+  pre.cmd{padding-top:34px; white-space:pre-wrap; word-break:break-word}
+}
+@media (max-width:560px){
+  .table-wrap table,.table-wrap tbody,.table-wrap tr,.table-wrap td{display:block; width:auto}
+  .table-wrap thead{display:none}
+  .table-wrap tr{padding:14px 16px; border-bottom:1px solid var(--line-2)}
+  .table-wrap tr:last-child{border-bottom:0}
+  .table-wrap td{border:0; padding:0}
+  .table-wrap td:first-child{
+    width:auto; font-size:11.5px; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--ink-3); margin-bottom:5px; font-weight:600;
+  }
+}
+:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:4px}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="nav" id="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top" aria-label="Demiurge 首页">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2.6 21.4 12 12 21.4 2.6 12 12 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+      </svg>
+      Demiurge
+    </a>
+    <nav class="nav-links" aria-label="页面导航">
+      <a href="#capabilities">能力</a>
+      <a href="#turn">一次回合</a>
+      <a href="#install">安装</a>
+      <a href="#download">下载</a>
+      <a href="#faq">常见问题</a>
+    </nav>
+    <div class="nav-right">
+      <button class="icon-btn" id="theme" type="button" aria-label="切换深浅色">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.4v2.2M12 19.4v2.2M2.4 12h2.2M19.4 12h2.2M5.2 5.2l1.6 1.6M17.2 17.2l1.6 1.6M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.5 14.4A8.6 8.6 0 0 1 9.6 3.5 8.7 8.7 0 1 0 20.5 14.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      </button>
+      <a class="btn btn-primary" href="#download">下载</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<a id="top"></a>
+
+<section class="hero wrap">
+  <p class="eyebrow"><span class="pulse"></span>本地优先 · 零遥测 · <span id="verChip">见 GitHub Releases</span></p>
+  <h1>剧情往下走，<br><em>画面跟着长出来。</em></h1>
+  <p class="lead">
+    Demiurge 是只跑在本机的多智能体叙事工作台：剧情对话、角色卡与世界书、RAG 记忆与状态表、
+    自动插画与视频音频、ComfyUI 工作流与画布创作，都在同一个窗口里。
+    数据、模型、会话都不出门。
+  </p>
+  <div class="cta">
+    <a class="btn btn-primary btn-lg" href="#download">下载 Windows 版</a>
+    <a class="btn btn-ghost btn-lg" href="#turn">看一次回合的完整链路</a>
+  </div>
+  <ul class="meta">
+    <li>无需账号</li>
+    <li>零遥测</li>
+    <li>默认只监听 127.0.0.1</li>
+    <li>包内自带 Python 运行时</li>
+  </ul>
+</section>
+
+<figure class="shot wrap">
+  <div class="shot-frame">
+    <div class="shot-bar"><b>创作平台</b><span>· 原创</span><span>实截 1920 × 991</span></div>
+    <img src="assets/ui-hero.jpg" width="1600" height="826" alt="Demiurge 创作平台界面：左侧为创作平台、资产管理、工作流管理、系统管理与新手指南；顶部为仓库、作品与人格选择；正文中显示编译后的英文提示词与剧情高潮自动生成的插画；底栏为 Agent 输入框。">
+  </div>
+  <figcaption>
+    <span><b>顶部</b> 仓库 / 作品 / 人格切换</span>
+    <span><b>正文</b> 剧情高潮自动出图，按 messageId + slotId 原位回填</span>
+    <span><b>底栏</b> Agent 输入，<code>/w</code> 唤起工作流模板</span>
+  </figcaption>
+</figure>
+
+<section id="capabilities" class="wrap">
+  <div class="sec-head reveal">
+    <span class="sec-tag">Capabilities</span>
+    <h2>六件事，在同一个本地系统里闭环</h2>
+    <p>不是六个独立工具拼在一起：正文、媒体与记忆维护共享同一份作品状态、同一次回合快照。</p>
+  </div>
+  <div class="grid grid-3">
+    <article class="card reveal">
+      <h3><span class="n">01</span>剧情与记忆</h3>
+      <p>多智能体剧情链把正文生成与维护事务分开；Chroma + BM25 + 可选 Reranker 按当前角色与场景召回前情，Curator 把值得长期保留的新知识只增写进世界书。</p>
+    </article>
+    <article class="card reveal">
+      <h3><span class="n">02</span>角色卡与世界书</h3>
+      <p>导入 SillyTavern 角色卡、世界书、预设与正则并可直接编辑；一个作品可绑多张卡，世界书快照按小仓库隔离，开场角色可指定。</p>
+    </article>
+    <article class="card reveal">
+      <h3><span class="n">03</span>自动插画</h3>
+      <p>高潮判定后编译提示词，交给本地 ComfyUI；图片按 <code>actors</code> 选 LoRA 与底图，结果原位回填，不追加对话轮、不阻塞下一轮。</p>
+    </article>
+    <article class="card reveal">
+      <h3><span class="n">04</span>视频与配音</h3>
+      <p>图片分区底图作首帧；首尾帧模式把剧情首尾帧连同本段对白合成影片。台词按角色筛分走 IndexTTS，参考音轨可克隆音色，旁白不配音。</p>
+    </article>
+    <article class="card reveal">
+      <h3><span class="n">05</span>工作流与画布</h3>
+      <p>导入或捕获 ComfyUI 工作流并暴露字段；描述目标即可让 AI 规划节点、端口与参数，预检后提交真实工作流。画布上把剧情节点与媒体铺开编排。</p>
+    </article>
+    <article class="card reveal">
+      <h3><span class="n">06</span>资产与工具</h3>
+      <p>生成图片与素材统一管理，支持语义搜索与详情；另带 GIF↔精灵图、调色盘、分辨率缩放、文本清理与简繁切换等本地工具。</p>
+    </article>
+  </div>
+</section>
+
+<section id="turn" class="wrap">
+  <div class="sec-head reveal">
+    <span class="sec-tag">One Turn</span>
+    <h2>一次剧情回合，不是问一句答一句</h2>
+    <p>正文生成、多模态生成、记忆维护三条通道并行，并被一条 RAG 记忆循环闭合。下面是这条链路真实的六个阶段。</p>
+  </div>
+  <div class="pipe">
+    <div class="step reveal">
+      <div class="step-n">01</div>
+      <div class="step-t">准入与预处理</div>
+      <div class="step-d">输入先过正则；世界书按关键词命中并解析；按本轮输入与世界书 key 判定出场角色；历史瘦身到只保留上一次剧情轮的正文。</div>
+    </div>
+    <div class="step reveal">
+      <div class="step-n">02</div>
+      <div class="step-t">上下文组装</div>
+      <div class="step-d">拼入角色状态块、RAG 知识库与检索表行、纪要 Top-10 概览、时序事实与角色认知，在 900-token 预算内组装，并带上预设 marker 与输出纪律。</div>
+    </div>
+    <div class="step reveal">
+      <div class="step-n">03</div>
+      <div class="step-t">主生成</div>
+      <div class="step-d">一次调用产出正文，并搭车输出隐藏块：状态快照、状态更新 JSON、插画计划（锚点/主体/视觉事实/构图/画幅）与可选台词；隐藏块不挤占正文额度，截断会自动续写。</div>
+    </div>
+    <div class="step reveal">
+      <div class="step-n">04</div>
+      <div class="step-t">写回与发布<small>不等维护</small></div>
+      <div class="step-d">剥离控制块、状态写回、高潮判定、提示词 Profile 编译；随后先把正文与媒体槽发布出去，维护事务仍在排队。</div>
+    </div>
+    <div class="step reveal">
+      <div class="step-n">05</div>
+      <div class="step-t">媒体通道<small>并行</small></div>
+      <div class="step-d">前端把媒体请求提交给本地 ComfyUI FIFO：图片按 LoRA 三态注入触发词，视频按高潮点或首尾帧模式带对白，音频逐角色合成。切换页面任务照跑。</div>
+    </div>
+    <div class="step reveal">
+      <div class="step-n">06</div>
+      <div class="step-t">维护与记忆循环<small>后台</small></div>
+      <div class="step-d">独立 LLM 把本轮变化写回数据表；每 3 回合沉淀一条纪要；Curator 把新知识只增写进 RAG 并受控增改世界书快照——下一轮第二步立刻能召回。</div>
+    </div>
+  </div>
+  <div class="note reveal">
+    <b>关键设计：</b>正文与媒体槽在维护完成前就已发布，Agent 随即释放对话槽；未完成的媒体由 ComfyUI 队列串行处理，
+    也不会成为下一轮的模型输入。想看每一环的真实输入输出与报错，查「后台活动」面板与提交 Trace。
+  </div>
+</section>
+
+<section id="install" class="wrap">
+  <div class="sec-head reveal">
+    <span class="sec-tag">Install</span>
+    <h2>装之前，先看这张表</h2>
+    <p>Demiurge 自带运行时，但图像后端与模型权重不在包里——这两件事决定了你多久能拿到第一张图。</p>
+  </div>
+  <div class="table-wrap reveal">
+    <table>
+      <thead><tr><th>项目</th><th>要求</th></tr></thead>
+      <tbody>
+        <tr><td>系统</td><td>Windows 10/11 x64 为主线；macOS ARM64 与 Linux x64 有构建矩阵，最新发布平台见 Releases</td></tr>
+        <tr><td>运行时</td><td>包内已带 Python 运行时、后端与构建后的前端，不需要另装 Python / Node.js</td></tr>
+        <tr><td>桌面壳</td><td>Windows 原生窗口需 .NET 8 Desktop Runtime 与 WebView2 Runtime（Win10/11 多数已自带后者）</td></tr>
+        <tr><td>对话模型</td><td><b>必配。</b>OpenAI 兼容接口，云端或本地 GGUF 均可，在设置里点「测试模型」确认连通</td></tr>
+        <tr><td>图像后端</td><td>自备 ComfyUI（本机或局域网）；Checkpoint / LoRA / VAE / Embedding 权重不随包分发。只用云端生图模型可不装</td></tr>
+        <tr><td>数据位置</td><td><code>%LOCALAPPDATA%\Demiurge</code> 存程序数据与缓存；作品、会话、图片与索引在你指定的仓库文件夹</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="grid grid-2" style="margin-top:16px">
+    <div class="card reveal">
+      <h3>四步跑到第一张图</h3>
+      <ol class="steps" style="margin-top:14px">
+        <li><b>启动。</b>双击 <code>Demiurge.exe</code>，界面即 <code>127.0.0.1:8010</code>；想用浏览器就运行 <code>start-dev.bat</code>。</li>
+        <li><b>配模型。</b>设置 → 模型，添加对话模型；生图/视频/嵌入模型按需添加。</li>
+        <li><b>填路径。</b>设置 → 路径，填 ComfyUI 目录与仓库文件夹，下次启动会自动拉起 ComfyUI。</li>
+        <li><b>导入模板。</b>工作流管理 → 导入工作流，回到对话用 <code>/w</code> 选它、按节点顺序填参提交。</li>
+      </ol>
+    </div>
+    <div class="card reveal">
+      <h3>没有代码签名，该怎么确认安全</h3>
+      <p style="margin-top:12px">安装包未购买商业代码签名（开源项目的常见选择），首次运行可能被 SmartScreen 拦截：
+        「更多信息」→「仍要运行」。</p>
+      <p style="margin-top:10px">每次发布都附 <code>SHA256SUMS.txt</code> 与其 minisign 签名、公钥——与自动更新验签同一把钥匙。
+        杀软报毒多为「无签名 + 拉起本地 Python」的启发式误报，可先传 VirusTotal 核对多引擎结果。</p>
+      <pre class="cmd" style="margin-top:14px"><button class="copy" type="button">复制</button><span class="c"># 对照 Release 里的 SHA256SUMS.txt</span>
+certutil -hashfile &lt;安装包文件名&gt;.exe SHA256</pre>
+    </div>
+  </div>
+</section>
+
+<section id="download" class="wrap">
+  <div class="sec-head reveal">
+    <span class="sec-tag">Download</span>
+    <h2>下载 Demiurge</h2>
+    <p>所有包都在 GitHub Releases。<span id="verLine">版本与体积以 Releases 页面为准。</span></p>
+  </div>
+  <div class="dl-grid">
+    <div class="dl dl-main reveal">
+      <div class="dl-h"><h3>Windows 安装器</h3><span class="tag tag-ok">推荐</span></div>
+      <p>两种装法，功能一致：仅当前用户（无需管理员权限）或全机安装（所有用户可用）。</p>
+      <div class="row">
+        <a class="btn btn-primary" data-asset="Setup-User" href="https://github.com/Carmenangle/Demiurge/releases/latest">下载 · 仅当前用户<span class="size" data-size="Setup-User"></span></a>
+        <a class="btn btn-ghost" data-asset="Setup-Machine" href="https://github.com/Carmenangle/Demiurge/releases/latest">全机安装<span class="size" data-size="Setup-Machine"></span></a>
+      </div>
+    </div>
+    <div class="dl reveal">
+      <div class="dl-h"><h3>Windows 免安装包</h3><span class="size" data-size="application">· 约 100 MB</span></div>
+      <p>解压即用，不写安装记录；适合放移动硬盘或临时试用。包内同样是后端 + 前端产物 + Python 运行时。</p>
+      <div class="row">
+        <a class="btn btn-ghost" data-asset="application" href="https://github.com/Carmenangle/Demiurge/releases/latest">下载 zip</a>
+      </div>
+    </div>
+    <div class="dl reveal">
+      <div class="dl-h"><h3>完整包 · 含本地 RAG</h3><span class="size">约 1.9 GB · 分卷</span><span class="tag tag-warn">需要合并</span></div>
+      <p>把本地检索依赖一起打进来，离线也能跑向量与重排。GitHub 单资产上限导致分卷，需按 <code>parts.json</code> 用合并脚本拼回再解压。</p>
+      <div class="row">
+        <a class="btn btn-ghost" href="https://github.com/Carmenangle/Demiurge/releases/latest">去 Releases 下载全部分卷</a>
+      </div>
+    </div>
+    <div class="dl reveal">
+      <div class="dl-h"><h3>macOS / Linux</h3><span class="tag tag-warn">实验性</span></div>
+      <p>三平台由独立矩阵构建，但最新版本只发布了 Windows 包。macOS ARM64 与 Linux x64 的最新可用构建为 v0.21，未做同等程度的真机验收。</p>
+      <div class="row">
+        <a class="btn btn-ghost" href="https://github.com/Carmenangle/Demiurge/releases/tag/v0.21">v0.21 三平台包</a>
+      </div>
+    </div>
+    <div class="dl reveal">
+      <div class="dl-h"><h3>Android</h3><span class="tag tag-warn">beta</span></div>
+      <p>独立的移动端试验项目（spike），与桌面端能力不对等，仅供测试与反馈。遇到问题请带上机型与系统版本提到 Issues。</p>
+      <div class="row">
+        <a class="btn btn-ghost" href="https://github.com/Carmenangle/Demiurge/releases/latest">下载 APK</a>
+      </div>
+    </div>
+    <div class="dl reveal">
+      <div class="dl-h"><h3>从源码运行</h3><span class="size">Python 3.13 · Node 22</span></div>
+      <p>开发模式跑在 <code>127.0.0.1:5173</code>，带热更新；停止用 <code>stop-dev.bat</code>。</p>
+      <div class="row">
+        <pre class="cmd"><button class="copy" type="button">复制</button><span class="c"># 克隆并准备依赖</span>
+git clone https://github.com/Carmenangle/Demiurge.git
+cd Demiurge
+py -3.13 -m venv backend\.venv
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+cd frontend &amp;&amp; npm ci &amp;&amp; cd ..
+start-dev.bat</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="faq" class="wrap">
+  <div class="sec-head reveal">
+    <span class="sec-tag">FAQ</span>
+    <h2>常见问题</h2>
+    <p>这些问题来自真实的安装与运行路径，不是功能清单的复述。</p>
+  </div>
+  <div class="faq reveal">
+    <details>
+      <summary>这是网页应用吗？数据会不会传到服务器？</summary>
+      <div class="ans"><p>前端是本地 Web 界面，默认只监听回环地址 <code>127.0.0.1:8010</code>；Windows 上用原生外壳（WebView2）把它包成一个窗口，启动后自动拉起后端并在退出时回收进程树。</p>
+      <p>没有账号系统、没有云端存储、没有遥测。API Key、角色卡、会话、作品仓库、生成图片、RAG 索引都只落在本机。不要在没有鉴权和网络隔离的情况下把它暴露到公网。</p></div>
+    </details>
+    <details>
+      <summary>不装 ComfyUI 能用吗？</summary>
+      <div class="ans"><p>能。只做剧情对话、角色卡、世界书与记忆维护不需要 ComfyUI。自动插画若只用云端生图模型也可以不装。</p>
+      <p>视频、音频与本地工作流模板则依赖 ComfyUI：本机或局域网地址都行，模型与 LoRA 要放在 ComfyUI 对应目录里。</p></div>
+    </details>
+    <details>
+      <summary>为什么完整包有近 2 GB？能只下小的吗？</summary>
+      <div class="ans"><p>因为把 Python 运行时、后端、前端产物和本地检索依赖（Chroma、Embedding、可选 Reranker）都打进去了，装完不需要再配环境。</p>
+      <p>想快一点可以先用免安装包（约 100 MB），按需再补本地 RAG 依赖。完整包因 GitHub 单资产上限被切成两卷，要按 <code>parts.json</code> 合并后再解压。</p></div>
+    </details>
+    <details>
+      <summary>生成一张插画卡住了，从哪里查？</summary>
+      <div class="ans"><p>按这条顺序看：<b>后台活动</b>面板（任务是否还在跑）→ <b>提交 Trace</b>（实际提交的提示词与参数）→ ComfyUI 的节点状态与队列。</p>
+      <p>最常见的三类原因：模型或 LoRA 没放在 ComfyUI 对应目录、工作流模板里有缺失节点（节点管理会提示并从插件市场补装）、提示词 Profile 与模板的字段暴露对不上。</p></div>
+    </details>
+    <details>
+      <summary>数据存在哪？换电脑会丢吗？</summary>
+      <div class="ans"><p>程序数据与缓存在 <code>%LOCALAPPDATA%\Demiurge</code>；作品、会话、图片、索引在你指定的仓库文件夹里。</p>
+      <p>卸载按三档处理：缓存总删，设置与凭据只在勾选时删，<b>作品与产物任何情况都不删</b>，并会在本机留一份逐名回执。<b>换电脑</b>只需复制仓库文件夹，程序重新装一次即可。</p></div>
+    </details>
+    <details>
+      <summary>Windows 报「已保护你的电脑」或杀软报毒怎么办？</summary>
+      <div class="ans"><p>安装包没有购买商业代码签名，SmartScreen 拦的是「未知发布者」而不是「已确认恶意」。点「更多信息」→「仍要运行」即可。</p>
+      <p>要确认下载没被篡改：对照 <code>SHA256SUMS.txt</code> 的哈希，或用 Release 里的 minisign 签名与公钥严格验签。杀软报毒多来自「无签名 + 拉起本地 Python」的启发式规则，可先用 VirusTotal 核对多引擎结果再决定。</p></div>
+    </details>
+    <details>
+      <summary>macOS 和 Linux 有最新版吗？</summary>
+      <div class="ans"><p>构建矩阵覆盖三平台，但当前最新发布只提供 Windows 包。macOS ARM64、Linux x64 的最新可用构建是 v0.21，属于实验性支持，没有做过与 Windows 同等程度的真机验收。</p>
+      <p>如果你在这两个平台上跑，建议先看 Issues 里的已知问题，再决定是否用于正式创作。</p></div>
+    </details>
+    <details>
+      <summary>提示词是中文还是英文？模型有要求吗？</summary>
+      <div class="ans"><p>界面与剧情是中文，交给 ComfyUI 的提示词由编译层输出英文，并带 Anima / Krea2 / Niji / GPT Image 等 Profile 与二次采样、智能画幅。</p>
+      <p>对话模型要 OpenAI 兼容接口；生图模型取决于你自己的工作流与 Checkpoint。LoRA 支持无 / 单（角色 LoRA + 兜底风格）/ 多（风格叠加全部在场角色）三档，实际加载以提交 Trace 为准。</p></div>
+    </details>
+    <details>
+      <summary>可以商用或二次分发吗？</summary>
+      <div class="ans"><p>源码公开，但<b>尚未选择开源许可证</b>——源码公开不等于自动授予复制、修改或再分发权。在明确许可证发布前，请保留作者权利。</p>
+      <p>第三方模型、角色卡、预设与素材遵循各自的许可证，本项目不附带任何权重。</p></div>
+    </details>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div class="foot-brand">
+        <div class="brand" style="font-size:16px">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2.6 21.4 12 12 21.4 2.6 12 12 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+          </svg>
+          Demiurge
+        </div>
+        <p>本地优先的多智能体叙事与 ComfyUI 创作工作台。剧情、角色、记忆与多模态生成在同一个本地系统里协作。</p>
+      </div>
+      <div>
+        <h4>文档</h4>
+        <ul>
+          <li><a href="https://github.com/Carmenangle/Demiurge#readme">README</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/blob/main/docs/guide/quick-start.md">快速开始（10 步图文）</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/blob/main/docs/guide/story.md">剧情扮演</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/blob/main/docs/guide/workflow.md">AI 搭工作流</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/blob/main/docs/tutorials/README.md">教程索引</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>项目</h4>
+        <ul>
+          <li><a href="https://github.com/Carmenangle/Demiurge/releases">Releases</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/issues">Issues</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge">源码</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge/blob/main/CHANGELOG.md">更新日志</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>边界</h4>
+        <ul>
+          <li><a href="https://github.com/Carmenangle/Demiurge#数据与安全边界">数据与安全边界</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge#许可证">许可证说明</a></li>
+          <li><a href="https://github.com/Carmenangle/Demiurge#发布结构">发布结构</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="foot-bot">
+      <span>源码公开，尚未选择开源许可证。第三方模型、角色卡、预设与素材遵循各自许可证。</span>
+      <span id="footVer">Demiurge</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  'use strict';
+
+  /* 主题切换 */
+  var root = document.documentElement;
+  var tbtn = document.getElementById('theme');
+  tbtn.addEventListener('click', function(){
+    var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try{ localStorage.setItem('demiurge-theme', next); }catch(e){}
+  });
+
+  /* 导航吸顶阴影 */
+  var nav = document.getElementById('nav');
+  var onScroll = function(){ nav.classList.toggle('stuck', window.scrollY > 8); };
+  onScroll();
+  window.addEventListener('scroll', onScroll, {passive:true});
+
+  /* 滚动高亮 */
+  var links = [].slice.call(document.querySelectorAll('.nav-links a'));
+  var secs = links.map(function(a){ return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if('IntersectionObserver' in window && secs.length){
+    var spy = new IntersectionObserver(function(entries){
+      entries.forEach(function(en){
+        if(!en.isIntersecting) return;
+        links.forEach(function(a){ a.classList.toggle('active', a.getAttribute('href') === '#' + en.target.id); });
+      });
+    }, {rootMargin:'-45% 0px -50% 0px'});
+    secs.forEach(function(s){ spy.observe(s); });
+  }
+
+  /* 进场动画 */
+  var reveals = [].slice.call(document.querySelectorAll('.reveal'));
+  if('IntersectionObserver' in window && !window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    var ro = new IntersectionObserver(function(entries){
+      entries.forEach(function(en){
+        if(en.isIntersecting){ en.target.classList.add('in'); ro.unobserve(en.target); }
+      });
+    }, {rootMargin:'0px 0px -8% 0px', threshold:.05});
+    reveals.forEach(function(el){ ro.observe(el); });
+  } else {
+    reveals.forEach(function(el){ el.classList.add('in'); });
+  }
+
+  /* 复制命令 */
+  [].slice.call(document.querySelectorAll('.copy')).forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var pre = btn.parentNode;
+      var text = pre.innerText.replace(/^复制\s*/, '');
+      var done = function(){
+        btn.textContent = '已复制'; btn.classList.add('done');
+        setTimeout(function(){ btn.textContent = '复制'; btn.classList.remove('done'); }, 1600);
+      };
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(done, function(){});
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try{ document.execCommand('copy'); done(); }catch(e){}
+        document.body.removeChild(ta);
+      }
+    });
+  });
+
+  /* 版本与体积：从 GitHub API 取，失败则保持静态回退 */
+  var API = 'https://api.github.com/repos/Carmenangle/Demiurge/releases/latest';
+  var fmtDate = function(iso){
+    var d = new Date(iso);
+    return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+  };
+  var mb = function(bytes){
+    if(bytes >= 1073741824) return (bytes/1073741824).toFixed(1) + ' GB';
+    return Math.round(bytes/1048576) + ' MB';
+  };
+  var pick = {
+    'Setup-User': function(n){ return /Setup-User/i.test(n); },
+    'Setup-Machine': function(n){ return /Setup-Machine/i.test(n); },
+    'application': function(n){ return /_application_/i.test(n); }
+  };
+
+  var ctrl = ('AbortController' in window) ? new AbortController() : null;
+  var timer = setTimeout(function(){ if(ctrl) ctrl.abort(); }, 4000);
+
+  fetch(API, ctrl ? {signal: ctrl.signal, headers:{'Accept':'application/vnd.github+json'}} : {headers:{'Accept':'application/vnd.github+json'}})
+    .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function(rel){
+      clearTimeout(timer);
+      if(!rel || !rel.tag_name) return;
+      var tag = rel.tag_name;
+      var when = rel.published_at ? fmtDate(rel.published_at) : '';
+      var chip = document.getElementById('verChip');
+      if(chip) chip.textContent = tag + (when ? ' · ' + when : '');
+      var line = document.getElementById('verLine');
+      if(line) line.textContent = '最新版本 ' + tag + (when ? '，发布于 ' + when : '') + '；版本与体积以 Releases 页面为准。';
+      var fv = document.getElementById('footVer');
+      if(fv) fv.textContent = 'Demiurge ' + tag;
+
+      (rel.assets || []).forEach(function(a){
+        Object.keys(pick).forEach(function(key){
+          if(!pick[key](a.name)) return;
+          var link = document.querySelector('[data-asset="' + key + '"]');
+          if(link){ link.href = a.browser_download_url; }
+          var sz = document.querySelector('[data-size="' + key + '"]');
+          if(sz){ sz.textContent = ' · ' + mb(a.size); }
+        });
+      });
+    })
+    .catch(function(){ /* 保持静态回退：链接指向 Releases 页面 */ });
+})();
+</script>
+</body>
+</html>

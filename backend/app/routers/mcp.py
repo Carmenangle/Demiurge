@@ -1,18 +1,22 @@
 """MCP 服务器配置端点：列表/保存/测试。前端设置页「MCP」用。"""
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import mcp_store, mcp_client
+from app.services import mcp_store, mcp_client, mcp_capability
 
 router = APIRouter()
+
+# MCP 受控能力化（2026-11-17）：动态能力提供者的安装点在 main.lifespan（2026-11-18
+# 从本模块导入期移入——路由模块不该有装配副作用，且导入期安装使「启用的 stdio
+# 服务器」在任何能力面查询时即被拉起进程，触发面比「发消息时」更宽）。
 
 
 class McpServer(BaseModel):
     id: str = ""
     name: str
-    type: str = "stdio"          # stdio | sse
+    type: str = "stdio"          # stdio | sse | http（streamable）
     command: str = ""            # stdio 用
     args: list[str] = []         # stdio 用
     url: str = ""                # sse 用
@@ -66,10 +70,16 @@ class AddSmitheryRequest(BaseModel):
 
 @router.post("/smithery/add")
 def smithery_add(req: AddSmitheryRequest) -> list[McpServer]:
-    """把一个 Smithery 服务器加入本地 MCP 配置（streamable http，用全局 Smithery key 连接）。"""
+    """把一个 Smithery 服务器加入本地 MCP 配置（streamable http）。
+
+    2026-11-18：qualifiedName 过白名单才拼 URL；key 不进 URL——连接期由 mcp_client
+    对 source=smithery: 的服务器运行时注入 Authorization header。
+    """
     from app.services import smithery_client
-    key = _smithery_key()
-    url = smithery_client.connection_url(req.qualified_name, key)
+    if not mcp_capability.is_valid_qualified_name(req.qualified_name):
+        raise HTTPException(status_code=400,
+                            detail="qualifiedName 含非法字符（? # 空白 .. 等）。")
+    url = smithery_client.connection_url(req.qualified_name)
     servers = mcp_store.load_servers()
     servers.append({
         "name": req.display_name or req.qualified_name,

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app.config import DATA_DIR
+from app.services.secret_fields import SECRET_KEYS as _SECRET_FIELD_KEYS
 
 import logging
 
@@ -22,14 +23,45 @@ BACKUPS = int(os.environ.get("LAF_AGENT_TRACE_BACKUPS", 5))
 ENABLED = os.environ.get("LAF_AGENT_TRACE", "1").strip().lower() not in {"0", "false", "off"}
 
 _LOCK = threading.Lock()
-_SECRET_KEYS = {"api_key", "apikey", "authorization", "token", "secret", "chat_key", "gen_key", "vid_key", "embed_key"}
 
 
-_SK_RE = re.compile(r"sk-[A-Za-z0-9]{12,}")
+def _norm_key(key: str) -> str:
+    """键名归一化：小写并去掉 `-`/`_`/空格，让 camelCase / snake_case / kebab-case 一视同仁。
+
+    旧实现只做 `lower().replace("-", "_")` 后精确比对 snake_case 集合 ⇒ 请求体里的
+    `hfToken`、`civitaiToken` 这类 camelCase 压根命中不了（审计 P3-4 的埋雷点）。
+    """
+    return re.sub(r"[-_\s]", "", (key or "").lower())
+
+
+# 显式密钥字段（单一属主＝`secret_fields.SECRET_KEYS`，九字段 camelCase）：这里不另抄一份。
+_SECRET_KEYS = {_norm_key(k) for k in _SECRET_FIELD_KEYS}
+# 通配后缀（2026-11-29 审计 R4 P3-4）：显式清单只盖已知字段，而密钥字段会随着新接入的
+# 供应商继续长（hfToken/civitaiToken/smitheryKey/pixivRefreshToken/danbooruApiKey 都是这么来的）。
+# 按归一化后的**词尾**兜住这一类，新写的 `xxxAuthToken` / `yyyApiKey` 不必再回来登记。
+# 注意只匹配词尾而不是子串：`tokenBudget` / `keyPoints` / `monkey` 不会误伤。
+_SECRET_KEY_SUFFIXES = ("token", "apikey", "secret", "password", "credential", "credentialskey")
+
+
+def _is_secret_key(key: str) -> bool:
+    norm = _norm_key(key)
+    if not norm:
+        return False
+    if norm in _SECRET_KEYS:
+        return True
+    return any(norm.endswith(suffix) for suffix in _SECRET_KEY_SUFFIXES)
+
+
+# 字符串形态的令牌模式（值里没有键名可依，只能按取值特征兜）：
+# - `sk-` OpenAI/Anthropic 系、`hf_` HuggingFace；
+# - `eyJ` 开头的 JWT（base64 头 `{"` 的特征前缀）。
+_SK_RE = re.compile(r"sk-[A-Za-z0-9_\-]{12,}")
+_HF_RE = re.compile(r"hf_[A-Za-z0-9]{16,}")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
 
 
 def _redact(value: Any, key: str = "") -> Any:
-    if key.lower().replace("-", "_") in _SECRET_KEYS:
+    if _is_secret_key(key):
         return "***"
     if isinstance(value, Mapping):
         return {str(k): _redact(v, str(k)) for k, v in value.items()}
@@ -37,8 +69,15 @@ def _redact(value: Any, key: str = "") -> Any:
         return [_redact(v) for v in value]
     if isinstance(value, str) and value.startswith("data:image/"):
         return f"[image-data-uri {len(value)} chars]"
-    if isinstance(value, str) and _SK_RE.search(value):
-        return _SK_RE.sub("[sk-redacted]", value)
+    if isinstance(value, str) and value:
+        # 三段替换各自独立：一条值里可能同时混着两种令牌，命中任何一段都要盖住。
+        if _SK_RE.search(value):
+            value = _SK_RE.sub("[sk-redacted]", value)
+        if _HF_RE.search(value):
+            value = _HF_RE.sub("[hf-redacted]", value)
+        if _JWT_RE.search(value):
+            value = _JWT_RE.sub("[jwt-redacted]", value)
+        return value
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)

@@ -110,6 +110,37 @@ export function fileToDataUri(file: Blob): Promise<string> {
   });
 }
 
+export interface CollageOptions {
+  direction: "horizontal" | "vertical";
+  gap: number;
+  margin: number;
+  /** 空串 = 透明底；否则 #rrggbb / #rrggbbaa */
+  background: string;
+  /** 仅「不缩放」（targetSize=-1）时决定交叉轴对齐 */
+  align: "start" | "center" | "end";
+  /** >0 统一长边；0 取各图最大值；-1 保持原尺寸 */
+  targetSize: number;
+  format: string;
+  quality: number;
+}
+
+// 多图拼接：images 的顺序就是拼接顺序，后端不做任何重排
+export function composeCollage(images: string[], o: CollageOptions) {
+  return apiPost<{ image: string; width: number; height: number; bytes: number }>(
+    "/image-collage/compose", {
+      images,
+      direction: o.direction,
+      gap: o.gap,
+      margin: o.margin,
+      background: o.background,
+      align: o.align,
+      target_size: o.targetSize,
+      format: o.format,
+      quality: o.quality,
+    },
+  );
+}
+
 // 对话里的图片是同源 /api/... 代理地址，可直接取回再交给工具（无跨源污染问题）
 export async function urlToDataUri(url: string): Promise<string> {
   if (url.startsWith("data:")) return url;

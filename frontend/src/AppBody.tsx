@@ -1,8 +1,11 @@
 import { lazy, useState } from "react";
-import { type NavSection, type WorkMode } from "./lib/viewRouting";
+import { isPluginNavSection, type NavSection, type WorkMode } from "./lib/viewRouting";
+import { configuredModelTiers } from "./lib/pluginTiers";
 import { activeUserPersona, type useSettings } from "./stores/settings";
 import { type Repo, type RepoBinding, type useRepos } from "./stores/repos";
+import { type Generation } from "./api/ai/rag";
 import { SectionPlaceholder } from "./modes/SectionPlaceholder";
+import { PluginSectionView } from "./modes/PluginSectionView";
 import { saveSnapshot, chatAppend, type InspirationCardAsset } from "./api/ai";
 import { createScenarioSnapshot, forkScenarioSnapshot, listScenarioSnapshots } from "./api/scenario";
 import { createScenarioBranch, branchChatState, branchMediaInsertPresets } from "./lib/scenarioBranchRuntime";
@@ -39,6 +42,10 @@ export interface AppBodyProps {
   selectedRepo: Repo | null;
   recentWorks: Repo[];
   topRepos: Repo[];
+  /** 全量仓库表（大仓库+作品）：首页最近资产的查询范围与来源标签数据源 */
+  repos: Repo[];
+  /** 仓库表恢复完成前首页不区分首跑/老用户，避免引导面板闪换。 */
+  reposHydrated: boolean;
   settingsStore: ReturnType<typeof useSettings>;
   settings: ReturnType<typeof useSettings>["settings"];
   relocateOutputPath: ReturnType<typeof useRepos>["relocateOutputPath"];
@@ -58,6 +65,11 @@ export interface AppBodyProps {
   onClearRepo: () => void;
   /** 首页入口卡跳转：切到指定管理区子页（如 assets/character-cards） */
   onGoSection: (section: NavSection, subView: string) => void;
+  /** 首页资产卡点击深链（2026-11-18）：置焦点并切到资产库；App 同时写 hash 让返回键可回首页 */
+  onOpenHomeAsset: (gen: Generation) => void;
+  /** 一次性的「打开该资产详情」焦点；AssetsView 消费（落 scope + 开弹窗）后由 App 清空 */
+  assetFocus: Generation | null;
+  onConsumeAssetFocus: () => void;
   /** 首页入口卡「预设」：打开偏置预设弹窗 */
   onOpenPreset: () => void;
   addCardWork: (cardName: string) => { parentId: string; childId: string };
@@ -149,12 +161,26 @@ export function AppBody(props: AppBodyProps) {
         onOpen={(work) => props.onOpenWork(selectedRepo.id, work.id)}
         onRename={props.onRename} onBind={props.onBind} onDelete={props.onDelete}
         onNewSub={() => props.onNewSub(selectedRepo.id)}
+        onBrowseCards={() => props.onGoSection("assets", "character-cards")}
         onGeneratedCover={props.setGeneratedCover} />;
     }
     return <HomeLauncher
+      hydrated={props.reposHydrated}
+      repos={props.repos}
+      topRepos={props.topRepos}
+      recentWorks={props.recentWorks}
+      settings={settings}
+      coverOf={props.coverOf}
       onCharacterCards={() => props.onGoSection("assets", "character-cards")}
       onWorldbook={() => props.onGoSection("assets", "worldbook")}
-      onPreset={props.onOpenPreset} />;
+      onPreset={props.onOpenPreset}
+      onNewRepo={props.onNewRepo}
+      onOpenWork={props.onOpenWork}
+      onBrowseWorks={() => props.onGoSection("assets", "works")}
+      onBrowseAssets={() => props.onGoSection("assets", "generations")}
+      onOpenAsset={props.onOpenHomeAsset}
+      onGuide={() => props.onGoSection("guide", "quick-start")}
+      onSettings={props.onSettingsSection} />;
   }
 
   if (props.section === "assets") {
@@ -170,6 +196,7 @@ export function AppBody(props: AppBodyProps) {
             : props.setBrowseRepoId(repo.id)}
           onRename={props.onRename} onBind={props.onBind} onDelete={props.onDelete}
           onNewSub={() => props.onNewSub(browseRepo.id)}
+          onBrowseCards={() => props.onGoSection("assets", "character-cards")}
           onGeneratedCover={props.setGeneratedCover} />;
       }
       return <ReposView repos={props.childrenOf(undefined)} title="作品仓库"
@@ -209,6 +236,8 @@ export function AppBody(props: AppBodyProps) {
             });
           }}
           onBatchSendToCanvas={(items) => setSendTarget({ title: "发送至画布", payload: { text: "", images: items.map((g) => g.image_url) } })}
+          focusAsset={props.assetFocus}
+          onConsumeFocus={props.onConsumeAssetFocus}
         />
         {sendTarget && (
           <SendToChatModal
@@ -305,12 +334,32 @@ export function AppBody(props: AppBodyProps) {
       return <NodeManagerView initialSearch={props.marketSearch}
         onSearchConsumed={() => props.setMarketSearch("")} />;
     }
-    if (props.subView === "tools") return <ToolsView repoId={props.activeWork?.id || "home"} />;
   }
-  // 新手指引：独立一级区（系统管理下方）。左栏子项=引导章节，这里按子项渲染对应节
+  // 多功能工具：独立一级区（系统管理下方、新手指引上方），子项只有「全部工具」总览。
+  if (props.section === "tools") {
+    return (
+      <ToolsView
+        repoId={props.activeWork?.id || "home"}
+        settings={settings}
+        update={settingsStore.update}
+      />
+    );
+  }
+  // 新手指引：独立一级区（最末一级）。左栏子项=引导章节，这里按子项渲染对应节
   if (props.section === "guide") {
     // 章节切换（正文里的 guide: 链接）也走 App 的 onGoSection：同步 subView + hash
     return <NewcomerGuideView activeId={props.subView} onGoSection={props.onGoSection} />;
+  }
+  // 插件栏目（M3）：插件在左侧导航拥有自己的入口，点进来是核心渲染的使用面。
+  // 判定按「是否插件注入」而不是列举 id——插件栏目是运行期才知道的。
+  if (isPluginNavSection(props.section)) {
+    // 🔴 必须把**已配置的模型档位**传下去（2026-12-04 用户报障）。
+    // 早先这里不传，`PluginSectionView` 内部拿空数组去查缺口，
+    // 于是不管用户配没配，插件页都显示「还需要配置的模型档位：chat」——
+    // 与设置页里的插件面板（传了真实档位、显示正常）自相矛盾。
+    return <PluginSectionView
+      section={props.section}
+      configuredModels={configuredModelTiers(settings)} />;
   }
   return <SectionPlaceholder section={props.section} subView={props.subView} />;
 }

@@ -204,7 +204,7 @@ export interface FinalizeGenerationResponse {
   durable: boolean;
   complete: boolean;
   messages: FinalizedMessage[];
-  images: { message_id: string; display_url: string; persisted: boolean; indexed: boolean; snapshotted: boolean; errors: string[] }[];
+  images: { message_id: string; display_url: string; persisted: boolean; indexed: boolean; index_pending?: boolean; snapshotted: boolean; errors: string[] }[];
   target?: { message_id: string; slot_id: string; media_type: "image" | "video" | "audio"; url: string } | null;
 }
 

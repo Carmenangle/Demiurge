@@ -44,6 +44,8 @@ def _full_settings() -> dict:
         "pixivRefreshToken": "pixiv-token",
         "danbooruLogin": "user",
         "danbooruApiKey": "dbb-key",
+        "baiduTranslateKey": "baidu-key",
+        "googleTranslateKey": "google-key",
     }
 
 
@@ -56,6 +58,8 @@ def _keyless_copy(settings: dict) -> dict:
     for name in ("embedModel", "vlmModel"):
         out[name]["apiKey"] = ""
     for name in ("hfToken", "civitaiToken", "smitheryKey", "pixivRefreshToken", "danbooruLogin", "danbooruApiKey"):
+        out[name] = ""
+    for name in ("baiduTranslateKey", "googleTranslateKey"):
         out[name] = ""
     return out
 
@@ -79,6 +83,8 @@ def test_keyless_copy_does_not_wipe_stored_secrets(tmp_path, monkeypatch):
     assert saved["pixivRefreshToken"] == "pixiv-token"
     assert saved["danbooruLogin"] == "user"
     assert saved["danbooruApiKey"] == "dbb-key"
+    assert saved["baiduTranslateKey"] == "baidu-key"
+    assert saved["googleTranslateKey"] == "google-key"
 
 
 def test_nonempty_secret_still_overwrites(tmp_path, monkeypatch):

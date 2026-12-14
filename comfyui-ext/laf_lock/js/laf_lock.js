@@ -1,6 +1,7 @@
 // Local AI Frontend - ComfyUI 只读锁定扩展
 // 仅在 URL 带 ?laf_lock=1 时生效，避免影响正常使用 ComfyUI。
-// 能力：载入指定工作流 → 只保留暴露节点 → 锁定移动/连线/增删，但保留 widget 交互、缩放、拖视角。
+// 能力：载入指定工作流 → 单节点裁剪或单画布完整拓扑展示 → 锁定移动/连线/增删，
+// 但保留 widget 交互、节点自定义右键菜单、缩放、拖视角。
 import { app } from "../../scripts/app.js";
 
 // ComfyUI 新版前端（0.42.0 / 前端包 1.5x）启动时会让 Vue Router 把地址改写成 "/#<clientId>"，
@@ -77,9 +78,32 @@ function installPersistenceBlocker() {
 // 向父窗口发消息
 function toParent(type, payload) {
   if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ source: "laf_lock", type, payload }, "*");
+    let messagePayload = payload;
+    try {
+      messagePayload = structuredClone(payload);
+    } catch (e) {
+      // 自定义节点可能返回 Vue reactive proxy，结构化克隆会拒绝，但协议本身是 JSON。
+      messagePayload = JSON.parse(JSON.stringify(payload));
+    }
+    window.parent.postMessage({ source: "laf_lock", type, payload: messagePayload }, "*");
   }
 }
+
+// ===== 临时取证：启动阶段心跳 + 早期错误捕获 =====
+// 真实 WebView2 里嵌入式画布偶发空白/N:0/加载超时，服务器却毫秒级健康。父页面只看到
+// 笼统超时无法定因。这里在 ready 之前逐阶段回传心跳，并捕获 chunk 预载失败/未处理拒绝，
+// 让父页面失败态能显示「应用没跑(无心跳) / 卡在某阶段 / vite:preloadError」。纯附加、不改行为。
+function boot(stage, extra) {
+  try {
+    toParent("boot", Object.assign({ stage, t: Date.now(), mode: LOCK ? "lock" : (FULL ? "full" : "none") }, extra || {}));
+  } catch (e) { /* 取证失败不阻断 */ }
+}
+try {
+  window.addEventListener("vite:preloadError", (e) => boot("error", { src: "vite:preloadError", message: String((e && e.payload) || "").slice(0, 160) }));
+  window.addEventListener("error", (e) => boot("error", { src: "window.error", message: String((e && e.message) || "").slice(0, 160) }));
+  window.addEventListener("unhandledrejection", (e) => boot("error", { src: "unhandledrejection", message: String((e && e.reason && e.reason.message) || (e && e.reason) || "").slice(0, 160) }));
+} catch (e) { /* 老浏览器无这些事件 */ }
+boot("module:loaded");
 
 // 序列化当前图为 ComfyUI 工作流 JSON（含用户改过的 widget 值）
 function serialize() {
@@ -267,6 +291,37 @@ function applyOps(ops) {
         const w = (n.widgets || []).find((x) => x.name === op.input);
         if (!w) { r.msg = "未找到该 widget"; results.push(r); continue; }
         w.value = op.value;
+        // 🔴 改完 value 必须把改动推给 ComfyUI（2026-11-30 用户实锤：
+        // 「AI 编排写进去的提示词没生效，出图还是原提示词」）。
+        //
+        // ComfyUI 的 widget 值有三处副本：① widget 对象自身的 value（决定 graphToPrompt
+        // 序列化什么）；② DOM 上 textarea/input 的显示值；③ 节点的隐藏 input 缓存。
+        // 只改 ① 时，后续任何一次「从 DOM 回读」或「按 inputs 重建」都会把旧值写回去；
+        // 而且 LoraManager 这类把文本存在 hidden input 里的节点更是完全读不到新值。
+        //
+        // 顺序有讲究：先写隐藏 input（graphToPrompt 的真源），再走 ComfyUI 自己的
+        // setWidgetValue（它会同步 DOM + 触发 widget 的 callback，例如把文本框内容
+        // 转写到 hidden input —— 这是「编辑器里能看见但出图还是旧值」的关键一环）。
+        try {
+          const hidden = (n.inputs || []).find((i) => i.name === op.input);
+          if (hidden && typeof op.value !== "object") hidden.value = op.value;
+        } catch (e) { /* 隐藏 input 不存在就跳过，不阻断 */ }
+        try {
+          if (typeof n.setWidgetValue === "function") {
+            n.setWidgetValue(op.input, op.value);
+          } else if (typeof w.callback === "function") {
+            w.callback(op.value, app.canvas, n, null, null);
+          }
+        } catch (e) {
+          // callback 抛错不代表值没写上（有些节点 callback 依赖画布交互上下文），
+          // 值已在 ① 里设过，仍算写入成功，但把异常记进结果便于排查。
+          r.msg = `已写值但回调报错：${String((e && e.message) || e)}`;
+        }
+        // 让 LiteGraph 重绘该节点，避免界面仍显示旧文本让用户以为没改
+        try {
+          n.setDirtyCanvas?.(true, true);
+          app.graph?.setDirtyCanvas?.(true, true);
+        } catch (e) { /* 重绘失败不影响数据 */ }
         r.ok = true;
       } else if (op.action === "set_image") {
         // 先看 input 是不是连线口
@@ -384,6 +439,194 @@ function keepOnly(exposedIds) {
   app.graph.setDirtyCanvas(true, true);
 }
 
+// 同一文档、同一 graph、N 个独立 LiteGraph 画布。每个画布只绘制自己的节点，
+// 各自按满宽等比适配；不移动节点、不删连线，原生 graphToPrompt 仍捕获完整拓扑。
+let sharedCanvases = [];
+let sharedDrawTimer = null;
+let sharedLayoutNodeIds = [];
+let sharedLayoutKey = "";
+
+function restoreCanvasPatch(canvas, key) {
+  if (!canvas || !canvas.__laf_originals || !(key in canvas.__laf_originals)) return;
+  canvas[key] = canvas.__laf_originals[key];
+}
+
+function destroySharedCanvases() {
+  const primary = app && app.canvas;
+  for (const widget of document.querySelectorAll(".dom-widget")) {
+    const host = widget.parentElement;
+    if (host && host.__laf_original_style !== undefined) {
+      if (host.__laf_original_style) host.setAttribute("style", host.__laf_original_style);
+      else host.removeAttribute("style");
+      delete host.__laf_original_style;
+    }
+  }
+  for (const canvas of sharedCanvases) {
+    if (!canvas || canvas === primary) continue;
+    try { canvas.unbindEvents?.(); } catch (e) {}
+    try { canvas.graph?.detachCanvas(canvas); } catch (e) {}
+    try { canvas.canvas?.remove(); } catch (e) {}
+  }
+  sharedCanvases = [];
+  if (primary) {
+    restoreCanvasPatch(primary, "computeVisibleNodes");
+    restoreCanvasPatch(primary, "drawGroups");
+    restoreCanvasPatch(primary, "onDrawForeground");
+    restoreCanvasPatch(primary, "processContextMenu");
+    delete primary.__laf_node_id;
+    delete primary.__laf_locked;
+    const el = primary.canvas;
+    if (el && el.__laf_original_style !== undefined) {
+      if (el.__laf_original_style) el.setAttribute("style", el.__laf_original_style);
+      else el.removeAttribute("style");
+    }
+    const container = el && el.parentElement;
+    if (container && container.__laf_original_style !== undefined) {
+      if (container.__laf_original_style) container.setAttribute("style", container.__laf_original_style);
+      else container.removeAttribute("style");
+    }
+    try { app.graph?.attachCanvas(primary); } catch (e) {}
+  }
+  sharedLayoutNodeIds = [];
+  sharedLayoutKey = "";
+}
+
+function sharedCanvasList() {
+  const primary = app && app.canvas;
+  return primary ? [primary, ...sharedCanvases.filter((canvas) => canvas !== primary)] : sharedCanvases;
+}
+
+function prepareSharedCanvas(canvas, node, width, height, y) {
+  const el = canvas.canvas;
+  if (!el || !node) return;
+  if (canvas === app.canvas && el.__laf_original_style === undefined) {
+    el.__laf_original_style = el.getAttribute("style") || "";
+  }
+  if (!canvas.__laf_node_id) {
+    canvas.__laf_originals = {
+      computeVisibleNodes: canvas.computeVisibleNodes,
+      drawGroups: canvas.drawGroups,
+      onDrawForeground: canvas.onDrawForeground,
+      processContextMenu: canvas.processContextMenu,
+    };
+    const computeVisibleNodes = canvas.computeVisibleNodes.bind(canvas);
+    canvas.computeVisibleNodes = function (nodes, visible) {
+      return computeVisibleNodes([node], visible);
+    };
+    canvas.drawGroups = () => {};
+    if (canvas === app.canvas) {
+      const foreground = canvas.__laf_originals.onDrawForeground;
+      canvas.onDrawForeground = function (...args) {
+        const result = foreground && foreground.apply(this, args);
+        if (loadedShared) positionSharedDomWidgets();
+        return result;
+      };
+    }
+  }
+  canvas.__laf_node_id = node.id;
+  el.__laf_canvas_instance = canvas;
+  el.dataset.lafNodeId = String(node.id);
+  el.style.position = "absolute";
+  el.style.left = "0";
+  el.style.setProperty("top", `${y}px`, "important");
+  el.style.width = `${width}px`;
+  el.style.height = `${height}px`;
+  el.style.display = "block";
+  canvas.autoresize = false;
+  canvas.links_render_mode = LiteGraph.HIDDEN_LINK;
+  canvas.render_execution_order = false;
+  canvas.show_info = false;
+  canvas.resize(width, height);
+  const nodeWidth = Number(node.size?.[0] || 200);
+  const nodeHeight = Number(node.computedHeight || node.size?.[1] || 100) + 30;
+  const pad = 12;
+  const scale = Math.min((width - pad * 2) / nodeWidth, (height - pad * 2) / nodeHeight);
+  const renderedWidth = nodeWidth * scale;
+  const renderedHeight = nodeHeight * scale;
+  const nodeX = Number(node.pos?.[0] || 0);
+  const nodeY = Number(node.pos?.[1] || 0);
+  canvas.ds.scale = scale;
+  canvas.ds.offset[0] = (width - renderedWidth) / (2 * scale) - nodeX;
+  canvas.ds.offset[1] = (height - renderedHeight) / (2 * scale) - nodeY + 30;
+  canvas.setDirty(true, true);
+  try { canvas.draw(true, true); } catch (e) {}
+}
+
+function arrangeSelectedNodes(exposedIds) {
+  if (!Array.isArray(exposedIds) || exposedIds.length === 0 || !app.canvas) return;
+  // 节点解析失败不能静默 filter(Boolean) 丢掉：那样 frames 少于所选数，父页面整份拒收
+  // → 只剩空画布。改为显式收集缺失 id 并回传，让父页面保留已画出的框并标出缺哪个。
+  const missingIds = [];
+  const nodes = [];
+  for (const id of exposedIds) {
+    const node = app.graph.getNodeById(Number(id));
+    if (node) nodes.push(node);
+    else missingIds.push(String(id));
+  }
+  if (!nodes.length) {
+    toParent("shared_layout", { mode: "stacked", width: 0, height: 0, frames: [], missingIds });
+    return;
+  }
+  const primary = app.canvas;
+  const container = primary.canvas.parentElement;
+  if (container.__laf_original_style === undefined) container.__laf_original_style = container.getAttribute("style") || "";
+  const width = container.clientWidth || primary.canvas.getBoundingClientRect().width;
+  if (width < 50) return;
+  const ids = nodes.map((node) => String(node.id));
+  const layoutKey = JSON.stringify([width, nodes.map((node) => [
+    node.id, node.size?.[0], node.size?.[1], node.computedHeight,
+  ])]);
+  if (layoutKey === sharedLayoutKey && sharedCanvasList().length === nodes.length) return;
+  const reuse = sharedLayoutNodeIds.join("|") === ids.join("|")
+    && sharedCanvasList().length === nodes.length
+    && container.clientWidth === width;
+  if (!reuse) destroySharedCanvases();
+  const gap = 16;
+  const frames = [];
+  let y = 0;
+  const canvases = reuse ? sharedCanvasList() : [primary];
+  nodes.forEach((node, index) => {
+    const nodeWidth = Number(node.size?.[0] || 200);
+    const nodeHeight = Number(node.computedHeight || node.size?.[1] || 100) + 30;
+    const height = Math.max(80, Math.round(width * nodeHeight / nodeWidth));
+    let canvas = canvases[index];
+    if (!canvas) {
+      const el = document.createElement("canvas");
+      el.className = "litegraph laf-node-canvas";
+      container.appendChild(el);
+      const Ctor = LiteGraph.LGraphCanvas || globalThis.LGraphCanvas;
+      canvas = new Ctor(el, app.graph, { skip_render: true, skip_events: false });
+      sharedCanvases.push(canvas);
+      canvases.push(canvas);
+    }
+    prepareSharedCanvas(canvas, node, width, height, y);
+    frames.push({ id: String(node.id), y, w: width, h: height });
+    y += height + gap;
+  });
+  const height = Math.max(0, y - gap);
+  container.style.setProperty("height", `${height}px`, "important");
+  container.style.setProperty("overflow", "hidden", "important");
+  try { app.graph.attachCanvas(primary); } catch (e) {}
+  if (!sharedDrawTimer) {
+    sharedDrawTimer = setInterval(() => {
+      if (!loadedShared) return;
+      for (const canvas of sharedCanvases) {
+        if (canvas.dirty_canvas || canvas.dirty_bgcanvas) {
+          try { canvas.draw(false, false); } catch (e) {}
+        }
+      }
+      if (sharedLayoutNodeIds.length) arrangeSelectedNodes(sharedLayoutNodeIds);
+      positionSharedDomWidgets();
+    }, 50);
+  }
+  try { lockCanvas(); } catch (e) {}
+  try { lockSharedViewport(); } catch (e) {}
+  sharedLayoutNodeIds = ids;
+  sharedLayoutKey = layoutKey;
+  positionSharedDomWidgets();
+  toParent("shared_layout", { mode: "stacked", width, height, frames, missingIds });
+}
+
 // PLACEHOLDER_LOCK
 
 // 关闭多余的工作流标签页：每次 loadGraphData 都会新建一个 "Unsaved Workflow" 临时标签，
@@ -435,35 +678,94 @@ async function closeExtraWorkflows() {
 }
 
 
+// slot 菜单已由节点扩展创建；部分扩展仍以 undefined 继续创建结构菜单。
+function callCanvasContextMenu(original, node, event) {
+  const ContextMenu = LiteGraph.ContextMenu;
+  LiteGraph.ContextMenu = function (values, options) {
+    if (!Array.isArray(values)) return;
+    return ContextMenu.apply(this, arguments);
+  };
+  try {
+    return original(node, event);
+  } finally {
+    LiteGraph.ContextMenu = ContextMenu;
+  }
+}
+
 // 锁定画布交互：禁止移动节点、连线、增删；保留 widget 点击、滚轮缩放、拖视角
 function lockCanvas() {
-  const c = app.canvas;
-  if (!c) return;
-  c.allow_dragnodes = false;        // 不能移动节点
-  c.allow_reconnect_links = false;  // 不能改连线
-  c.allow_searchbox = false;        // 双击不弹搜索建节点
-  c.allow_interaction = true;       // 保留 widget 交互
-  c.read_only = false;              // read_only 会连 widget 一起锁，故不开
-  c.connections_width = c.connections_width || 3;
-  // 屏蔽右键增删菜单
-  c.getCanvasMenuOptions = () => [];
-  c.getNodeMenuOptions = () => [];
-  c.getExtraMenuOptions = () => [];
-  // 屏蔽双击节点/画布弹出的搜索建节点
-  c.processNodeDblClick = () => {};
-  c.showSearchBox = () => {};
-  c.showConnectionMenu = () => {};
-  // 任何已发起的连线都立即丢弃（双保险）
-  if ("connecting_links" in c) c.connecting_links = null;
-  c.connecting_node = null;
-  // 屏蔽 Delete / Backspace 删节点
-  const origKey = c.processKey ? c.processKey.bind(c) : null;
-  c.processKey = function (e) {
-    if (e.type === "keydown" && (e.key === "Delete" || e.key === "Backspace")) {
-      return; // 吞掉删除键
+  for (const c of sharedCanvasList()) {
+    if (!c || c.__laf_locked) continue;
+    c.__laf_locked = true;
+    c.allow_dragnodes = false;        // 不能移动节点
+    c.allow_reconnect_links = false;  // 不能改连线
+    c.allow_searchbox = false;        // 双击不弹搜索建节点
+    c.allow_interaction = true;       // 保留 widget 交互
+    c.read_only = false;              // read_only 会连 widget 一起锁，故不开
+    c.connections_width = c.connections_width || 3;
+    // 新版 ComfyUI 在 pointerup 内直接调用 processContextMenu，不经过 DOM contextmenu；
+    // 只在真实 widget 坐标放行，节点/画布空白的结构菜单在入口就结束。
+    c.__laf_originals = c.__laf_originals || {};
+    if (!("processContextMenu" in c.__laf_originals)) {
+      c.__laf_originals.processContextMenu = c.processContextMenu;
     }
-    if (origKey) return origKey(e);
-  };
+    const origContextMenu = c.__laf_originals.processContextMenu
+      ? c.__laf_originals.processContextMenu.bind(c) : null;
+    c.processContextMenu = function (node, event) {
+      let onWidget = false;
+      try {
+        onWidget = !!event && isCanvasWidgetAtClient(event, c);
+      } catch (e) {}
+      if (origContextMenu && onWidget) return callCanvasContextMenu(origContextMenu, node, event);
+    };
+    // 屏蔽右键增删菜单
+    c.getCanvasMenuOptions = () => [];
+    c.getNodeMenuOptions = () => [];
+    c.getExtraMenuOptions = () => [];
+    // 屏蔽双击节点/画布弹出的搜索建节点
+    c.processNodeDblClick = () => {};
+    c.showSearchBox = () => {};
+    c.showConnectionMenu = () => {};
+    // 任何已发起的连线都立即丢弃（双保险）
+    if ("connecting_links" in c) c.connecting_links = null;
+    c.connecting_node = null;
+    // 屏蔽 Delete / Backspace 删节点
+    const origKey = c.processKey ? c.processKey.bind(c) : null;
+    c.processKey = function (e) {
+      if (e.type === "keydown" && (e.key === "Delete" || e.key === "Backspace")) {
+        return; // 吞掉删除键
+      }
+      if (origKey) return origKey(e);
+    };
+  }
+}
+
+// 每个节点画布独立锁定：空白处平移或滚轮缩放不能破坏该框的节点适配。
+function lockSharedViewport() {
+  for (const canvas of sharedCanvasList()) {
+  const el = canvas && canvas.canvas;
+  if (!el) continue;
+  if (el.__laf_shared_viewport) continue;
+  el.__laf_shared_viewport = true;
+  el.addEventListener("pointerdown", (event) => {
+    if (!loadedShared) return;
+    if (event.button === 0 && !isCanvasWidgetAtClient(event, canvas)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  el.addEventListener("wheel", (event) => {
+    if (!loadedShared) return;
+    if (event.ctrlKey || event.metaKey) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (!isCanvasWidgetAtClient(event, canvas)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, { passive: false, capture: true });
+  }
 }
 
 // 隐藏 ComfyUI 自带的菜单栏/侧边栏/工作流标签页/任务队列/底部控件，让画布只剩节点
@@ -494,7 +796,8 @@ function hideChrome() {
        2147483000 —— 不提上来就会藏到画布底下，表现为「点了没反应、选不了模型」。
        这里用 CSS 兜第一帧，MutationObserver 里的 promotePopup 兜后续动态挂载。 */
     .litecontextmenu, .litegraph.litecontextmenu, .litemenubar-panel,
-    .p-autocomplete-overlay, .graphdialog, .comfy-modal {
+    .p-autocomplete-overlay, .p-tooltip, .graphdialog, .comfy-modal,
+    .aa-ui-popover, .aa-ui-context-menu, .aa-ui-dialog-backdrop {
       z-index: 2147483400 !important;
       visibility: visible !important;
       pointer-events: auto !important;
@@ -533,6 +836,8 @@ function hideChrome() {
 // 挂在 document.body 上 —— 既会被 isolateCanvas 当成兄弟隐藏，
 // 又因自身 z-index 只有 9999（画布容器是 2147483000）而藏到画布底下。两个都得治。
 const POPUP_SELECTOR = [
+  ".dom-widget",               // 自定义节点的 DOM widget 容器（可能直接挂在 body）
+  ".lm-popover",                // LoRA Manager 的 Quick Picker／信息卡等 body 级浮层
   ".litecontextmenu",          // litegraph combo/右键菜单（模型下拉就是它）
   ".litegraph.litecontextmenu",
   ".litemenubar-panel",
@@ -540,6 +845,15 @@ const POPUP_SELECTOR = [
   ".p-tooltip",
   ".graphdialog",              // litegraph 数值/文本输入弹窗（双击 widget 改值）
   ".comfy-modal",
+  ".aa-ui-popover",            // Aaalice 分辨率预设等 DOM widget 的锚定弹层
+  ".aa-ui-context-menu",       // Aaalice LoRA list 的 Add LoRA 等节点内部菜单
+  ".aa-ui-dialog-backdrop",    // Aaalice 控件自己的对话框
+].join(",");
+
+const PROTECTED_INTERACTION_SELECTOR = [
+  ".dom-widget", ".aa-control", ".aa-resolution-preset", ".aa-prompt-selector",
+  ".aa-ui-popover", ".aa-ui-context-menu", ".aa-ui-dialog-backdrop",
+  "input", "textarea", "select", "[contenteditable=\"true\"]",
 ].join(",");
 
 function isPopupLayer(el) {
@@ -555,9 +869,13 @@ function promotePopup(el) {
     if (el.style.getPropertyValue("z-index") !== POPUP_Z) {
       el.style.setProperty("z-index", POPUP_Z, "important");
     }
-    // 之前若被 isolateCanvas 误隐藏过，这里恢复（只清我们自己加的内联 none）
-    if (el.style.getPropertyValue("display") === "none") {
-      el.style.removeProperty("display");
+    // display:none 也可能是控件自主状态，只有带隔离标记才恢复。
+    const isolated = el.__laf_isolated_display;
+    if (isolated && el.style.getPropertyValue("display") === "none"
+      && el.style.getPropertyPriority("display") === "important") {
+      if (isolated.value) el.style.setProperty("display", isolated.value, isolated.priority);
+      else el.style.removeProperty("display");
+      delete el.__laf_isolated_display;
     }
   } catch (e) {}
 }
@@ -565,6 +883,48 @@ function promotePopup(el) {
 // 全文档扫一遍弹出层并提权。比在 hideEl 里对每个兄弟做 querySelector 便宜得多
 // （那会在每次 DOM 变动 × 每个兄弟上重复遍历子树），也能覆盖「弹出层挂在已隐藏容器里」
 // 这种 hideEl 白名单救不回来的情况。
+// DOM widget 的 Vue 可见性按单视口判定；共享视口下节点已移出它的可见集，
+// 必须按所选节点的新坐标直接同步，否则控件仍停在旧节点位置且不可交互。
+function positionSharedDomWidgets() {
+  if (!loadedShared || !Array.isArray(loadedExposedIds)) return;
+  const canvases = sharedCanvasList();
+  const owned = new Set();
+  loadedExposedIds.forEach((id, index) => {
+    const c = canvases[index];
+    const node = app.graph.getNodeById(Number(id));
+    if (!c || !node || !Array.isArray(node.widgets)) return;
+    const rect = c.canvas.getBoundingClientRect();
+    for (const widget of node.widgets) {
+      let el = null;
+      try { el = widget.element && widget.element.closest(".dom-widget"); } catch (e) {}
+      if (!el) continue;
+      owned.add(el);
+      const host = el.parentElement;
+      if (host && host !== document.body) {
+        if (host.__laf_original_style === undefined) host.__laf_original_style = host.getAttribute("style") || "";
+        host.style.setProperty("position", "relative", "important");
+        host.style.setProperty("z-index", POPUP_Z, "important");
+      }
+      const margin = Number(widget.margin || 0);
+      const widgetWidth = Math.max(0, Number((widget.width ?? node.size?.[0]) || 0) - margin * 2);
+      const widgetHeight = Math.max(0, Number(widget.computedHeight ?? 50) - margin * 2);
+      const x = (node.pos[0] + c.ds.offset[0] + margin) * c.ds.scale + rect.left;
+      const y = (node.pos[1] + c.ds.offset[1] + margin + Number(widget.y || 0)) * c.ds.scale + rect.top;
+      el.style.setProperty("width", `${widgetWidth}px`, "important");
+      el.style.setProperty("height", `${widgetHeight}px`, "important");
+      el.style.display = "block";
+      el.style.visibility = "visible";
+      el.style.setProperty("left", `${x}px`, "important");
+      el.style.setProperty("top", `${y}px`, "important");
+      el.style.setProperty("transform", `scale(${c.ds.scale})`, "important");
+      el.style.pointerEvents = "auto";
+    }
+  });
+  for (const el of document.querySelectorAll(".dom-widget")) {
+    if (!owned.has(el)) el.style.display = "none";
+  }
+}
+
 function promoteAllPopups() {
   let list;
   try { list = document.querySelectorAll(POPUP_SELECTOR); }
@@ -580,9 +940,15 @@ function hideEl(el) {
   if (el.id === "laf-ring") return;
   // widget 的下拉/输入弹窗不能隐藏，否则模型选不了
   if (isPopupLayer(el)) { promotePopup(el); return; }
-  if (el.style.getPropertyValue("display") !== "none") {
-    el.style.setProperty("display", "none", "important");
+  const display = el.style.getPropertyValue("display");
+  const priority = el.style.getPropertyPriority("display");
+  if (el.__laf_isolated_display && !(display === "none" && priority === "important")) {
+    delete el.__laf_isolated_display;
   }
+  if (!el.__laf_isolated_display) {
+    el.__laf_isolated_display = { value: display, priority };
+  }
+  el.style.setProperty("display", "none", "important");
 }
 
 // 直接对“真实解析到的”画布容器元素套全屏覆盖样式（不靠猜 id/class 选择器，
@@ -701,9 +1067,15 @@ function commitSelect() {
   toParent("node_selected", { id: n.id, title: n.title || n.type || String(n.id), type: n.type || "" });
 }
 
-// 把客户端坐标换算成画布图坐标
-function clientToGraph(clientX, clientY) {
-  const c = app.canvas;
+function canvasAtEvent(event) {
+  const target = event && event.target;
+  if (target && target.__laf_canvas_instance) return target.__laf_canvas_instance;
+  return sharedCanvasList().find((canvas) => canvas && canvas.canvas === target) || app.canvas;
+}
+
+// 把客户端坐标换算到事件所在画布的图坐标
+function clientToGraph(clientX, clientY, canvas = app.canvas) {
+  const c = canvas;
   if (!c || !c.canvas) return null;
   const rect = c.canvas.getBoundingClientRect();
   const ds = c.ds || {};
@@ -713,15 +1085,15 @@ function clientToGraph(clientX, clientY) {
 }
 
 // 命中测试找到节点
-function nodeAtClient(clientX, clientY) {
-  const g = clientToGraph(clientX, clientY);
+function nodeAtClient(clientX, clientY, canvas = app.canvas) {
+  const g = clientToGraph(clientX, clientY, canvas);
   if (!g) return null;
   return app.graph.getNodeOnPos ? app.graph.getNodeOnPos(g[0], g[1], app.graph._nodes) : null;
 }
 
 // 命中测试是否点在某个组的标题栏（拖标题会移动整组节点，需禁止）
-function onGroupTitle(clientX, clientY) {
-  const g = clientToGraph(clientX, clientY);
+function onGroupTitle(clientX, clientY, canvas = app.canvas) {
+  const g = clientToGraph(clientX, clientY, canvas);
   if (!g) return false;
   const groups = (app.graph && app.graph._groups) || [];
   const fontSize = 24; // litegraph 组标题默认高度量级
@@ -738,9 +1110,9 @@ function onGroupTitle(clientX, clientY) {
 }
 
 // 是否点在某节点的输入/输出槽上（用于阻止拖拽改连线，但放行 widget）
-function isOnSlot(node, clientX, clientY) {
+function isOnSlot(node, clientX, clientY, canvas = app.canvas) {
   if (!node || !node.getSlotInPosition) return false;
-  const g = clientToGraph(clientX, clientY);
+  const g = clientToGraph(clientX, clientY, canvas);
   if (!g) return false;
   try {
     return !!node.getSlotInPosition(g[0], g[1]);
@@ -749,18 +1121,53 @@ function isOnSlot(node, clientX, clientY) {
   }
 }
 
-// 全局守卫：在 document 捕获阶段彻底拦截右键/中键与右键菜单（新版 Vue 菜单在 document 上监听，
-// 仅在 canvas 上拦截会漏，导致首次右键弹出菜单→黑屏）。只装一次。
+// 画布内绘制的 widget 也把事件目标报成 canvas，必须按坐标命中真实 widget；
+// 否则 rgthree 的 LoRA 行菜单会和节点结构菜单一起被吞掉。
+function isCanvasWidgetAtClient(event, canvas = canvasAtEvent(event)) {
+  const node = nodeAtClient(event.clientX, event.clientY, canvas);
+  if (!node || typeof node.getWidgetOnPos !== "function") return false;
+  const g = clientToGraph(event.clientX, event.clientY, canvas);
+  if (!g) return false;
+  try {
+    return !!node.getWidgetOnPos(g[0], g[1], true);
+  } catch (e) {
+    return false;
+  }
+}
+
+// 只拦截画布/节点空白的结构右键与中键；DOM widget 和画布内 widget 菜单放行。
+function shouldBlockCanvasButton(event, canvas) {
+  if (!canvas || !event || (event.button !== 2 && event.button !== 1)) return false;
+  const target = event.target;
+  if (target !== canvas) {
+    if (!target || typeof target.closest !== "function") return false;
+    if (target.closest(PROTECTED_INTERACTION_SELECTOR)) return false;
+    return false;
+  }
+  return event.button === 1 || !isCanvasWidgetAtClient(event);
+}
+
+// 画布内 widget 的右键动作在 pointerdown 已处理；随后的 contextmenu 只属于
+// LiteGraph 结构菜单，必须拦住，否则 easy-use 等扩展会同时尝试创建结构菜单。
+function shouldBlockContextMenu(event, canvas) {
+  return !!canvas && !!event && event.target === canvas;
+}
+
 let guardsInstalled = false;
 function installGlobalGuards() {
   if (guardsInstalled) return;
   guardsInstalled = true;
   const swallow = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
-  document.addEventListener("contextmenu", swallow, true);
-  document.addEventListener("auxclick", (e) => { if (e.button !== 0) swallow(e); }, true);
-  document.addEventListener("pointerdown", (e) => { if (e.button === 2 || e.button === 1) swallow(e); }, true);
-  document.addEventListener("mousedown", (e) => { if (e.button === 2 || e.button === 1) swallow(e); }, true);
-  document.addEventListener("pointerup", (e) => { if (e.button === 2 || e.button === 1) swallow(e); }, true);
+  const guard = (e) => {
+    const canvas = canvasAtEvent(e);
+    const blocked = e.type === "contextmenu" ? shouldBlockContextMenu(e, canvas && canvas.canvas) : shouldBlockCanvasButton(e, canvas && canvas.canvas);
+    if (blocked) swallow(e);
+  };
+  document.addEventListener("contextmenu", guard, true);
+  document.addEventListener("auxclick", guard, true);
+  document.addEventListener("pointerdown", guard, true);
+  document.addEventListener("mousedown", guard, true);
+  document.addEventListener("pointerup", guard, true);
 }
 
 function bindLongPress() {
@@ -774,7 +1181,10 @@ function bindLongPress() {
   el.addEventListener(
     "pointerdown",
     (e) => {
-      if (e.button === 2 || e.button === 1) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+      if (e.button === 2 || e.button === 1) {
+        if (shouldBlockCanvasButton(e, el)) { e.preventDefault(); e.stopImmediatePropagation(); }
+        return;
+      }
       if (e.button !== 0) return;
       // 点在组标题栏 → 阻止拖动整组节点（会弄乱工作流）
       if (onGroupTitle(e.clientX, e.clientY)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
@@ -874,18 +1284,26 @@ let soloNode = null;       // 单节点模式下当前展示的节点
 let resizeHooked = false;  // 是否已挂 resize 重新贴合
 let loadedWorkflow = null; // 本 iframe 的拓扑真源；捕获前用于抵御会话恢复/其他画布污染
 let loadedExposedIds = [];
+let loadedShared = false;
 
 let applyLoadRunning = false;
-async function applyLoad(workflow, exposedIds) {
+async function waitForCanvasStore() {
+  // ComfyUI 在 app.setup() 返回后才写 canvasStore.canvas 和 window.app；提前载图会触发 getCanvas: canvas is null。
+  while (window.app !== app) await new Promise((resolve) => setTimeout(resolve, 16));
+}
+async function applyLoad(workflow, exposedIds, shared = false) {
   // 防重入：watchdog 每 500ms 检查一次，若签名不一致会再次触发 applyLoad；而 loadGraphData
   // 已被互斥锁串行，多个 applyLoad 并发只会排队堆积同一次载图。已有载入在跑时直接跳过本次。
   if (applyLoadRunning) return;
   applyLoadRunning = true;
   try {
+  await waitForCanvasStore();
   loadedWorkflow = workflow;
   loadedExposedIds = Array.isArray(exposedIds) ? [...exposedIds] : [];
+  loadedShared = shared === true;
   // ② 载入目标工作流前再次清掉可能被恢复的残留——ComfyUI 部分插件在 graph.clear 后仍可能写回
   await clearComfyStorage();
+  try { destroySharedCanvases(); } catch (e) {}
   try { app.graph.clear(); } catch (e) {}
   selectedIds.clear();
   // 载图：某些扩展(reroute 等)可能在 loadGraphData 内部抛/挂起，加超时兜底，
@@ -903,13 +1321,29 @@ async function applyLoad(workflow, exposedIds) {
     console.error("[laf_lock] loadGraphData failed/timeout:", e);
   }
   // 以下均为外观/锁定处理，任一步抛错都不能影响 loaded 回传与后续 graphToPrompt
-  try { keepOnly(exposedIds); } catch (e) {}
-  // exposedIds 为空=编辑页全量选节点模式→启用长按选择；非空=对话页提取模式→禁用
+  // 完整拓扑模式不得 keepOnly：上游/下游节点与连线是原生 graphToPrompt 的必需输入。
+  try {
+    if (shared) arrangeSelectedNodes(exposedIds);
+    else keepOnly(exposedIds);
+  } catch (e) {}
+  // exposedIds 为空=编辑页全量选节点模式→启用长按选择；提取/共享模式均禁用。
   selectEnabled = !(exposedIds && exposedIds.length);
   try { lockCanvas(); } catch (e) {}
   try { bindLongPress(); } catch (e) {}
-  // 单节点模式：精确铺满该节点，并回传节点宽高比供父页面调整 iframe 尺寸
-  if (exposedIds && exposedIds.length === 1) {
+  if (shared) lockSharedViewport();
+  // 宽画布一次渲染多个节点视口；父页面用同一 iframe 的裁剪矩形呈现独立节点框。
+  if (shared) {
+    soloNode = null;
+    const fitShared = () => {
+      if (loadedShared) arrangeSelectedNodes(loadedExposedIds);
+    };
+    try { fitShared(); } catch (e) {}
+    for (const ms of [120, 350, 700, 1200]) setTimeout(fitShared, ms);
+    if (!resizeHooked) {
+      resizeHooked = true;
+      window.addEventListener("resize", () => setTimeout(fitShared, 50));
+    }
+  } else if (exposedIds && exposedIds.length === 1) {
     const n = app.graph.getNodeById(Number(exposedIds[0]));
     if (n) {
       soloNode = n;
@@ -988,8 +1422,12 @@ function fitNode(n) {
 // 计算全图节点包围盒（版本无关）：ComfyUI 新版 graph.getBounding 可能不存在，
 // 且 node.pos / node.size 可能是数组或 {0,1} 对象，统一用 [0]/[1] 属性访问。
 // 返回 [minX, minY, maxX, maxY]；无节点或数值非法返回 null。
-function graphBounds() {
-  const nodes = app.graph && app.graph._nodes ? app.graph._nodes : [];
+function graphBounds(onlyIds) {
+  let nodes = app.graph && app.graph._nodes ? app.graph._nodes : [];
+  if (Array.isArray(onlyIds) && onlyIds.length) {
+    const keep = new Set(onlyIds.map(String));
+    nodes = nodes.filter((n) => keep.has(String(n.id)));
+  }
   if (nodes.length === 0) return null;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const n of nodes) {
@@ -1009,14 +1447,14 @@ function graphBounds() {
 
 // 手动把整图收进视野（版本无关）：按 fitNode 同款公式设置 ds.scale / ds.offset 居中。
 // 不依赖 c.fitViewToContent / graph.getBounding（ComfyUI v0.31 实测没有）。
-function fitGraphToView() {
+function fitGraphToView(onlyIds) {
   const c = app.canvas;
   if (!c || !c.ds || !c.canvas || !app.graph) return false;
   const rect = c.canvas.getBoundingClientRect();
   const cw = rect.width || c.canvas.clientWidth || c.canvas.width;
   const ch = rect.height || c.canvas.clientHeight || c.canvas.height;
   if ((cw || 0) < 50 || (ch || 0) < 50) return false; // 布局未稳定，下一轮延迟再 fit
-  const b = graphBounds();
+  const b = graphBounds(onlyIds);
   if (!b || b.length < 4) return false;
   const minX = b[0], minY = b[1], maxX = b[2], maxY = b[3];
   const gw = Math.max(1, maxX - minX);
@@ -1036,7 +1474,7 @@ function fitGraphToView() {
 }
 
 // 缩放/平移使所有节点恰好可见
-function fitAll() {
+function fitAll(onlyIds) {
   const c = app.canvas;
   if (!c) return;
   // 画布尺寸未稳定（首次插入 DOM，rect 还是 0/极小）时不 fit，避免按错误尺寸缩放导致比例崩坏。
@@ -1045,25 +1483,25 @@ function fitAll() {
     if ((rect.width || 0) < 50 || (rect.height || 0) < 50) return;
   }
   // 手动居中优先（版本无关、可验证）；失败再尝试原生 fitToBounds，最后只重绘兜底。
-  if (fitGraphToView()) return;
+  if (fitGraphToView(onlyIds)) return;
   try {
-    const b = graphBounds();
+    const b = graphBounds(onlyIds);
     if (b && c.ds && typeof c.ds.fitToBounds === "function") {
       // ds.fitToBounds 收 [x, y, width, height]
       c.ds.fitToBounds([b[0], b[1], Math.max(1, b[2] - b[0]), Math.max(1, b[3] - b[1])], { animate: false });
       return;
     }
-    if (typeof c.fitViewToContent === "function") { c.fitViewToContent(); return; }
+    if (!onlyIds && typeof c.fitViewToContent === "function") { c.fitViewToContent(); return; }
   } catch (e) {}
   c.setDirty(true, true);
 }
 
 // 工作流内容签名：节点 id+类型 的有序串，用于判断当前画布是否就是我们指定的工作流。
 // 比单纯比节点数更可靠（两个工作流节点数相同也能区分）。
-function sigFromWorkflow(workflow, exposedIds) {
+function sigFromWorkflow(workflow, exposedIds, shared = false) {
   if (!workflow || !Array.isArray(workflow.nodes)) return "";
   let nodes = workflow.nodes;
-  if (exposedIds && exposedIds.length) {
+  if (!shared && exposedIds && exposedIds.length) {
     const keep = new Set(exposedIds.map(String));
     nodes = nodes.filter((n) => keep.has(String(n.id)));
   }
@@ -1081,9 +1519,9 @@ function sigFromGraph() {
     .join("|");
 }
 
-function startWatchdog(workflow, exposedIds) {
+function startWatchdog(workflow, exposedIds, shared = false) {
   if (watchdog) { clearInterval(watchdog); watchdog = null; }
-  const targetSig = sigFromWorkflow(workflow, exposedIds);
+  const targetSig = sigFromWorkflow(workflow, exposedIds, shared);
   if (!targetSig) return; // 无法生成签名则不守护
   let tries = 0;
   watchdog = setInterval(async () => {
@@ -1094,7 +1532,7 @@ function startWatchdog(workflow, exposedIds) {
     if (document.querySelector(POPUP_SELECTOR)) return;
     // 当前画布内容与目标工作流不一致 → 被 ComfyUI 会话恢复覆盖了 → 重新载入
     if (sigFromGraph() !== targetSig) {
-      await applyLoad(workflow, exposedIds);
+      await applyLoad(workflow, exposedIds, shared);
     }
     // 守护窗口 ~30s（原 8s）：ComfyUI 的会话恢复来自同源 localStorage/IndexedDB，
     // 而兄弟 iframe（同卡其它节点、同页其它卡）也在往同一份存储写它们裁剪后的单节点图，
@@ -1109,12 +1547,17 @@ if (LOCK) {
   app.registerExtension({
     name: "LocalAIFrontend.Lock",
     async setup() {
+      boot("setup:start");
       // ① 在 ComfyUI 初始化前先清掉上回会话残留的工作流，从源头消灭会话恢复覆盖
       installLoadGraphLock();
       installPersistenceBlocker();   // 先堵写，再清存量（否则清完又被自己写回去）
+      boot("persist:blocked");
+      boot("storage:clearing");
       await clearComfyStorage();
+      boot("storage:cleared");
       hideChrome();
       installGlobalGuards();
+      boot("guards:installed");
       // 收父窗口消息
       window.addEventListener("message", async (ev) => {
         const d = ev.data;
@@ -1124,16 +1567,20 @@ if (LOCK) {
           toParent("ready", {});
           return;
         }
+        if (d.type === "request_shared_layout") {
+          if (loadedShared) arrangeSelectedNodes(loadedExposedIds);
+          return;
+        }
         if (d.type === "load") {
-          // payload: { workflow, exposedIds }
-          // 固定显示选定工作流，并启动守护防止 ComfyUI 恢复上次会话工作流覆盖
-          // 大图载入可能在某扩展里抛异常，必须兜底——无论成败都回 loaded，否则父页面死等超时
+          // payload: { workflow, exposedIds, shared }；shared=true 保留完整拓扑并同屏展示所选节点。
+          // 大图载入可能在某扩展里抛异常，必须兜底——无论成败都回 loaded，否则父页面死等超时。
+          const shared = d.payload.shared === true;
           try {
-            await applyLoad(d.payload.workflow, d.payload.exposedIds);
+            await applyLoad(d.payload.workflow, d.payload.exposedIds, shared);
           } catch (e) {
             console.error("[laf_lock] applyLoad error:", e);
           }
-          try { startWatchdog(d.payload.workflow, d.payload.exposedIds); } catch (e) { /* ignore */ }
+          try { startWatchdog(d.payload.workflow, d.payload.exposedIds, shared); } catch (e) { /* ignore */ }
           toParent("loaded", { ok: true });
         } else if (d.type === "deselect") {
           // payload: { id } —— 从右侧列表移除某节点选择
@@ -1155,9 +1602,9 @@ if (LOCK) {
           // 用 ComfyUI 自带的 graphToPrompt() 生成 API 格式（与原生“运行”完全一致，
           // 正确处理 bypass/reroute/widget 顺序/seed 控件/自定义节点 JS 映射，避免自写转换器出错被 /prompt 拒绝）
           try {
-            const expected = sigFromWorkflow(loadedWorkflow, loadedExposedIds);
+            const expected = sigFromWorkflow(loadedWorkflow, loadedExposedIds, loadedShared);
             if (expected && sigFromGraph() !== expected) {
-              await applyLoad(loadedWorkflow, loadedExposedIds);
+              await applyLoad(loadedWorkflow, loadedExposedIds, loadedShared);
             }
             if (expected && sigFromGraph() !== expected) {
               throw new Error("工作流画布拓扑不完整");
@@ -1242,8 +1689,10 @@ if (LOCK) {
           toParent("ops_applied", { results });
         }
       });
+      boot("listener:attached");
       // 锁一次，载图后还会再锁
       lockCanvas();
+      boot("canvas:locked");
       toParent("ready", {});
     },
     async nodeCreated() {
@@ -1340,9 +1789,11 @@ if (FULL) {
   app.registerExtension({
     name: "LocalAIFrontend.Full",
     async setup() {
+      boot("full:setup:start");
       // ① 在 ComfyUI 初始化前先清掉上回会话残留（含 IndexedDB 中的执行后工作流）
       installLoadGraphLock();
       await clearComfyStorage();
+      boot("full:storage:cleared");
       window.addEventListener("message", async (ev) => {
         const d = ev.data;
         if (!d || d.target !== "laf_lock") return;
@@ -1398,6 +1849,7 @@ if (FULL) {
           closeExtraWorkflows().catch(() => {});
         }, ms);
       }
+      boot("full:setup:done");
       toParent("ready", {});
     },
   });

@@ -67,12 +67,17 @@ export function enqueueWorkflowBuild(args: BuildArgs): WorkflowBuildActivity {
   });
   return optimistic;
 }
-export function cancelWorkflowBuild(id: string) {
+export function cancelWorkflowBuild(id: string): Promise<void> {
   const item = cache.get(id);
-  if (!item) return;
+  if (!item) return Promise.resolve();
   cache.set(id, { ...item, status: "cancelled", error: "已停止" }); publish();
-  if (id.startsWith("pending-")) cancelledPending.add(id);
-  else void cancelWorkflowBuildTask(id).then((task) => { cache.set(task.id, fromTask(task)); publish(); }).catch(() => {});
+  if (id.startsWith("pending-")) {
+    cancelledPending.add(id);
+    return Promise.resolve();
+  }
+  return cancelWorkflowBuildTask(id)
+    .then((task) => { cache.set(task.id, fromTask(task)); publish(); })
+    .catch(() => {});
 }
 export function listWorkflowBuildActivities() { ensurePolling(); return [...cache.values()]; }
 export function subscribeWorkflowBuildActivities(listener: (items: WorkflowBuildActivity[]) => void) {

@@ -92,6 +92,30 @@ def gen_profile_prompt(req: ProfilePromptRequest) -> dict[str, object]:
     from app.services import image_prompt_profiles
 
     kind, record, template_id = _resolve_image_template(req.profile)
+    if kind == "moss_caption":
+        # 第 143 刀续（2026-11-22 用户定案「外貌基础取条目，服装状态取剧情和表格」）：
+        # 重试链的 scene 是**烤进 retryArgs 的旧值**（appearance 可能是表格旧 digest
+        # 「黑色长发」）⇒ 编译前按 actor 强制重取条目【外貌】权威段
+        # （repo_visual_profiles 按角色名查询，实测稳定命中）。失败保留旧 appearance。
+        try:
+            from app.services import repo_meta as _repo_meta
+            from app.services import scene_illustration as _scene_illustration
+            _settings = (_repo_meta.load_user_state().get("settings") or {})
+            _out = str(_settings.get("outputDir") or "")
+            _repo = str(req.scene.get("repo_id") or req.scene.get("thread_id") or "")
+            _raw_actors = req.scene.get("actors")
+            _actor_names = (
+                [str(a).strip() for a in _raw_actors]
+                if isinstance(_raw_actors, (list, tuple)) else []
+            )
+            if _out and _repo:
+                _scene_illustration.refresh_entry_appearance(
+                    req.scene,
+                    actors=_actor_names,
+                    output_dir=_out, repo_id=_repo,
+                )
+        except Exception:  # noqa: BLE001 [EXC-保留] 权威重取失败保留旧 appearance
+            pass
     overrides = _image_template_overrides(kind, record)
     try:
         result = image_prompt_profiles.generate_result(
@@ -224,10 +248,12 @@ def gen_frame_prompts(req: FramePromptsRequest) -> dict[str, object]:
     kind, record, template_id = _resolve_image_template(req.profile)
     overrides = _image_template_overrides(kind, record)
     try:
+        from app.services.output_lang import output_lang_from_state
+        scene_with_lang = {**req.scene, "output_lang": output_lang_from_state()}
         diagnostics: dict[str, object] = {}
         frames = image_prompt_profiles.generate_frame_prompts(
             kind,
-            req.scene,
+            scene_with_lang,
             req.frames,
             lambda system, user: chat(
                 req.base_url, req.api_key, req.model,
@@ -511,3 +537,74 @@ def workflow_ports(req: WorkflowPortsRequest) -> dict[str, object]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except workflow_port_planner.WorkflowPortPlanResponseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+class WorkflowPortsAsyncRequest(WorkflowPortsRequest):
+    thread_id: str = ""            # 会话 id：任务归属 + 结果写回快照的定位键
+    message_id: str = ""           # 占位消息 id：结果写回这一条（不追加幽灵消息）
+    card_id: str = ""              # 目标工作流卡 id：计划卡「应用」按它找画布，必须随结果落快照
+
+
+def _plan_runner(req: WorkflowPortsAsyncRequest):
+    """构造后台任务体：延迟解析依赖，避免路由模块顶层耦合。"""
+    from app.services import workflow_port_planner
+
+    def run() -> dict[str, object]:
+        return workflow_port_planner.plan(
+            scene=req.scene, image_count=req.image_count, node_schema=req.node_schema,
+            model_name=req.model_name, style=req.style, style_template=req.style_template,
+            force=req.force, repo_id=req.repo_id, base_url=req.base_url,
+            api_key=req.api_key, model=req.model, proxy=req.proxy, chat_fn=chat,
+        )
+
+    return run
+
+
+@router.post("/workflow-ports/async")
+def workflow_ports_async(req: WorkflowPortsAsyncRequest) -> dict[str, object]:
+    """编排的**后台版**：立刻返回 task_id，规划在服务端线程里跑完并写回快照。
+
+    为什么要异步（2026-11-29）：同步版的结果只活在前端那个 Promise 里，用户切到
+    别的页面（组件卸载）就没人接结果，重新挂载时又被判成「编排已中断」。改成后台
+    任务后，切页面不影响执行，切回来轮询即可拿到计划卡。详见
+    `services/workflow_plan_task` 模块头。
+    """
+    from app.services import workflow_plan_task
+
+    if not req.thread_id or not req.message_id:
+        raise HTTPException(status_code=400, detail="缺少 thread_id / message_id，无法后台执行")
+
+    # 先是可确定性失败（空需求/无节点结构），同步抛 400，不必开线程。
+    if not req.scene.strip() and req.image_count == 0:
+        raise HTTPException(status_code=400, detail="内容为空")
+    if not req.node_schema:
+        raise HTTPException(status_code=400, detail="没有可操作的节点结构")
+
+    try:
+        task = workflow_plan_task.start(
+            req.thread_id, req.message_id, _plan_runner(req), card_id=req.card_id,
+        )
+    except workflow_plan_task.PlanTaskBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"task_id": task.task_id, "status": task.status}
+
+
+@router.get("/workflow-ports/running")
+def workflow_ports_running() -> dict[str, object]:
+    """在跑的编排任务列表：后台活动面板据此显示「编排中」并可点击跳回会话。"""
+    from app.services import workflow_plan_task
+
+    return {"items": workflow_plan_task.running_items()}
+
+
+@router.get("/workflow-ports/task/{task_id}")
+def workflow_ports_task(task_id: str) -> dict[str, object]:
+    """查询后台编排任务状态；done 时带回 plan，failed 时带回 error。"""
+    from app.services import workflow_plan_task
+
+    task = workflow_plan_task.get(task_id)
+    if task is None:
+        # 404 而不是空结果：任务表只在内存，进程重启/超龄清理后确实查不到，
+        # 前端据此把占位如实改成「已中断」，不能继续显示"正在编排"骗人。
+        raise HTTPException(status_code=404, detail="编排任务不存在或已过期")
+    return task.as_payload()

@@ -200,6 +200,33 @@ def apply_task_result(session_id: str, task_id: str, mode: str, need: str,
         return True
 
 
+def apply_task_cancelled(session_id: str, task_id: str, need: str) -> bool:
+    """把用户主动取消的搭建任务幂等写入会话；不写结果、不动画布。
+
+    取消也是一轮对话的终态。若只把任务标成 cancelled 而不落会话，
+    前端会看到「思考中」凭空消失、用户消息后面永远没有回复，像是链路断了。
+    """
+    with _session_lock(session_id):
+        session = get_session(session_id)
+        if session is None:
+            return False
+        raw_msgs = session.get("msgs")
+        msgs: list[object] = raw_msgs if isinstance(raw_msgs, list) else []
+        if any(isinstance(msg, dict) and msg.get("task_id") == task_id for msg in msgs):
+            return True
+        need_text = str(need or "").strip() or "未填写要求"
+        msgs.append({
+            "id": uuid4().hex,
+            "task_id": task_id,
+            "role": "assistant",
+            "text": f"已停止本次搭建：{need_text}。未改动画布，可修改要求后重新发送。",
+        })
+        session["msgs"] = msgs
+        session["updated_at"] = int(time.time() * 1000)
+        _write_session(session)
+        return True
+
+
 def delete_session(sess_id: str) -> bool:
     """删除会话文件。不存在返回 False。"""
     with _session_lock(sess_id):

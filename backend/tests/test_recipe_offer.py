@@ -104,10 +104,10 @@ def test_同一请求不重复询问(monkeypatch, tmp_path):
     try:
         first = ag.plan_compiler_node(
             {"user_text": task, "images": [], "_ctx": dict(ctx, message=task)})
-        assert "要不要为它固化成一条" in first["result_text"]
+        assert "保存成一个新的 skill" in first["result_text"]
         second = ag.plan_compiler_node(
             {"user_text": task, "images": [], "_ctx": dict(ctx, message=task)})
-        assert "要不要为它固化成一条" not in second["result_text"]
+        assert "保存成一个新的 skill" not in second["result_text"]
     finally:
         for lease in capability_sandbox.active():
             capability_sandbox.revoke(lease["id"])
@@ -133,3 +133,38 @@ def test_未抑制时不走抑制分支(monkeypatch, tmp_path):
     ag._fabric_finalize(_Done(), "整理设定文档", [], {}, str(tmp_path))
     statuses = [d.get("status") for e, d in events if e == "fabric.solidified"]
     assert statuses and statuses[0] != "suppressed"
+
+
+def test_命中现成skill时不弹固化询问(monkeypatch, tmp_path):
+    """2026-12-04 用户实锤：说了「用 skills 按模板批量重绘」却弹「要不要固化流程」，
+    且没认出已有的 curing-01-batch-image 技能。命中现成技能应跳过询问（与斜杠调用同处理）。"""
+    from app.services import recipe_match
+    _iso(monkeypatch, tmp_path)
+    monkeypatch.setattr(recipe_match, "match_skill",
+                        lambda _text: {"name": "固化01-批量生图规范",
+                                       "skill": "curing-01-batch-image"})
+    events: list = []
+    monkeypatch.setattr(ag.run_trace, "emit",
+                        lambda _ctx, event, **data: events.append((event, data)))
+    out = ag._pc_ask_recipe_offer(
+        {"thread_id": "t1"}, output_dir=str(tmp_path), trace=[],
+        intent_text="用 skills 按模板批量重绘一批图",
+        judge_text="生成一份角色外貌综合文档", recovered=None)
+    # 命中技能 → 不弹询问
+    assert out is None
+    assert any(e == "skill.matched_for_offer" and d.get("status") == "skip_offer"
+               for e, d in events)
+
+
+def test_未命中skill仍弹固化询问(monkeypatch, tmp_path):
+    """没有现成 skill 覆盖、清单也无同类时，仍照常弹询问（回到原行为）。"""
+    from app.services import recipe_match
+    _iso(monkeypatch, tmp_path)
+    monkeypatch.setattr(recipe_match, "match_skill", lambda _text: None)
+    monkeypatch.setattr(recipe_match, "is_solidifiable", lambda _text: True)
+    monkeypatch.setattr(recipe_match, "similar_recipe", lambda _text: (None, 0.0))
+    out = ag._pc_ask_recipe_offer(
+        {"thread_id": "t2"}, output_dir=str(tmp_path), trace=[],
+        intent_text="整理这批文档", judge_text="整理文档", recovered=None)
+    assert out is not None
+    assert "保存成一个新的 skill" in out["result_text"]

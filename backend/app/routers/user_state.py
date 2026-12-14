@@ -17,14 +17,19 @@ setting_str_from_state / user_state_path），本路由的三处内联自读已�
 """
 from pathlib import Path
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
 from app.config import DATA_DIR
-from app.services import mobile_local_models, repo_meta
+from app.services import mobile_local_models, remote_gate, repo_meta, upload_guard
 from app.services.secret_fields import keep_stored_secrets
 
 router = APIRouter()
+
+# 上传读闸上限（「读多大」的域属主；「怎么读」在 upload_guard）：
+# 背景媒体是图或视频循环，给到 200MB；参考音轨（角色配音样本）100MB。
+_BG_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_VOICE_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 @router.get("/proxy-status")
 def proxy_status(search: bool = False) -> dict:
     """「继承全局」实时检测：先读**系统代理**（WinINET/环境变量），再回退应用内手填地址。
@@ -228,9 +233,20 @@ class WallpaperWorkshopRequest(BaseModel):
 
 
 @router.post("/wallpapers/scan")
-def scan_wallpapers(req: WallpaperScanRequest) -> dict:
-    """递归扫描液态玻璃壁纸文件夹（图片 + 浏览器可播放视频），分页返回。"""
+def scan_wallpapers(req: WallpaperScanRequest, request: Request) -> dict:
+    """递归扫描液态玻璃壁纸文件夹（图片 + 浏览器可播放视频），分页返回。
+
+    远程域闸（2026-11-29 审计 R4 P3-1）：folder 是每请求参数，不收敛则持令牌远程客户端
+    可枚举任意目录的媒体清单（名称/大小/mtime）。远程只允许壁纸库根集内的目录；
+    本机回环零变化（「PC 任意路径」是已登记的设计红线）。
+    """
     from app.services import wallpaper_library
+    try:
+        if wallpaper_library.remote_scope_required(
+                request.client.host if request.client else ""):
+            wallpaper_library.ensure_library_root(req.folder)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     try:
         return wallpaper_library.scan(
             req.folder, kind=req.kind, page=req.page, page_size=req.page_size,
@@ -241,10 +257,21 @@ def scan_wallpapers(req: WallpaperScanRequest) -> dict:
 
 
 @router.get("/wallpapers/thumb")
-def wallpaper_thumb(folder: str, path: str):
-    """壁纸缩略图（图片缩放 / 视频首帧），缓存到 data/wallpaper_thumbs/。"""
+def wallpaper_thumb(folder: str, path: str, request: Request):
+    """壁纸缩略图（图片缩放 / 视频首帧），缓存到 data/wallpaper_thumbs/。
+
+    远程域闸（2026-11-29 审计 R4 P2-1）：`resolve_wallpaper` 只做「path 在 folder 内」的
+    相对狱，而 folder/path 都是每请求参数、folder 自身无任何配置根约束——等于任意图片/
+    视频文件读取原语。远程必须先过壁纸库根狱，本机回环零变化。
+    """
     from fastapi.responses import FileResponse
     from app.services import wallpaper_library
+    try:
+        if wallpaper_library.remote_scope_required(
+                request.client.host if request.client else ""):
+            wallpaper_library.ensure_library_root(folder)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     try:
         source = wallpaper_library.resolve_wallpaper(folder, path)
     except ValueError as exc:
@@ -324,9 +351,18 @@ def wallpaper_we_asset(path: str = ""):
 
 
 @router.get("/wallpapers/store")
-def wallpaper_store(dir: str = "") -> dict:
-    """自定义壁纸存储位置：解析 ~、返回绝对路径与已上传数量。"""
+def wallpaper_store(request: Request, dir: str = "") -> dict:
+    """自定义壁纸存储位置：解析 ~、返回绝对路径与已上传数量。
+
+    远程域闸（ensure_path_scope）：store_info 会对 dir 做目录计数，不收敛就是
+    远程目录枚举 oracle（2026-11-29 审计 R2 P3）。
+    """
     from app.services import wallpaper_library
+    try:
+        remote_gate.ensure_path_scope(
+            request.client.host if request.client else "", dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     try:
         return wallpaper_library.store_info(dir)
     except ValueError as exc:
@@ -334,9 +370,18 @@ def wallpaper_store(dir: str = "") -> dict:
 
 
 @router.post("/wallpapers/upload")
-def wallpaper_upload(file: UploadFile = File(...), dir: str = Form("")) -> dict:
-    """上传自定义壁纸到存储位置（仅 JPG/PNG/MP4，重名自动加序号）。"""
+def wallpaper_upload(request: Request, file: UploadFile = File(...), dir: str = Form("")) -> dict:
+    """上传自定义壁纸到存储位置（仅 JPG/PNG/MP4，重名自动加序号）。
+
+    远程域闸：dir 是每请求参数且 resolve_store_dir 接受任意绝对路径（「自定义存储
+    位置」是本机设置语义）——不收敛则持令牌远程客户端可向任意目录写文件。
+    """
     from app.services import wallpaper_library
+    try:
+        remote_gate.ensure_path_scope(
+            request.client.host if request.client else "", dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     try:
         return wallpaper_library.save_upload(file.file, file.filename or "", dir)
     except ValueError as exc:
@@ -344,9 +389,17 @@ def wallpaper_upload(file: UploadFile = File(...), dir: str = Form("")) -> dict:
 
 
 @router.post("/wallpapers/store/migrate")
-def wallpaper_store_migrate(req: WallpaperStoreMoveRequest) -> dict:
-    """更改存储位置：迁移旧位置中的壁纸文件，返回路径映射供前端改写列表。"""
+def wallpaper_store_migrate(request: Request, req: WallpaperStoreMoveRequest) -> dict:
+    """更改存储位置：迁移旧位置中的壁纸文件，返回路径映射供前端改写列表。
+
+    远程域闸同 upload：from/to 都是每请求任意路径。
+    """
     from app.services import wallpaper_library
+    try:
+        remote_gate.ensure_path_scope(
+            request.client.host if request.client else "", req.from_dir, req.to_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     try:
         return wallpaper_library.migrate_store(req.from_dir, req.to_dir)
     except ValueError as exc:
@@ -367,7 +420,12 @@ async def upload_bg(file: UploadFile = File(...)) -> dict:
     if ext not in ("png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov", "m4v", "ogv"):
         ext = "png"
     dest = bg_dir / f"{uuid4().hex}.{ext}"
-    data = await file.read()
+    # 流式读闸（upload_guard 单一属主；2026-11-29 审计 P2 同款——本端点与 upload-voice
+    # 当初整读无上限，被 R2 复查补上）：背景媒体（图或视频循环）200MB 上限。
+    try:
+        data = await upload_guard.aread_bounded(file, limit=_BG_MAX_UPLOAD_BYTES)
+    except upload_guard.UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     dest.write_bytes(data)
     return {"ok": True, "path": str(dest)}
 
@@ -391,6 +449,10 @@ async def upload_voice(
     if ext not in ("wav", "mp3", "flac", "ogg", "m4a", "aac", "opus"):
         ext = "wav"
     dest = voices_dir / f"{uuid4().hex}.{ext}"
-    data = await file.read()
+    # 流式读闸（同 upload-bg）：参考音轨 100MB 上限。
+    try:
+        data = await upload_guard.aread_bounded(file, limit=_VOICE_MAX_UPLOAD_BYTES)
+    except upload_guard.UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     dest.write_bytes(data)
     return {"ok": True, "path": str(dest)}

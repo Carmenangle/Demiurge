@@ -141,3 +141,28 @@ def read_archive(thread_id: str, name: str) -> dict:
     return {"messages": messages if isinstance(messages, list) else [],
             "history": history if isinstance(history, list) else [],
             "reason": str(data.get("reason") or "")}
+
+
+def delete_archive(thread_id: str, name: str) -> bool:
+    """删除一份归档，返回是否真的删掉了（2026-11-30 用户需求）。
+
+    ⚠ 与模块头的「不自动清理」约束**不冲突**，因为它只是把「用户删文件」这一步
+    做进了 UI：删除**永远由用户显式点『删除』触发**，本函数不参与任何定期/静默清理，
+    也不替用户猜哪份不要。归档会累积（每次清缓存/压缩都加一份，用户实测已堆到十几份），
+    只给「恢复」而不给删除，用户只能去翻 data 目录手工删。
+
+    名字不合法 ⇒ `ArchiveNameError`（挡路径穿越，与 read_archive 同口径）；
+    文件本就不存在 ⇒ 返回 False（幂等：双击删除不该报错）。
+    """
+    if not _NAME_RE.fullmatch(name or ""):
+        raise ArchiveNameError("归档名不合法")
+    target = _thread_dir(thread_id) / f"{name}.json"
+    if not target.is_file():
+        return False
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        return False            # 并发删同一份：视为已删除
+    except OSError as exc:
+        raise ArchiveNameError(f"归档删除失败：{exc}") from exc
+    return True

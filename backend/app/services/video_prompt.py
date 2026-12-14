@@ -30,9 +30,11 @@ import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any
 
 from app.services import prompt_clean
+from app.services.image_prompt_profiles import _scene_for_model
 
 # 元信息：默认时长（秒）。preset videoDurationHint 可覆盖。
 _DEFAULT_DURATION = 15
@@ -257,6 +259,14 @@ _OBSERVER_VIEW_NOTE = "第三人称旁观机位：按[时间分镜]执行各段�
 _POV_LIMB_TAIL = "，entering from the lower frame edge"
 # 第 84 刀：叙事者肢体事实的**成稿真源**——本帧出图提示词里带「画框边缘」限定的那些 tag。
 _FRAME_EDGE_MARK = "frame edge"
+# 方向限定**独占一条 tag** 时的字面（图片侧第 65 刀是追加式）：它只有方向、没有部位，
+# 不是肢体事实。与本模块补尾用的措辞同源，不另写一份字面量。
+_LIMB_ENTRY_ONLY = _POV_LIMB_TAIL.lstrip("，")
+# 第 147 刀：全文兜底扫描时判定「这一片段讲的是肢体」——只看部位词素，不猜归属。
+_LIMB_WORD_RE = re.compile(
+    r"\b(?:hand|hands|arm|arms|forearm|forearms|finger|fingers|thumb|thumbs|"
+    r"palm|palms|wrist|wrists|elbow|elbows|knee|knees|leg|legs|foot|feet|"
+    r"shoulder|shoulders|thigh|thighs)\b", re.I)
 # ═══ 第 90 刀（2026-11-05）：裸短语要补**归属解释**（用户判据原话）═══════════════════
 # 用户原话：「肯定是要解释信息归属于哪个对象的，短句是不够用的」。
 # 第 84 刀把图片侧第 68 刀的「不写解释句」延伸过来，结果 ① 只剩一串裸肢体 tag
@@ -264,9 +274,11 @@ _FRAME_EDGE_MARK = "frame edge"
 # 说明那双手是谁的**。模型完全可以把它挂回画面里那位角色自己身上（她自己抓住自己的腰），
 # 于是第 84 刀想防的「叙事者在画面里消失」换个形式又发生了。
 # ⚠ 但**位置与形态**照图片侧的单一真源，不是把解释撒进每条短语：
-#   图片侧的归属由**中文条款**承担（`image_prompt_profiles/_base.py`【视角·第一人称·
-#   叙事者从画面下缘进入】＝「{who}的身体局部从画面下缘进入」＋【谁是{who}】），
-#   而 tag 本体按第 69 刀「只写手与腿，**不写这只手的主人**」保持裸短语；
+#   图片侧的归属由**中文条款** ＋ **首行 tag 的英文归属标记**共同承担
+#   （`image_prompt_profiles/_base.py`【视角·第一人称·叙事者从画面下缘进入】＝
+#   「{who}的身体局部从画面下缘进入」＋【谁是{who}】；第 108 刀再补
+#   `viewer's own hand reaching out`，并**撤销**第 69 刀旧「不写这只手的主人，也不写它
+#   从哪来」半句 —— 那半句曾让生图模型把入画的手读成画面里那位角色自己的手），
 #   ⇒ 视频侧同构：①（全片规则位）**解释一次**，④ 每拍用一个**短回指**
 #   （`_POV_BEAT_ACTOR`）指回那句解释。逐拍重复解释会让 ④ 膨胀（模版机位句已占其三成字数），
 #   与第 81 刀「重复不增加约束强度」同口径。
@@ -289,14 +301,43 @@ def frame_limb_facts(image_prompt: str) -> list[str]:
     （那 335 字正文全是台词＋心理，没有肢体句），而成稿 tag 里明写着
     `a pair of hands entering from the lower frame edge gripping her waist`。
     ⚠ 只读首行（anima／tags 档的 tag 行）；散文档取不到 ⇒ 返回空表 ⇒ 调用方另有一路兜底。
+    ⚠ 第 65 刀是**追加式**：方向限定自己独占一条 tag（`…, hands holding her hand,
+      entering from the lower frame edge`）。那条 tag **只有方向、没有部位**，不是肢体
+      事实——直接下发会拼成「方向、部位，方向」（方向重复且前置）。⇒ 部位本体按图片侧
+      **冻结事实集**从同一首行取回，方向仍由 `_pov_limb_phrase` 统一补一次。
     """
     if not image_prompt:
         return []
+    tags = [tag.strip() for tag in image_prompt.splitlines()[0].split(",")]
     out: list[str] = []
-    for tag in image_prompt.splitlines()[0].split(","):
-        text = tag.strip()
-        if text and _FRAME_EDGE_MARK in text.lower() and text not in out:
-            out.append(text)
+    for tag in tags:
+        # 只认**tag 形态**的片段：JSON 键值／整句散文（含 `{"`、`": `、句末点）不是 tag，
+        # 混进来会把 JSON 残渣当肢体事实下发（第 147 刀：moss 布局 JSON 档真机形态）。
+        if re.search(r'[{}\[\]"]|\.\s', tag) or len(tag) > 90:
+            continue
+        if (tag and _FRAME_EDGE_MARK in tag.lower()
+                and tag.lower() != _LIMB_ENTRY_ONLY and tag not in out):
+            out.append(tag)
+    if any(tag.lower() == _LIMB_ENTRY_ONLY for tag in tags):
+        from app.services import image_prompt_profiles as _ipp
+        for tag in tags:
+            if tag in _ipp._NARRATOR_LIMB_FACT_TEXTS and tag not in out:
+                out.append(tag)
+    # 第 147 刀（2026-11-22 用户定案「所有提示词模版都要能套第一人称」）：
+    # 上面只读首行，是 tag 档（anima／krea2／niji）的形态；`moss_caption`（布局 JSON）
+    # 与 `natural_language`（单段散文）的成稿里同样写着 `entering from the lower frame
+    # edge`，但不在首行 ⇒ 首行路径空表时按**句子片段**兜底全文扫描。
+    # ⚠ 三条闸，缺一条就会把风景描述当肢体事实（既有锁：`the moonlight across the frame
+    #   edge of the balcony` 必须返回空表）：
+    #   ① 片段必须含`frame edge`；② 必须含**肢体词素**；③ 长度 ≤120 字符。
+    if not out:
+        for piece in re.split(r"[,.;，。；:：\n\[\]{}\"]+", image_prompt):
+            piece = piece.strip()
+            if (piece and _FRAME_EDGE_MARK in piece.lower()
+                    and _LIMB_WORD_RE.search(piece)
+                    and piece.lower() != _LIMB_ENTRY_ONLY
+                    and len(piece) <= 120 and piece not in out):
+                out.append(piece)
     return out
 
 # ── 五段式区块键（2026-10-25 提示词模版骨架；顺序/标题可被模版覆盖）────────────
@@ -337,6 +378,141 @@ def prune_retired_section_keys(keys: Iterable[str]) -> list[str]:
             if str(key or "").strip() not in _RETIRED_SECTION_KEYS]
 # firstlast 三段式节奏名的内置默认（与 _time_segments 内联标签一致）
 _DEFAULT_BEAT_LABELS: tuple[str, str, str] = ("开场定格", "剧情演变", "收尾定格")
+
+# ── 视频提示词语言包（2026-11-29 生成语言；属主合同＝services/output_lang.py）──────
+# zh 包用**本模块既有常量/字面量就地构造**——zh 输出与改前字节等价由构造保证；
+# en/ja/ko 在 `video_prompt_lang.py`（同一措辞红线：肯定式 Static Shot、无切镜触发词）。
+# 故事原文摘录/引语/对白永远逐字保留（引语逐字命中机制依赖），不进语言包。
+from app.services.video_prompt_lang import PACKS as _VIDEO_PACKS, VideoLangPack  # noqa: E402
+
+_ZH_PACK = VideoLangPack(
+    title_meta="元信息", title_binding="参考绑定", title_subject="主体/场景",
+    title_segments="时间分镜", title_transition_segments="转场分镜", title_audio="音频",
+    beat_open="开场定格", beat_mid="剧情演变", beat_mid_alt=_FIRSTLAST_BEATS[1],
+    beat_close="收尾定格", beat_generic="节拍", beat_start="定格起点",
+    beat_extend="延伸", beat_end="收尾",
+    cam_establish=dict(_CAMERA_ESTABLISH), cam_middle={k: v for k, v in _CAMERA_MIDDLE.items()},
+    cam_solo=dict(_CAMERA_SOLO), cam_close=dict(_CAMERA_CLOSE),
+    cam_frame_hold=_CAMERA_FRAME_HOLD,
+    frame_fidelity_note=_FRAME_FIDELITY_NOTE, establish_frame_note=_ESTABLISH_FRAME_NOTE,
+    frame_note_mid=(
+        "；输入图片不是首帧：图片1只是本镜第 {second} 秒的构图锚点，"
+        "不得当作视频第 0 秒；先按[{segments}]演到第 {second} 秒，再对齐图片1的构图继续"
+    ),
+    camera_shift_slow=_CAMERA_SHIFT_SLOW, camera_shift_fast=_CAMERA_SHIFT_FAST,
+    identity_lock=_IDENTITY_LOCK,
+    hold_camera_frame=_HOLD_CAMERA_FRAME, hold_camera_noframe=_HOLD_CAMERA_NOFRAME,
+    hold_motion=_HOLD_MOTION, hold_rhythm_loop=_HOLD_RHYTHM_LOOP,
+    hold_rhythm_advance=_HOLD_RHYTHM_ADVANCE, hold_meta=_HOLD_META,
+    shot_move_camera=_SHOT_MOVE_CAMERA, shot_move_meta=_SHOT_MOVE_META,
+    establish_hold_meta=_ESTABLISH_HOLD_META, establish_move_meta=_ESTABLISH_MOVE_META,
+    establish_move_late_meta=_ESTABLISH_MOVE_LATE_META,
+    establish_hold_late_meta=_ESTABLISH_HOLD_LATE_META, establish_world=_ESTABLISH_WORLD,
+    reveal_camera_pan=_REVEAL_CAMERA_PAN, reveal_camera_tilt=_REVEAL_CAMERA_TILT,
+    reveal_meta=_REVEAL_META, reveal_world=_REVEAL_WORLD,
+    pov_view_anchored=_POV_VIEW_ANCHORED, pov_view_plain=_POV_VIEW_PLAIN,
+    pov_view_multi=_POV_VIEW_MULTI, pov_view_mixed=_POV_VIEW_MIXED,
+    observer_view_note=_OBSERVER_VIEW_NOTE, pov_limb_owner_claim=_POV_LIMB_OWNER_CLAIM,
+    camera_motion_label="镜头运动={value}", duration_default="时长=视频模型默认（短桥段）",
+    ff_desc_short="楼层开头画面", lf_desc_short="楼层结尾画面",
+    ff_desc_long="首帧/楼层开头画面", lf_desc_long="尾帧/楼层结尾画面",
+    prev_tail_default="上一楼层尾帧画面", cur_first_default="当前楼层首帧画面",
+    establish_start_default="本镜环境空镜的起始画面", shot_start_default="本镜起始画面",
+    shot_end_default="本镜结束画面", action_moment_default="动作瞬间",
+    beat_action_default="主体动作", climax_frame_default="高潮动作画面",
+    climax_frame_actors="{actors}的高潮动作画面",
+    b_first_image1="图片1={desc}（首帧/起始画面）",
+    b_first_noref="首帧（无参考图，以文字为准）：{desc}",
+    b_last_image2="图片2={desc}（尾帧/目标画面）",
+    b_last_noref="尾帧（无参考图，以文字为准）：{desc}",
+    b_pt_image1="图片1={desc}（上一楼层尾帧/转场起点）",
+    b_pt_noref="上一楼层尾帧（无参考图，以文字为准）：{desc}",
+    b_ff_image2="图片2={desc}（当前楼层首帧/转场终点）",
+    b_ff_noref="当前楼层首帧（无参考图，以文字为准）：{desc}",
+    b_on_actors="画面角色：{actors}",
+    b_identity_keep="保持 {gloss} 的身份、脸部、服装、发型、造型完全一致",
+    b_role_ref_line="图片{idx}={name}（角色参考图：只锁身份、五官、发型与体型；"
+                    "当下衣着、姿势与所在场景以首尾帧画面为准）",
+    b_role_ref_note="{name} 的角色参考图（只锁身份、五官、发型与体型；"
+                    "当下衣着、姿势与所在场景以图片1为准）",
+    b_role_ref_note_anchors="{name} 的角色参考图（只锁身份、五官、发型与体型；"
+                            "当下衣着、姿势与所在场景以首尾帧画面为准）",
+    b_role_ref_header="视频角色参考：{parts}",
+    b_image1_actors="图片1中心的角色为{actors}",
+    b_climax_establish_late=(
+        "图片1=本镜第 {second} 秒的画面"
+        "（空间、道具、光线与人物均按图片1；不要额外添加图片里没有的主要人物）"
+    ),
+    b_climax_establish="图片1=本镜环境空镜的起始画面（只锁空间、道具与光线；不要凭空添加主要人物）",
+    b_climax_role_refs="服装、姿势与场景以图片1为准；角色外貌只按角色参考图锁定"
+                       "（不参考底图的服装与姿势）",
+    b_climax_norefs="图片1={desc}（唯一参考画面，作为{anchor}）",
+    b_anchor_start="起始帧", b_anchor_late="本镜第 {second} 秒的画面",
+    b_climax_noref_identity="保持图片1中人物的身份、脸部、服装、发型、造型完全一致",
+    transition_subject=(
+        "主体外观与所在场景以图片1、图片2为准；"
+        "转场途中不新增人物、不换地点、不引入两张图里没有的物件或装置"
+    ),
+    scene_switch="场景切换：{scene}；",
+    open_frame="定格于首帧画面：{desc}", open_text="以文字首帧开场：{desc}",
+    open_extra_prev="承接上一镜头尾帧（{desc}）自然延续，机位/光影/人物状态连贯，无突兀跳切",
+    open_extra_solo="作为本段独立开场镜头",
+    mid_sync_note="与节拍/重音同步", dialogue_quote_tail="；台词随口型同步",
+    quotes_prefix="；本拍对白：", quote_open="「", quote_close="」",
+    mid_fallback="主体动作按剧情自然演变",
+    close_frame="收尾定格于尾帧画面：{desc}", close_text="以文字尾帧收尾：{desc}",
+    close_extra="动作自然收束、神态定格，为下一镜头衔接留出自然过渡点",
+    audio_music_label="音乐={value}", audio_music_default="按本集风格铺底",
+    audio_sfx_label="音效={value}", audio_sfx_default="环境声",
+    audio_lines_label="台词={value}", audio_sync_label="同步={value}",
+    audio_sync_default="视觉事件卡拍",
+    label_transition_start="转场起点", label_transition_mid="过渡", label_transition_end="转场终点",
+    transition_start_frame="定格于上一楼层尾帧画面：{desc}",
+    transition_start_text="以文字重现上一楼层尾帧：{desc}（无参考图，以文字为准）",
+    transition_mid="自然过渡到当前楼层首帧，机位运动连贯、光影衔接、人物状态延续，无突兀跳切",
+    transition_end_frame="收束定格于当前楼层首帧画面：{desc}",
+    transition_end_text="以文字收束到当前楼层首帧：{desc}（无参考图，以文字为准）",
+    shot_framing_label="景别/角度：{value}",
+    shot_motion_label="主体运动（固定机位也必须有）：{value}",
+    shot_sound_label="本镜触发声/事件：{value}", frame_sound_label="本帧触发声/事件：{value}",
+    img_span="，共 {duration} 秒",
+    img_timing_at=(
+        "图片1=本镜第 {second} 秒的画面（不是首帧{span}）："
+        "视频从本镜第 1 段的起点开始演，先演完第 {second} 秒之前的段，"
+        "到图片1的构图时对齐，再继续后面的段"
+    ),
+    img_timing_mid=(
+        "图片1=本镜中段画面（本镜第 {second} 秒{span}）："
+        "视频从本镜第 1 段的起点开始演，到图片1的构图时对齐，再继续"
+    ),
+    img_timing_end=(
+        "图片1=本镜尾帧画面（本镜第 {second} 秒{span}）："
+        "视频从本镜第 1 段的起点开始演，最后落到图片1的构图"
+    ),
+    beats_first_establish=(
+        "本片以图片1的空间、道具与光线为准；按[{segments}]逐段执行，"
+        "段间硬切只换机位与取景，不新增主要人物"
+    ),
+    beats_first_roles=(
+        "图片1=本镜人物、服装、姿势与场景参考；角色外貌只按角色参考图锁定；"
+        "按[{segments}]逐段执行，段间硬切到新机位，段内按该段机位运动；"
+        "所有段以图片1的人物身份与造型为准，不重新设定人物；"
+        "场景与空间按[{segments}]逐段写明的为准，段间切景只换机位与取景，不新增人物"
+    ),
+    beats_first_plain=(
+        "本片以图片1为唯一人物、服装与场景参考；按[{segments}]逐段执行，"
+        "段间硬切到新机位，段内按该段机位运动；"
+        "所有段以图片1的人物身份与造型为准，不重新设定人物；"
+        "场景与空间按[{segments}]逐段写明的为准，段间切景只换机位与取景，不新增人物"
+    ),
+)
+
+_VIDEO_LANG_PACKS: dict[str, VideoLangPack] = {"zh": _ZH_PACK, **_VIDEO_PACKS}
+
+
+def pack_for(lang: str) -> VideoLangPack:
+    """lang → 语言包；未知语言回退 zh（字节等价缺省）。"""
+    return _VIDEO_LANG_PACKS.get(lang, _ZH_PACK)
 
 
 @dataclass(frozen=True)
@@ -424,17 +600,24 @@ class VideoSkeleton:
         return default
 
 
-def default_skeleton_data(mode: str) -> dict[str, Any]:
-    """内置骨架数据投影（供提示词模版工作台展示/克隆；纯数据，不参与编译）。"""
-    segments_title = "转场分镜" if mode == "transition" else "时间分镜"
-    titles = dict(_DEFAULT_SECTION_TITLES)
-    titles[SECTION_SEGMENTS] = segments_title
+def default_skeleton_data(mode: str, lang: str = "zh") -> dict[str, Any]:
+    """内置骨架数据投影（供提示词模版工作台展示/克隆；纯数据，不参与编译）。
+
+    lang（2026-11-29 生成语言）：非 zh 用户在模版工作台看到对应语言的内置骨架。
+    """
+    pk = pack_for(lang)
+    segments_title = pk.title_transition_segments if mode == "transition" else pk.title_segments
+    titles = {
+        SECTION_META: pk.title_meta, SECTION_BINDING: pk.title_binding,
+        SECTION_SUBJECT: pk.title_subject, SECTION_SEGMENTS: segments_title,
+        SECTION_AUDIO: pk.title_audio,
+    }
     return {
         "section_titles": titles,
         "section_order": list(SECTION_KEYS),
-        # per-band 代表句（_CAMERA_SOLO）：单拍形态的档位文案，供 UI 预览默认值
-        "camera_band_overrides": {str(band): _CAMERA_SOLO[band] for band in (0, 2, 3)},
-        "beat_labels": list(_DEFAULT_BEAT_LABELS),
+        # per-band 代表句（cam_solo）：单拍形态的档位文案，供 UI 预览默认值
+        "camera_band_overrides": {str(band): pk.cam_solo[band] for band in (0, 2, 3)},
+        "beat_labels": [pk.beat_open, pk.beat_mid, pk.beat_close],
         "default_duration": _DEFAULT_DURATION,
         "meta_note": "",
     }
@@ -447,7 +630,7 @@ def _camera_band(motion: int) -> int:
 
 def _beat_camera(motion: int, idx: int, total: int, desc: str = "",
                  band_overrides: dict[int, str] | None = None,
-                 has_frame: bool = False) -> str:
+                 has_frame: bool = False, lang: str = "zh") -> str:
     """第 idx/total 拍的运镜：开场定场、收尾收束、中段按档位循环换镜；
     单拍用档位代表句；句子带场景切换提示时改用转场型运镜。
 
@@ -460,18 +643,19 @@ def _beat_camera(motion: int, idx: int, total: int, desc: str = "",
     has_frame（I2V 有底图）：首拍改成「逐字保持图片1机位」，中段每 2 拍才换一次镜
     ——每拍都换镜会让模型逐拍重新构图，首帧定格的机位/景别在第二拍就丢了。
     """
+    pk = pack_for(lang)
     band = _camera_band(motion)
     if band_overrides and band in band_overrides:
         return band_overrides[band]
     if total <= 1:
-        return _CAMERA_FRAME_HOLD if has_frame else _CAMERA_SOLO[band]
+        return pk.cam_frame_hold if has_frame else pk.cam_solo[band]
     if idx == 0:
-        return _CAMERA_FRAME_HOLD if has_frame else _CAMERA_ESTABLISH[band]
+        return pk.cam_frame_hold if has_frame else pk.cam_establish[band]
     if idx == total - 1:
-        return _CAMERA_CLOSE[band]
+        return pk.cam_close[band]
     if any(cue in desc for cue in _SCENE_SHIFT_CUES):
-        return _CAMERA_SHIFT_FAST if band >= 2 else _CAMERA_SHIFT_SLOW
-    vocab = _CAMERA_MIDDLE[band]
+        return pk.camera_shift_fast if band >= 2 else pk.camera_shift_slow
+    vocab = pk.cam_middle[band]
     if has_frame:
         return vocab[((idx - 1) // 2) % len(vocab)]
     return vocab[(idx - 1) % len(vocab)]
@@ -533,7 +717,7 @@ class ClimaxCameraContract:
         return self.intent == CLIMAX_INTENT_HOLD
 
 
-def _hold_rhythm(spec: dict[str, Any]) -> str:
+def _hold_rhythm(spec: dict[str, Any], lang: str = "zh") -> str:
     """hold 档的节奏句：循环断言只跟**实际分镜**走（第 82 刀）。
 
     - 单拍（画面级要素兜底/无动作序列）⇒ 整条时间轴就是首帧那一格自身的往复，循环成立；
@@ -541,11 +725,12 @@ def _hold_rhythm(spec: dict[str, Any]) -> str:
       末拍来自 action_sequence **或 narrative 分句**，两者都算——真机实测末拍是
       「抬腿踩凳＋背弓起」，与「回到起始姿势」直接互斥。
     """
+    pk = pack_for(lang)
     beats = _climax_beat_plan(spec)
     if len(beats) < 2:
-        return _HOLD_RHYTHM_LOOP
+        return pk.hold_rhythm_loop
     low = beats[-1][1].lower()
-    return _HOLD_RHYTHM_LOOP if any(cue in low for cue in _RETURN_CUES) else _HOLD_RHYTHM_ADVANCE
+    return pk.hold_rhythm_loop if any(cue in low for cue in _RETURN_CUES) else pk.hold_rhythm_advance
 
 
 def _first_person_view(spec: dict[str, Any]) -> bool:
@@ -579,16 +764,17 @@ def _pov_limb_phrase(spec: dict[str, Any]) -> str:
     return body + _POV_LIMB_TAIL
 
 
-def _pov_limb_notes(spec: dict[str, Any]) -> tuple[str, ...]:
+def _pov_limb_notes(spec: dict[str, Any], lang: str = "zh") -> tuple[str, ...]:
     """叙事者肢体事实的归属说明；无事实 ⇒ 空元组。"""
     limbs = _pov_limb_phrase(spec)
     if not limbs:
         return ()
-    return (_POV_LIMB_OWNER_CLAIM, limbs)
+    return (pack_for(lang).pov_limb_owner_claim, limbs)
 
 
 def _pov_shot_notes(spec: dict[str, Any], *, anchored: bool,
-                    cuts: bool = False, force: bool = False) -> tuple[str, ...]:
+                    cuts: bool = False, force: bool = False,
+                    lang: str = "zh") -> tuple[str, ...]:
     """第一人称镜头声明（进 ① 的 notes 尾部）。
 
     ⚠ 零回归锁：`viewpoint` 缺失／非 `first_person` ⇒ 空元组 ⇒ ① 逐字节等于旧行为
@@ -606,16 +792,17 @@ def _pov_shot_notes(spec: dict[str, Any], *, anchored: bool,
     """
     if not force and not _first_person_view(spec):
         return ()
+    pk = pack_for(lang)
     if cuts:
-        notes = [_POV_VIEW_MULTI]
+        notes = [pk.pov_view_multi]
     else:
-        notes = [_POV_VIEW_ANCHORED if anchored else _POV_VIEW_PLAIN]
-    notes.extend(_pov_limb_notes(spec))
+        notes = [pk.pov_view_anchored if anchored else pk.pov_view_plain]
+    notes.extend(_pov_limb_notes(spec, lang))
     return tuple(notes)
 
 
 def resolve_climax_shot_intent(spec: dict[str, Any], size: str = "",
-                               has_frame: bool = False) -> ClimaxCameraContract:
+                               has_frame: bool = False, lang: str = "zh") -> ClimaxCameraContract:
     """高潮机位契约判定（纯机械、零 LLM、确定性）。
 
     升格 `scene_reveal` 需**两条正向证据同时成立**：
@@ -643,19 +830,22 @@ def resolve_climax_shot_intent(spec: dict[str, Any], size: str = "",
             f"wide={ratio_src}({ratio:.2f},{src});"
             f"cues={','.join(cues[:4])};move={'tilt_up' if moves else 'pan'}"
         )
+        pk = pack_for(lang)
         return ClimaxCameraContract(
             intent=CLIMAX_INTENT_REVEAL, reason=reason,
-            camera=_REVEAL_CAMERA_TILT if moves else _REVEAL_CAMERA_PAN,
-            notes=(_REVEAL_META, *_pov_shot_notes(spec, anchored=False), _REVEAL_WORLD),
+            camera=pk.reveal_camera_tilt if moves else pk.reveal_camera_pan,
+            notes=(pk.reveal_meta, *_pov_shot_notes(spec, anchored=False, lang=lang),
+                   pk.reveal_world),
             beat_fx=_climax_fx(motion),
             beat_sync=_climax_beat_sync(motion),
         )
+    pk = pack_for(lang)
     return ClimaxCameraContract(
         intent=CLIMAX_INTENT_HOLD,
         reason=f"wide={ratio_src or '未知'}({ratio:.2f},{src});cues={','.join(cues[:4]) or '无'}",
-        camera=_HOLD_CAMERA_FRAME if has_frame else _HOLD_CAMERA_NOFRAME,
-        notes=(_HOLD_META, *_pov_shot_notes(spec, anchored=has_frame),
-               _HOLD_MOTION, _hold_rhythm(spec)),
+        camera=pk.hold_camera_frame if has_frame else pk.hold_camera_noframe,
+        notes=(pk.hold_meta, *_pov_shot_notes(spec, anchored=has_frame, lang=lang),
+               pk.hold_motion, _hold_rhythm(spec, lang)),
         beat_fx=_hold_beat_fx(motion), beat_sync="",
     )
 
@@ -720,7 +910,7 @@ def _subject_scene(spec: dict[str, Any]) -> str:
     return "，".join(parts)
 
 
-def _transition_subject_scene(spec: dict[str, Any]) -> str:
+def _transition_subject_scene(spec: dict[str, Any], lang: str = "zh") -> str:
     """③ 主体/场景（转场专用）：只约束过渡本身，不复述整楼层事实。
 
     实稿发现 4：转场编译沿用整楼层 spec ⇒ ③ 写进全部角色外貌 + 「走廊+卧室+楼下侧室门」
@@ -728,8 +918,7 @@ def _transition_subject_scene(spec: dict[str, Any]) -> str:
     图片1/图片2 定死，整楼层清单只会让模型在过渡里凭空换场。⇒ 只留「以两张图为准」
     的边界句；在场名单由 ② 的「画面角色」承载，这里不重复。
     """
-    return ("主体外观与所在场景以图片1、图片2为准；"
-            "转场途中不新增人物、不换地点、不引入两张图里没有的物件或装置")
+    return pack_for(lang).transition_subject
 
 
 def _on_frame_names(spec: dict[str, Any]) -> list[str]:
@@ -820,24 +1009,26 @@ def _identity_gloss(spec: dict[str, Any], actors: list[str]) -> str:
     return "、".join(actor for actor in actors if actor)
 
 
-def _climax_frame_role(spec: dict[str, Any], first_frame_desc: str = "") -> str:
+def _climax_frame_role(spec: dict[str, Any], first_frame_desc: str = "",
+                       lang: str = "zh") -> str:
     """图片职责描述（图片↔角色绑定）：外部 first_frame_desc 优先；否则用
     「{画面角色}的高潮动作画面」，让视频模型知道这张高潮图是谁的高潮图——
     单角色、多角色都绑定，不只单角色一种情况。无在场角色才退「高潮动作画面」占位。
 
     视频模型拿到参考图时只看得见图，不知道图里的人对应剧情里的哪个名字；
     把角色名写进图片职责描述，等于声明「这张图就是这些角色的画面」，名字才落得实。"""
+    pk = pack_for(lang)
     desc = (first_frame_desc or "").strip()
-    if desc and desc != "高潮动作画面":
+    if desc and desc != pk.climax_frame_default:
         return desc
     actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
     if actors:
-        return f"{'、'.join(actors)}的高潮动作画面"
-    return "高潮动作画面"
+        return pk.climax_frame_actors.format(actors="、".join(actors))
+    return pk.climax_frame_default
 
 
 def _reference_binding_climax(first_frame_desc: str, spec: dict[str, Any],
-                              has_frame: bool = False) -> str:
+                              has_frame: bool = False, lang: str = "zh") -> str:
     """② 参考绑定（climax 单图）：图片1中心的角色为 X，锁身份 + 角色样貌。
 
     不再写「画面另含未绑定角色…」提示（用户拍板 2026-08-28）：只需声明
@@ -851,6 +1042,7 @@ def _reference_binding_climax(first_frame_desc: str, spec: dict[str, Any],
     第 81 刀：[负面约束] 退役后，「人物身份和五官不能发生变化」这条全片锁落在
     这里（② 是身份绑定的位置），且整条提示词只出现一次。
     """
+    pk = pack_for(lang)
     actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
     timing = str(spec.get("shot_image_timing") or "start").strip().lower()
     second = int(spec.get("image_time_s") or 0)
@@ -858,29 +1050,23 @@ def _reference_binding_climax(first_frame_desc: str, spec: dict[str, Any],
     if spec.get("establish"):
         # 环境空镜：不锁人物身份，只锁空间/道具/光线（否则模型会把开场画成人物特写）。
         if late_frame:
-            return (
-                f"图片1=本镜第 {second} 秒的画面"
-                "（空间、道具、光线与人物均按图片1；不要额外添加图片里没有的主要人物）"
-            )
-        return "图片1=本镜环境空镜的起始画面（只锁空间、道具与光线；不要凭空添加主要人物）"
+            return pk.b_climax_establish_late.format(second=second)
+        return pk.b_climax_establish
     if actors:
-        lines = [f"图片1中心的角色为{'、'.join(actors)}"]
+        lines = [pk.b_image1_actors.format(actors="、".join(actors))]
         if spec.get("role_refs"):
             # 底图可能不是当前造型（腓特烈婚纱模式）：角色参考只锁外貌，
             # 服装/姿势/场景一律以本镜生成的图片1为准（用户 2026-11-11 定案）。
-            lines.append(
-                "服装、姿势与场景以图片1为准；角色外貌只按角色参考图锁定"
-                "（不参考底图的服装与姿势）"
-            )
+            lines.append(pk.b_climax_role_refs)
         else:
-            lines.append(f"保持 {_identity_gloss(spec, actors)} 的身份、脸部、服装、发型、造型完全一致")
+            lines.append(pk.b_identity_keep.format(gloss=_identity_gloss(spec, actors)))
     else:
-        desc = _climax_frame_role(spec, first_frame_desc)
-        anchor = f"本镜第 {second} 秒的画面" if late_frame else "起始帧"
-        lines = [f"图片1={desc}（唯一参考画面，作为{anchor}）"]
+        desc = _climax_frame_role(spec, first_frame_desc, lang)
+        anchor = pk.b_anchor_late.format(second=second) if late_frame else pk.b_anchor_start
+        lines = [pk.b_climax_norefs.format(desc=desc, anchor=anchor)]
         if has_frame:
-            lines.append("保持图片1中人物的身份、脸部、服装、发型、造型完全一致")
-    lines.append(_IDENTITY_LOCK)
+            lines.append(pk.b_climax_noref_identity)
+    lines.append(pk.identity_lock)
     return "；".join(lines)
 
 
@@ -911,7 +1097,8 @@ def firstlast_role_refs(actors: list[str] | tuple[str, ...],
 
 def _reference_binding_firstlast(first_frame_desc: str, last_frame_desc: str,
                                  spec: dict[str, Any],
-                                 has_first: bool = True, has_last: bool = True) -> str:
+                                 has_first: bool = True, has_last: bool = True,
+                                 lang: str = "zh") -> str:
     """② 参考绑定（firstlast 双图）：图片1=首帧、图片2=尾帧，职责钉死。
 
     缺图时诚实标注「无参考图，以文字为准」，不假装有图（R2）。
@@ -919,64 +1106,65 @@ def _reference_binding_firstlast(first_frame_desc: str, last_frame_desc: str,
     批 3：`spec["role_refs"]`（在场且有角色底图的名单）按序补「图片3+＝谁」——
     首尾帧画面是所在场次的真源，角色参考图只锁「这个人长什么样」，不锁姿势与衣着。
     """
-    f = (first_frame_desc or "").strip() or "楼层开头画面"
-    l = (last_frame_desc or "").strip() or "楼层结尾画面"
+    pk = pack_for(lang)
+    f = (first_frame_desc or "").strip() or pk.ff_desc_short
+    l = (last_frame_desc or "").strip() or pk.lf_desc_short
     if has_first:
-        lines = [f"图片1={f}（首帧/起始画面）"]
+        lines = [pk.b_first_image1.format(desc=f)]
     else:
-        lines = [f"首帧（无参考图，以文字为准）：{f}"]
+        lines = [pk.b_first_noref.format(desc=f)]
     if has_last:
-        lines.append(f"图片2={l}（尾帧/目标画面）")
+        lines.append(pk.b_last_image2.format(desc=l))
     else:
-        lines.append(f"尾帧（无参考图，以文字为准）：{l}")
+        lines.append(pk.b_last_noref.format(desc=l))
     actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
     if actors:
-        lines.append(f"画面角色：{'、'.join(actors)}")
-        lines.append(f"保持 {_identity_gloss(spec, actors)} 的身份、脸部、服装、发型、造型完全一致")
+        lines.append(pk.b_on_actors.format(actors="、".join(actors)))
+        lines.append(pk.b_identity_keep.format(gloss=_identity_gloss(spec, actors)))
     for idx, raw in enumerate(spec.get("role_refs") or [], start=3):
         name = str(raw or "").strip()
         if name:
-            lines.append(
-                f"图片{idx}={name}（角色参考图：只锁身份、五官、发型与体型；"
-                "当下衣着、姿势与所在场景以首尾帧画面为准）"
-            )
-    lines.append(_IDENTITY_LOCK)
+            lines.append(pk.b_role_ref_line.format(idx=idx, name=name))
+    lines.append(pk.identity_lock)
     return "；".join(lines)
 
 
 def _reference_binding_transition(prev_tail_desc: str, first_frame_desc: str,
                                   spec: dict[str, Any],
-                                  has_prev_tail: bool = True, has_first: bool = True) -> str:
+                                  has_prev_tail: bool = True, has_first: bool = True,
+                                  lang: str = "zh") -> str:
     """② 参考绑定（转场双图）：图片1=上一楼层尾帧（转场起点）、图片2=当前楼层首帧（转场终点）。
 
     缺图时诚实标注「无参考图，以文字为准」（R2 同套路），不假装有图。
     身份锁（⑥ 退役后）在这里只写一次。
     """
-    pt = (prev_tail_desc or "").strip() or "上一楼层尾帧画面"
-    ff = (first_frame_desc or "").strip() or "当前楼层首帧画面"
+    pk = pack_for(lang)
+    pt = (prev_tail_desc or "").strip() or pk.prev_tail_default
+    ff = (first_frame_desc or "").strip() or pk.cur_first_default
     if has_prev_tail:
-        lines = [f"图片1={pt}（上一楼层尾帧/转场起点）"]
+        lines = [pk.b_pt_image1.format(desc=pt)]
     else:
-        lines = [f"上一楼层尾帧（无参考图，以文字为准）：{pt}"]
+        lines = [pk.b_pt_noref.format(desc=pt)]
     if has_first:
-        lines.append(f"图片2={ff}（当前楼层首帧/转场终点）")
+        lines.append(pk.b_ff_image2.format(desc=ff))
     else:
-        lines.append(f"当前楼层首帧（无参考图，以文字为准）：{ff}")
+        lines.append(pk.b_ff_noref.format(desc=ff))
     actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
     if actors:
-        lines.append(f"画面角色：{'、'.join(actors)}")
-        lines.append(f"保持 {_identity_gloss(spec, actors)} 的身份、脸部、服装、发型、造型完全一致")
-    lines.append(_IDENTITY_LOCK)
+        lines.append(pk.b_on_actors.format(actors="、".join(actors)))
+        lines.append(pk.b_identity_keep.format(gloss=_identity_gloss(spec, actors)))
+    lines.append(pk.identity_lock)
     return "；".join(lines)
 
 
 def _meta(duration_hint: int, camera: str, model_name: str = "", size: str = "",
-          default_duration: int | None = None) -> str:
+          default_duration: int | None = None, lang: str = "zh") -> str:
     """① 元信息：模型名（透传不硬编码）+ 时长 + 画幅 + 运镜（R3 补三件套）。
 
     default_duration（提示词模版骨架）：duration_hint 为空时的兜底秒数；
     None/0 ⇒ 仍走内置 _DEFAULT_DURATION（逐字现行为）。
     """
+    pk = pack_for(lang)
     fallback = default_duration if default_duration else _DEFAULT_DURATION
     dur = int(duration_hint) if duration_hint else fallback
     parts: list[str] = []
@@ -987,13 +1175,13 @@ def _meta(duration_hint: int, camera: str, model_name: str = "", size: str = "",
     if aspect:
         parts.append(aspect)
     if camera and str(camera).strip():
-        parts.append(f"镜头运动={str(camera).strip()}")
+        parts.append(pk.camera_motion_label.format(value=str(camera).strip()))
     return "，".join(parts)
 
 
 def _meta_transition(duration_hint: int, camera: str,
                      model_name: str = "", size: str = "",
-                     default_duration: int | None = None) -> str:
+                     default_duration: int | None = None, lang: str = "zh") -> str:
     """① 元信息（转场形态，坑G）：不硬控时长。
 
     转场时长不预设死值（用户定调）：duration_hint=0 → 不写秒数（交视频模型/模板
@@ -1001,6 +1189,7 @@ def _meta_transition(duration_hint: int, camera: str,
     才写具体秒数。正片（climax/firstlast）仍走 _meta 的 videoDurationHint。
     default_duration（提示词模版骨架）：仅当模版显式提供时才写（用户选择即为意图）。
     """
+    pk = pack_for(lang)
     parts: list[str] = []
     if model_name and str(model_name).strip():
         parts.append(str(model_name).strip())
@@ -1010,12 +1199,12 @@ def _meta_transition(duration_hint: int, camera: str,
     if dur > 0:
         parts.append(f"{dur} seconds")
     else:
-        parts.append("时长=视频模型默认（短桥段）")
+        parts.append(pk.duration_default)
     aspect = _aspect_from_size(size)
     if aspect:
         parts.append(aspect)
     if camera and str(camera).strip():
-        parts.append(f"镜头运动={str(camera).strip()}")
+        parts.append(pk.camera_motion_label.format(value=str(camera).strip()))
     return "，".join(parts)
 
 
@@ -1246,18 +1435,22 @@ def _fit_beat_quotes(quotes: tuple[str, ...], seconds: int) -> tuple[list[str], 
     return kept, len(quotes) - len(kept)
 
 
-def _render_beat_quotes(content: str, kept: list[str]) -> str:
+def _render_beat_quotes(content: str, kept: list[str], lang: str = "zh") -> str:
     if not kept:
         return content
-    return content + "；本拍对白：" + "".join(f"「{q}」" for q in kept) + "；台词随口型同步"
+    pk = pack_for(lang)
+    return (content + pk.quotes_prefix
+            + "".join(f"{pk.quote_open}{q}{pk.quote_close}" for q in kept)
+            + pk.dialogue_quote_tail)
 
 
-def _attach_beat_quotes(content: str, quotes: tuple[str, ...], seconds: int) -> str:
+def _attach_beat_quotes(content: str, quotes: tuple[str, ...], seconds: int,
+                        lang: str = "zh") -> str:
     """把引语按本拍时长预算挂进 content（`_fit_beat_quotes` + 渲染的薄包装）。"""
     if not quotes:
         return content
     kept, _dropped = _fit_beat_quotes(quotes, seconds)
-    return _render_beat_quotes(content, kept)
+    return _render_beat_quotes(content, kept, lang)
 
 
 # 拍窗口最短 2s（第 107 刀）：开场/收尾是定格拍，中段也要落得住动作。
@@ -1302,7 +1495,7 @@ def _firstlast_beat_plan(
     first_frame_desc: str, last_frame_desc: str,
     prev_tail_desc: str,
     has_first: bool = True, has_last: bool = True,
-    skeleton: "VideoSkeleton | None" = None,
+    skeleton: "VideoSkeleton | None" = None, lang: str = "zh",
 ) -> tuple[list[tuple[int, int, str, str, str]], int, dict[str, int]]:
     """firstlast 分镜拍计划：[(start, end, label, content, extra)] + 实际时长（秒）
     + 台词预算统计 `{quotes_total, quotes_dropped, dialogue_seconds,
@@ -1329,11 +1522,12 @@ def _firstlast_beat_plan(
     l_close = (last_frame_desc or "楼层结尾画面").strip()
 
     # 首帧段：有图定格首帧 / 无图文字开场；带衔接上下文。
-    open_content = f"定格于首帧画面：{f_open}" if has_first else f"以文字首帧开场：{f_open}"
+    pk = pack_for(lang)
+    open_content = pk.open_frame.format(desc=f_open) if has_first else pk.open_text.format(desc=f_open)
     if prev_tail_desc:
-        open_extra = f"承接上一镜头尾帧（{prev_tail_desc}）自然延续，机位/光影/人物状态连贯，无突兀跳切"
+        open_extra = pk.open_extra_prev.format(desc=prev_tail_desc)
     else:
-        open_extra = "作为本段独立开场镜头"
+        open_extra = pk.open_extra_solo
 
     # 中段两条取材路（批 2）：优先提取层的动作流（英文视觉描述、动作/分镜更细），
     # 不足 3 拍（只有开场＋收尾）或没有时退回批 1 的正文逐句成拍。
@@ -1356,17 +1550,17 @@ def _firstlast_beat_plan(
             # 变量名不用裸 `quotes`：mypy 在函数级复用品名，list[str] 推断会污染后面
             # 所有 tuple[str, ...] 解构，产生六处连锁类型错误。
             mid_beats.append((
-                desc, "与节拍/重音同步" if motion >= 2 else "",
+                desc, pk.mid_sync_note if motion >= 2 else "",
                 (scene,) if scene else (), tuple(group_quotes),
             ))
     else:
         for sent in sentences:
             content = sent
             if "「" in sent or "“" in sent:
-                content += "；台词随口型同步"
-            mid_beats.append((content, "与节拍/重音同步" if motion >= 2 else "", (), ()))
+                content += pk.dialogue_quote_tail
+            mid_beats.append((content, pk.mid_sync_note if motion >= 2 else "", (), ()))
         if not mid_beats:
-            mid_beats = [("主体动作按剧情自然演变", "", (), ())]
+            mid_beats = [(pk.mid_fallback, "", (), ())]
     # 首尾各占一拍 ⇒ 中段最多 dur-2 拍，总拍数 ≤ dur：`dur*idx//n` 不再整除出空窗口。
     quota = max(0, dur - 2)
     if quota == 0:
@@ -1380,19 +1574,19 @@ def _firstlast_beat_plan(
         mid_beats = _fold_firstlast_mid(mid_beats, quota)
 
     # 尾帧段：有图定格尾帧 / 无图文字收尾；收束为下一镜头留过渡点。
-    close_content = f"收尾定格于尾帧画面：{l_close}" if has_last else f"以文字尾帧收尾：{l_close}"
-    close_extra = "动作自然收束、神态定格，为下一镜头衔接留出自然过渡点"
+    close_content = pk.close_frame.format(desc=l_close) if has_last else pk.close_text.format(desc=l_close)
+    close_extra = pk.close_extra
 
     open_scene = action[0][1] if use_action else ""
     close_scene = action[-1][1] if use_action else ""
     beats: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]] = [(
-        open_content, open_extra, sk.beat_label(0, "开场定格"),
+        open_content, open_extra, sk.beat_label(0, pk.beat_open),
         (open_scene,) if open_scene else (), (),
     )]
     for content, extra, scenes, quotes in mid_beats:
-        beats.append((content, extra, sk.beat_label(1, "剧情演变"), scenes, quotes))
+        beats.append((content, extra, sk.beat_label(1, pk.beat_mid), scenes, quotes))
     beats.append((
-        close_content, close_extra, sk.beat_label(2, "收尾定格"),
+        close_content, close_extra, sk.beat_label(2, pk.beat_close),
         (close_scene,) if close_scene else (), (),
     ))
 
@@ -1410,7 +1604,7 @@ def _firstlast_beat_plan(
             if not prev_scene:
                 prev_scene = scene
                 continue
-            prefix += f"场景切换：{scene}；"
+            prefix += pk.scene_switch.format(scene=scene)
             prev_scene = scene
         rendered.append((prefix + content, extra, label, quotes))
 
@@ -1425,7 +1619,7 @@ def _firstlast_beat_plan(
         quotes_dropped += dropped
         plan.append((
             start, end, label,
-            _render_beat_quotes(content, kept), extra,
+            _render_beat_quotes(content, kept, lang), extra,
         ))
     return plan, dur, {
         "quotes_total": quotes_total,
@@ -1435,7 +1629,7 @@ def _firstlast_beat_plan(
     }
 
 
-def _firstlast_camera_lock(has_first: bool) -> tuple[str, str]:
+def _firstlast_camera_lock(has_first: bool, lang: str = "zh") -> tuple[str, str]:
     """firstlast 全片机位止血（2026-11-09 用户定案）。
 
     首尾帧只给模型两张静图：图片1之外没有场景几何、视差和画外信息。逐拍换镜
@@ -1445,7 +1639,8 @@ def _firstlast_camera_lock(has_first: bool) -> tuple[str, str]:
     动作；等场景板/previz 参考链落地、图片1之外真的有空间依据后，才允许恢复一条
     连续运镜。
     """
-    return (_HOLD_CAMERA_FRAME if has_first else _HOLD_CAMERA_NOFRAME, _HOLD_META)
+    pk = pack_for(lang)
+    return (pk.hold_camera_frame if has_first else pk.hold_camera_noframe, pk.hold_meta)
 
 
 def _time_segments(spec: dict[str, Any], duration_hint: int,
@@ -1453,7 +1648,7 @@ def _time_segments(spec: dict[str, Any], duration_hint: int,
                    prev_tail_desc: str,
                    has_first: bool = True, has_last: bool = True,
                    skeleton: "VideoSkeleton | None" = None,
-                   camera_override: str = "") -> str:
+                   camera_override: str = "", lang: str = "zh") -> str:
     """④ 时间分镜（firstlast 核心）：首帧→动作流/逐句剧情→尾帧，覆盖整段桥段。
 
     - 首帧段带「上楼层尾帧」衔接上下文（转场判断融入生成，不单独判定）；
@@ -1473,9 +1668,9 @@ def _time_segments(spec: dict[str, Any], duration_hint: int,
     sk = skeleton or VideoSkeleton()
     beats, _, _quote_stats = _firstlast_beat_plan(
         spec, duration_hint, first_frame_desc, last_frame_desc, prev_tail_desc,
-        has_first, has_last, sk,
+        has_first, has_last, sk, lang,
     )
-    cam = camera_override.strip() or _firstlast_camera_lock(has_first)[0]
+    cam = camera_override.strip() or _firstlast_camera_lock(has_first, lang)[0]
     lines: list[str] = []
     for start, end, label, content, extra in beats:
         tail = f"（{extra}）" if extra else ""
@@ -1663,18 +1858,27 @@ def build_dialogue_reference(
 def _transition_segments(spec: dict[str, Any],
                          prev_tail_desc: str, first_frame_desc: str,
                          has_prev_tail: bool = True, has_first: bool = True,
-                         skeleton: "VideoSkeleton | None" = None) -> str:
+                         skeleton: "VideoSkeleton | None" = None,
+                         lang: str = "zh") -> str:
     """④ 转场分镜（短桥段）：上一楼层尾帧定格 → 自然过渡 → 当前楼层首帧定格。
 
     短桥段不套正片时长分段（9.5 时长分档）：无时间轴，交模型按短桥段默认节奏。
     缺图时诚实标注「以文字为准」（R2 同套路），不假装有图。
     skeleton：camera_band_overrides 的 0 档覆盖 [过渡] 拍的运镜文案。
+    第一人称：运镜文案过 `_pov_safe_camera_position`（第 132 刀）——旁观机位与 ① 的 POV
+    声明互斥；第三人称原样保留。
     """
-    pt = (prev_tail_desc or "").strip() or "上一楼层尾帧画面"
-    ff = (first_frame_desc or "").strip() or "当前楼层首帧画面"
+    pk = pack_for(lang)
+    pt = (prev_tail_desc or "").strip() or pk.prev_tail_default
+    ff = (first_frame_desc or "").strip() or pk.cur_first_default
     sk = skeleton or VideoSkeleton()
     band0 = sk.camera_band_overrides.get(0) if sk.camera_band_overrides else None
-    cam_hint = str(spec.get("camera") or "").strip() or band0 or _CAMERA_SOLO[0]
+    cam_hint = str(spec.get("camera") or "").strip() or band0 or pk.cam_solo[0]
+    if _first_person_view(spec):
+        # 第 132 刀：POV 下「她右后方／肩后／床尾」这类旁观机位与 ① 的 POV 声明互斥
+        # （模型只能二选一）⇒ 与逐拍 `camera_position` 同一个守卫：只归一明确站到角色
+        # 外部的写法，叙事者站得住的位置（院墙外·仰视树冠 / 机位在门内三步）原样保留。
+        cam_hint = _pov_safe_camera_position(cam_hint) or pk.cam_solo[0]
     lines = [
         f"[转场起点]：{('定格于上一楼层尾帧画面：' + pt) if has_prev_tail else ('以文字重现上一楼层尾帧：' + pt + '（无参考图，以文字为准）')}",
         f"[过渡]：{cam_hint}自然过渡到当前楼层首帧，机位运动连贯、光影衔接、人物状态延续，无突兀跳切",
@@ -1746,6 +1950,7 @@ def _audio_hint(
     *,
     include_lines: bool | None = None,
     beat_starts: list[int] | None = None,
+    lang: str = "zh",
 ) -> str:
     """⑤ 音频：**只有效果音**（2026-09-20 用户定案）。
 
@@ -1797,20 +2002,21 @@ def _audio_hint(
                 lines.append(f"{speaker}：{text}" if speaker else text)
 
     del audio_lines, include_lines  # 兼容参数，按 2026-09-20 口径不再进提示词
+    pk = pack_for(lang)
     parts: list[str] = []
     if _VIDEO_AUDIO_EMIT_MUSIC:
-        parts.append(f"音乐={music or '按本集风格铺底'}")
+        parts.append(pk.audio_music_label.format(value=music or pk.audio_music_default))
     if sfx:
-        parts.append(f"音效={'、'.join(sfx)}")
+        parts.append(pk.audio_sfx_label.format(value="、".join(sfx)))
     else:
-        parts.append("音效=环境声")
+        parts.append(pk.audio_sfx_label.format(value=pk.audio_sfx_default))
     if lines and _VIDEO_AUDIO_EMIT_LINES:
-        parts.append(f"台词={'；'.join(lines)}")
-    parts.append(f"同步={sync or '视觉事件卡拍'}")
+        parts.append(pk.audio_lines_label.format(value="；".join(lines)))
+    parts.append(pk.audio_sync_label.format(value=sync or pk.audio_sync_default))
     return "；".join(parts)
 
 
-def _climax_action_beat(spec: dict[str, Any]) -> str:
+def _climax_action_beat(spec: dict[str, Any], lang: str = "zh") -> str:
     """高潮动作延伸：优先用 action_sequence（主模型同轮输出的「定格动作 → 剧情描述的
     完整动作」时序，与图片提示词同源），缺失回退画面级要素
     （subjects/visual_facts/composition），再回退中文 narrative 原文。"""
@@ -1840,32 +2046,33 @@ def _climax_action_beat(spec: dict[str, Any]) -> str:
         parts.append(composition)
     if parts:
         return ", ".join(parts)
-    return str(spec.get("narrative") or "").strip() or "动作瞬间"
+    return str(spec.get("narrative") or "").strip() or pack_for(lang).action_moment_default
 
 
-def _climax_fallback_beats(spec: dict[str, Any]) -> list[tuple[str, str]]:
+def _climax_fallback_beats(spec: dict[str, Any], lang: str = "zh") -> list[tuple[str, str]]:
     """无 action_sequence 时的动作段兜底：画面级要素优先（单拍，旧行为），
     否则按句子切分 narrative 成多拍，避免「动作断链」退化成整段单拍。"""
-    single = _climax_action_beat(spec)
+    pk = pack_for(lang)
+    single = _climax_action_beat(spec, lang)
     narrative = str(spec.get("narrative") or "").strip()
     # 命中画面级要素（visual_facts/composition）或 narrative 为空时保持单拍，不臆造分镜
     if single != narrative or not narrative:
-        return [("主体动作", single)]
+        return [(pk.beat_action_default, single)]
     sentences = _split_narrative_beats(narrative)
     if not sentences:
         # narrative 整段为拒答/空壳：回退诚实占位，不把拒答句编进 [时间分镜]
-        return [("主体动作", "主体动作按剧情自然演变")]
+        return [(pk.beat_action_default, pk.mid_fallback)]
     if len(sentences) == 1:
-        return [("主体动作", sentences[0])]
-    labels = ("定格起点", "主体动作", "延伸", "收尾")
+        return [(pk.beat_action_default, sentences[0])]
+    labels = (pk.beat_start, pk.beat_action_default, pk.beat_extend, pk.beat_end)
     out: list[tuple[str, str]] = []
     for idx, sent in enumerate(sentences[:8]):
-        label = labels[idx] if idx < len(labels) else "延伸"
+        label = labels[idx] if idx < len(labels) else pk.beat_extend
         out.append((label, sent))
     return out
 
 
-def _climax_beat_plan(spec: dict[str, Any]) -> list[tuple[str, str]]:
+def _climax_beat_plan(spec: dict[str, Any], lang: str = "zh") -> list[tuple[str, str]]:
     """④ 的分镜计划（裁剪/折叠**之前**）：优先 action_sequence，缺失回退画面级要素或
     narrative 分句。抽出来是因为 ① 的循环节拍也要看「末拍到底停在哪儿」——那不能只认
     action_sequence，narrative 兜底同样会切出多拍（第 82 刀）。"""
@@ -1878,8 +2085,8 @@ def _climax_beat_plan(spec: dict[str, Any]) -> list[tuple[str, str]]:
             beat = str(item.get("beat") or "").strip()
             desc = str(item.get("desc") or "").strip()
             if desc:
-                beats.append((beat or "节拍", desc))
-    return beats or _climax_fallback_beats(spec)
+                beats.append((beat or pack_for(lang).beat_generic, desc))
+    return beats or _climax_fallback_beats(spec, lang)
 
 
 def _climax_camera(spec: dict[str, Any], motion: int) -> str:
@@ -2199,6 +2406,7 @@ def compile_climax_video_prompt(
     pending_frame: bool = False,
     skeleton: "VideoSkeleton | None" = None,
     contract: ClimaxCameraContract | None = None,
+    lang: str = "zh",
 ) -> str:
     """高潮点·五段式（2026-11-04 第 81 刀：⑥ 负面约束退役）。
     ① 元信息 ② 参考绑定 ③ 主体/场景 ④ 时间分镜 ⑤ 音频。
@@ -2215,49 +2423,47 @@ def compile_climax_video_prompt(
     `action_hold` 档下预设的「镜头运动」不再写进 ①（写了就与「机位静止」自相矛盾）。
     """
     sk = skeleton or VideoSkeleton()
+    pk = pack_for(lang)
     will_have_frame = bool(has_frame or pending_frame)
-    ctr = contract or resolve_climax_shot_intent(spec, size, will_have_frame)
+    ctr = contract or resolve_climax_shot_intent(spec, size, will_have_frame, lang)
     blocks: dict[str, str] = {}
     meta = _meta(duration_hint, "" if ctr.holds_camera else camera,
-                 model_name, size, sk.default_duration)
+                 model_name, size, sk.default_duration, lang)
     timing = str(spec.get("shot_image_timing") or "start").strip().lower()
     if will_have_frame and timing in ("mid", "end", "at"):
         # 图片不是首帧：不能再写「作为准确起始帧/首帧必须复现图片1」，否则
         # 视频模型会把中段构图塞进 0s（用户 2026-11-10 实锤：镜0 图片是 3–6s）。
         second = int(spec.get("image_time_s") or 0)
-        frame_note = (
-            f"；输入图片不是首帧：图片1只是本镜第 {second} 秒的构图锚点，"
-            f"不得当作视频第 0 秒；先按[时间分镜]演到第 {second} 秒，再对齐图片1的构图继续"
-        )
+        frame_note = pk.frame_note_mid.format(second=second, segments=pk.title_segments)
     else:
         frame_note = (
-            _ESTABLISH_FRAME_NOTE if spec.get("establish")
-            else (_FRAME_FIDELITY_NOTE if will_have_frame else "")
+            pk.establish_frame_note if spec.get("establish")
+            else (pk.frame_fidelity_note if will_have_frame else "")
         ) if will_have_frame else ""
     note = "；".join(p for p in (*ctr.notes, sk.meta_note) if p)
     note = f"；{note}" if note else ""
-    blocks[SECTION_META] = f"[{sk.title(SECTION_META, '元信息')}]：{meta}{frame_note}{note}"
+    blocks[SECTION_META] = f"[{sk.title(SECTION_META, pk.title_meta)}]：{meta}{frame_note}{note}"
     blocks[SECTION_BINDING] = (
-        f"[{sk.title(SECTION_BINDING, '参考绑定')}]："
-        f"{_reference_binding_climax(first_frame_desc, spec, will_have_frame)}"
+        f"[{sk.title(SECTION_BINDING, pk.title_binding)}]："
+        f"{_reference_binding_climax(first_frame_desc, spec, will_have_frame, lang)}"
     )
     subject = _subject_scene(spec)
     if subject:
-        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, '主体/场景')}]：{subject}"
+        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, pk.title_subject)}]：{subject}"
     segments = (
         _shot_beats_segments(spec) if spec.get("shot_video_beats")
         else _climax_time_segments(spec, duration_hint, sk, will_have_frame, ctr)
     )
     blocks[SECTION_SEGMENTS] = (
-        f"[{sk.title(SECTION_SEGMENTS, '时间分镜')}]：\n"
+        f"[{sk.title(SECTION_SEGMENTS, pk.title_segments)}]：\n"
         + segments
     )
     # climax：高潮定格时刻对白通常已说完（用户定稿 2026-08-28）——动作窗口不带台词，
     # 无论来源（audio_design.lines / comfy_audio 兜底）一律不列。
     # 第 91 刀：⑤ 的卡拍时刻按**上面这段 ④** 的真实拍点对账（拍界只有一份真源＝已落地的行）。
     audio = _audio_hint(spec, audio_lines, include_lines=False,
-                        beat_starts=beat_starts_from_segments(segments))
-    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, '音频')}]：{audio}"
+                        beat_starts=beat_starts_from_segments(segments), lang=lang)
+    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, pk.title_audio)}]：{audio}"
     # ⑥ 负面约束**不产出**（第 81 刀）：这条链的节点只有 `positive` 一路输入，
     # 「worst quality / extra fingers」这类词进模型就是正面内容；身份锁已折进 [参考绑定]。
     prompt = _assemble_blocks(blocks, sk)
@@ -2285,6 +2491,7 @@ def compile_firstlast_video_prompt(
     audio_lines: list | None = None,
     skeleton: "VideoSkeleton | None" = None,
     camera_override: str = "",
+    lang: str = "zh",
 ) -> str:
     """首尾帧·剧情影片：五段式（H3 骨架；⑥ 负面约束已退役，见 climax 同处注释）。
 
@@ -2294,38 +2501,51 @@ def compile_firstlast_video_prompt(
     复用同一条路径，不逐拍换镜；空 ⇒ 旧整楼 firstlast 固定机位（零回归）。
     """
     sk = skeleton or VideoSkeleton()
+    pk = pack_for(lang)
     blocks: dict[str, str] = {}
     path = camera_override.strip()
     if path:
-        camera_note = _SHOT_MOVE_META.format(path=path)
-        beat_camera = _SHOT_MOVE_CAMERA
+        camera_note = pk.shot_move_meta.format(path=path)
+        beat_camera = pk.shot_move_camera
     else:
-        beat_camera, camera_note = _firstlast_camera_lock(has_first)
+        beat_camera, camera_note = _firstlast_camera_lock(has_first, lang)
     # 覆盖式分镜：景别/主体运动/触发声同样进 ①（固定机位也必须有主体运动）。
-    motion_note = "；".join(_shot_motion_notes(spec))
+    motion_note = "；".join(_shot_motion_notes(spec, lang))
     if motion_note:
         camera_note = f"{camera_note}；{motion_note}" if camera_note else motion_note
+    # 第一人称（2026-11-13 用户实锤「选了第一人称，生成的结果不是」）：本编译器此前
+    # **完全不看人称** ⇒ 整楼 firstlast 与全局模式的 move 运镜镜，第一人称稿与第三人称稿
+    # 结构上同构。① 补 POV 声明＋肢体归属，判据与措辞全部复用 climax 族同一批常量。
+    # ⚠ 运镜档机位在动 ⇒ 不绑图片1视点（与 `_shot_move_single_contract` 同口径）。
+    # ⚠ 非第一人称 ⇒ 空元组 ⇒ ① 逐字节等于旧行为（零回归锁）。
+    pov_notes = _pov_shot_notes(spec, anchored=has_first and not path, lang=lang)
+    if pov_notes:
+        camera_note = "；".join(p for p in (camera_note, *pov_notes) if p)
     meta_notes = "；".join(p for p in (camera_note, sk.meta_note) if p)
     note = f"；{meta_notes}" if meta_notes else ""
     blocks[SECTION_META] = (
-        f"[{sk.title(SECTION_META, '元信息')}]："
-        f"{_meta(duration_hint, '', model_name, size, sk.default_duration)}{note}"
+        f"[{sk.title(SECTION_META, pk.title_meta)}]："
+        f"{_meta(duration_hint, '', model_name, size, sk.default_duration, lang)}{note}"
     )
     blocks[SECTION_BINDING] = (
-        f"[{sk.title(SECTION_BINDING, '参考绑定')}]："
-        f"{_reference_binding_firstlast(first_frame_desc, last_frame_desc, spec, has_first, has_last)}"
+        f"[{sk.title(SECTION_BINDING, pk.title_binding)}]："
+        f"{_reference_binding_firstlast(first_frame_desc, last_frame_desc, spec, has_first, has_last, lang)}"
     )
     subject = _subject_scene(spec)
     if subject:
-        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, '主体/场景')}]：{subject}"
+        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, pk.title_subject)}]：{subject}"
     blocks[SECTION_SEGMENTS] = (
-        f"[{sk.title(SECTION_SEGMENTS, '时间分镜')}]：\n"
+        f"[{sk.title(SECTION_SEGMENTS, pk.title_segments)}]：\n"
         + _time_segments(spec, duration_hint, first_frame_desc, last_frame_desc,
                          prev_tail_desc, has_first, has_last, sk,
-                         camera_override=beat_camera)
+                         camera_override=beat_camera, lang=lang)
     )
-    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, '音频')}]：{_audio_hint(spec, audio_lines)}"
-    return _assemble_blocks(blocks, sk)
+    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, pk.title_audio)}]：{_audio_hint(spec, audio_lines, lang=lang)}"
+    prompt = _assemble_blocks(blocks, sk)
+    if _first_person_view(spec):
+        # 与 climax 同口径：叙事者＝镜头，他的部位必须带归属，不能裸写部位名。
+        prompt = _pov_bind_narrator_parts(prompt)
+    return prompt
 
 
 def compile_transition_video_prompt(
@@ -2341,6 +2561,7 @@ def compile_transition_video_prompt(
     has_prev_tail: bool = True,
     has_first: bool = True,
     skeleton: "VideoSkeleton | None" = None,
+    lang: str = "zh",
 ) -> str:
     """转场视频·短桥段：上一楼层尾帧 → 当前楼层首帧 的自然过渡。
 
@@ -2359,29 +2580,42 @@ def compile_transition_video_prompt(
     has_prev_tail/has_first 标识是否真的提供了上尾帧图/当前首帧图（R2 缺图守卫）。
     """
     sk = skeleton or VideoSkeleton()
+    pk = pack_for(lang)
     blocks: dict[str, str] = {}
-    note = f"；{sk.meta_note}" if sk.meta_note else ""
+    # 第一人称（第 132 刀，2026-11-19）：本编译器此前**零处读 `viewpoint`** ⇒ 同一部
+    # POV 作品的转场桥段被写成第三人称中立稿，与前后镜自相矛盾。判据与措辞一律复用
+    # climax／firstlast 同一批常量，不新造第二份口径。
+    # ⚠ 双图过渡的机位本来就在动（④ 要求「机位运动连贯」）⇒ **不锚定图片1视点**
+    #   （与 firstlast 运镜档 `anchored=has_first and not path` 同口径）。
+    # ⚠ 非第一人称 ⇒ 空元组 ⇒ ① 逐字节等于旧行为（零回归锁）。
+    pov_notes = _pov_shot_notes(spec, anchored=False, lang=lang)
+    meta_notes = "；".join(p for p in (sk.meta_note, *pov_notes) if p)
+    note = f"；{meta_notes}" if meta_notes else ""
     blocks[SECTION_META] = (
-        f"[{sk.title(SECTION_META, '元信息')}]："
-        f"{_meta_transition(duration_hint, camera, model_name, size, sk.default_duration)}{note}"
+        f"[{sk.title(SECTION_META, pk.title_meta)}]："
+        f"{_meta_transition(duration_hint, camera, model_name, size, sk.default_duration, lang)}{note}"
     )
     blocks[SECTION_BINDING] = (
-        f"[{sk.title(SECTION_BINDING, '参考绑定')}]："
-        f"{_reference_binding_transition(prev_tail_desc, first_frame_desc, spec, has_prev_tail, has_first)}"
+        f"[{sk.title(SECTION_BINDING, pk.title_binding)}]："
+        f"{_reference_binding_transition(prev_tail_desc, first_frame_desc, spec, has_prev_tail, has_first, lang)}"
     )
-    subject = _transition_subject_scene(spec)
+    subject = _transition_subject_scene(spec, lang)
     if subject:
-        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, '主体/场景')}]：{subject}"
+        blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, pk.title_subject)}]：{subject}"
     blocks[SECTION_SEGMENTS] = (
-        f"[{sk.title(SECTION_SEGMENTS, '转场分镜')}]：\n"
+        f"[{sk.title(SECTION_SEGMENTS, pk.title_transition_segments)}]：\n"
         + _transition_segments(spec, prev_tail_desc, first_frame_desc,
-                               has_prev_tail, has_first, sk)
+                               has_prev_tail, has_first, sk, lang)
     )
     # 第 104 刀（实稿发现 4）：转场没有独立的音频提取，整楼层 `audio_design` 里的事件音效
     # （实稿「楼下闷响」发生在楼层结尾）搬进几秒的桥段会让过渡凭空塞事件 ⇒ 退回中性环境声，
     # 与「无 audio_design」时的口径逐字一致。
-    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, '音频')}]：{_audio_hint({})}"
-    return _assemble_blocks(blocks, sk)
+    blocks[SECTION_AUDIO] = f"[{sk.title(SECTION_AUDIO, pk.title_audio)}]：{_audio_hint({}, lang=lang)}"
+    prompt = _assemble_blocks(blocks, sk)
+    if _first_person_view(spec):
+        # 与 climax／firstlast 同口径：叙事者＝镜头，他的部位必须带归属，不能裸写部位名。
+        prompt = _pov_bind_narrator_parts(prompt)
+    return prompt
 
 
 def _clean_spec(spec: dict[str, Any]) -> dict[str, Any]:
@@ -2437,7 +2671,13 @@ _POV_BACK_ANGLE_RE = re.compile(r"[，,/]?\s*(?:侧后方|正后方|背后|背�
 # 只有这些「明确站到角色外部」的机位才需要归一；叙事者站得住的机位
 # （院墙外/窄道入口/院门内侧/门内三步/案侧/床沿上方）必须原样保留。
 _POV_THIRD_PERSON_CAMERA_RE = re.compile(
-    r"机位在(?:她|他)(?:的)?(?:右|左)(?:后|前)方"
+    # T176 补（2026-11-27）：「旁观机位」是判据自己用的**显式**第三方标记，
+    # 本正则却不认这个词 ⇒ `_pov_safe_camera_position` 走到末行 `return raw` 原样保留，
+    # 于是第一人称段里出现「旁观机位·仓库侧上方俯视」，与段首的「第一人称」自相矛盾
+    # （真机 shot 12 拍 0 实测）。判据的标记词必须被消费侧认得，不能靠「机位在她右后方」
+    # 这类位置描述去猜——空镜/窗墙类机位（仓库侧上方）根本不含人称位置。
+    r"旁观机位|客观机位|第三人称机位"
+    r"|机位在(?:她|他)(?:的)?(?:右|左)(?:后|前)方"
     r"|(?:她|他)(?:的)?(?:右|左)(?:后|前)方"
     r"|肩后|床尾|红毯(?:左侧|右侧|一侧|侧前方|前端)|厂房上方|柱脚前|贴地"
 )
@@ -2520,6 +2760,13 @@ def _shot_viewpoint_plan(spec: dict[str, Any]) -> tuple[str, list[str]]:
 
     图片所在拍以作品/图片视角为准（图片已经锁在视频第 N 秒），
     其余拍优先吃判据的 `viewpoint`，没标再从机位句反推，最后落回图片视角。
+
+    🔴 T176 补（2026-11-27）：**空镜图片不锁定视角**。原实现无条件
+    `if index == image_index: viewpoint = image_view`，前提是「图片里存着视角信息」——
+    但 `subjects` 为空的空镜（窗/墙/光收尽）根本没有叙事者眼位可言，图片成稿里也没有
+    任何 POV 锚点。此时强制 pov 会与判据的 `observer` 打架：段首写「第一人称」，
+    段内机位却是「旁观机位·仓库侧上方俯视」（真机 shot 12 拍 0 实测）。
+    改为：**只有图片里真有出场角色时**才锁定图片视角；空镜尊重判据。
     """
     beats = [beat for beat in (spec.get("shot_video_beats") or [])
              if isinstance(beat, dict)]
@@ -2527,10 +2774,14 @@ def _shot_viewpoint_plan(spec: dict[str, Any]) -> tuple[str, list[str]]:
     if not beats:
         return image_view, []
     image_index = _image_beat_index(spec, beats)
+    # 空镜（无出场角色）⇒ 图片不含视角信息 ⇒ 不参与锁定。
+    image_has_subject = bool(
+        [name for name in (spec.get("actors") or []) if str(name).strip()]
+    )
     effective: list[str] = []
     for index, beat in enumerate(beats):
         viewpoint = _beat_viewpoint(beat) or image_view
-        if index == image_index:
+        if index == image_index and image_has_subject:
             viewpoint = image_view
         effective.append(viewpoint)
     if all(viewpoint == "pov" for viewpoint in effective):
@@ -2573,6 +2824,85 @@ _IMAGE_ALIGN_PREFIX = "起帧对齐图片1"
 _IMAGE_ALIGN_RE = re.compile(r"^\s*起帧对齐图片1[：:，,；;]?\s*")
 
 
+# ── T179（2026-11-28）：video_action —— 给视频生成模型的执行指令 ─────────────────
+# 判据的 `description` 是**图片链**的取材叙述（60–120 字正文级画面，含文学修辞）；
+# 真机实测（21 镜样本，T179 任务书 §0）它被整段搬进视频时间分镜时，借代/隐喻让视频模型
+# 没有可对应的实体。修法是**新增字段、不改旧字段**：图片链照旧吃 `description`（一字不动），
+# 视频链 ④ 每拍的「动作叙述」槽改为 video_action 优先、description 兜底。
+# ⛔ 两份描述不都拼进同一段（模型二选一，实测更容易丢动作）。
+# 降级安全：video_action 缺失/空 ⇒ 逐字节回落今天的 description 行为。
+def _beat_action_text(beat: dict[str, Any]) -> tuple[str, str]:
+    """④ 每拍「动作叙述」槽的取值与来源（T179）。
+
+    返回 `(text, source)`：`video_action` 非空 ⇒ `(该值, "video_action")`；
+    否则 `(description, "description")` —— 与历史行为逐字节一致（降级锁）。
+    """
+    action = str(beat.get("video_action") or "").strip()
+    if action:
+        return action, "video_action"
+    return str(beat.get("description") or "").strip(), "description"
+
+
+# suspect 判定口径（T179 §3）：**结构性特征，不是词表**——⛔ 不维护「文学词 → 术语」
+# 映射表（追不上新写法，且会诱导后人拿它做改写）。阈值来源＝真机 21 镜样本
+# （2026-11-23 任务书 §0）：命中段 ≈60 字连续叙述、分号连 3 个动作、无句号；合格的
+# 执行指令（谁/部位/动作/可见结果）显著短于此。三条任一命中即 suspect（只统计，不判死）：
+_VIDEO_ACTION_SUSPECT_MAX_LEN = 100   # 长度逼近 description 合同上限（60–120 字）⇒ 疑似叙述化
+_VIDEO_ACTION_SUSPECT_SEMICOLONS = 2  # 分号 ≥2：连续多动作长句（短指令不需要分号连接）
+_VIDEO_ACTION_SUSPECT_RATIO = 0.85    # video_action 与同拍 description 高度重合 ⇒ 原样搬运
+# ⚠ 已知误报源：`merge_beats_to_limit` 合并拍会把多个 video_action 用「；」拼接
+#   （判据合同 1–4 拍，超 4 拍才合并，罕见）；suspect 是观测值，可接受。
+
+
+def _video_action_suspect(text: str, source: str, beat: dict[str, Any]) -> bool:
+    """单拍最终进视频段的文本是否疑似「叙述化/原样搬运」（T179 §3 观测口径）。
+
+    按三条结构特征判（见常量注释）；`video_action` 额外比对同拍 `description` 的
+    相似度（回退拍本身就是 description，恒等比对只会把每个回退拍都计成 suspect，
+    让观测量失去含义——回退数已由 `fallback` 单独承担）。
+    """
+    if not text:
+        return False
+    if len(text) > _VIDEO_ACTION_SUSPECT_MAX_LEN:
+        return True
+    if text.count("；") + text.count(";") >= _VIDEO_ACTION_SUSPECT_SEMICOLONS:
+        return True
+    if source != "video_action":
+        return False
+    description = str(beat.get("description") or "").strip()
+    if not description:
+        return False
+    return SequenceMatcher(None, text, description).ratio() >= _VIDEO_ACTION_SUSPECT_RATIO
+
+
+def video_action_beat_report(beats: object) -> dict[str, Any]:
+    """T179 §3 每镜观测汇总：video_action 的覆盖、回退与疑似原文搬运。
+
+    `present` / `fallback` / `suspect` 按 `_beat_action_text` 的同一判定口算出
+    ——观测与编译共用一份真源，两处各写一遍迟早漂移。`beats` 是逐拍明细
+    （source / 字数 / suspect），供人工判读；本函数**只统计，不判死、不改稿**。
+    """
+    if not isinstance(beats, (list, tuple)):
+        beats = ()
+    items = [beat for beat in beats if isinstance(beat, dict)]
+    detail: list[dict[str, Any]] = []
+    for index, beat in enumerate(items):
+        text, source = _beat_action_text(beat)
+        detail.append({
+            "beat_index": index,
+            "source": source,
+            "chars": len(text),
+            "suspect": _video_action_suspect(text, source, beat),
+        })
+    return {
+        "total": len(items),
+        "present": sum(1 for item in detail if item["source"] == "video_action"),
+        "fallback": sum(1 for item in detail if item["source"] == "description"),
+        "suspect": sum(1 for item in detail if item["suspect"]),
+        "beats": detail,
+    }
+
+
 def _shot_beats_segments(spec: dict[str, Any]) -> str:
     """关键帧内部时间轴：段间硬切、段内按该段机位；近景不再单独出图。"""
     beats = spec.get("shot_video_beats") or []
@@ -2604,7 +2934,12 @@ def _shot_beats_segments(spec: dict[str, Any]) -> str:
             if image_pose:
                 parts.append(f"起帧：{image_pose}姿")
         for key in ("framing", "camera_position", "camera_motion", "subject_motion", "description"):
-            value = str(beat.get(key) or "").strip()
+            # T179：动作叙述槽（description 位）video_action 优先、description 兜底；
+            # ⛔ 不把两份都拼进去。图片链不受影响（它继续吃 description）。
+            if key == "description":
+                value, _action_source = _beat_action_text(beat)
+            else:
+                value = str(beat.get(key) or "").strip()
             if key == "description":
                 value = _IMAGE_ALIGN_RE.sub("", value)
             if viewpoint == "pov":
@@ -2627,7 +2962,7 @@ def _shot_beats_segments(spec: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _image_timing_notes(spec: dict[str, Any]) -> tuple[str, ...]:
+def _image_timing_notes(spec: dict[str, Any], lang: str = "zh") -> tuple[str, ...]:
     """图片相对本镜的位置（start/mid/end）——中段/尾帧必须明说，否则模型会把图当首帧。
 
     用户 2026-11-10 实锤：只说「中段/尾帧」不够，图片提示词必须能对上本镜**第几秒**，
@@ -2649,39 +2984,56 @@ def _image_timing_notes(spec: dict[str, Any]) -> tuple[str, ...]:
             second = max(1, duration)
         else:
             second = max(1, (duration or 2) // 2)
-    span = f"，共 {duration} 秒" if duration > 0 else ""
+    pk = pack_for(lang)
+    span = pk.img_span.format(duration=duration) if duration > 0 else ""
     if timing == "at":
-        return (
-            f"图片1=本镜第 {second} 秒的画面（不是首帧{span}）："
-            f"视频从本镜第 1 段的起点开始演，先演完第 {second} 秒之前的段，"
-            "到图片1的构图时对齐，再继续后面的段",
-        )
+        return (pk.img_timing_at.format(second=second, span=span),)
     if timing == "mid":
-        return (
-            f"图片1=本镜中段画面（本镜第 {second} 秒{span}）："
-            "视频从本镜第 1 段的起点开始演，到图片1的构图时对齐，再继续",
-        )
-    return (
-        f"图片1=本镜尾帧画面（本镜第 {second} 秒{span}）："
-        "视频从本镜第 1 段的起点开始演，最后落到图片1的构图",
-    )
+        return (pk.img_timing_mid.format(second=second, span=span),)
+    return (pk.img_timing_end.format(second=second, span=span),)
 
 
-def _shot_role_ref_notes(spec: dict[str, Any], start_index: int = 2) -> tuple[str, ...]:
-    """分镜视频的角色参考图绑定：图片1=本镜画面，图片2 起=角色底图。
-
-    用户 2026-11-10 口径：视频靠角色底图锁外貌，与图片生成模式（文生图/图生图）无关。
-    `share_last_frame` 型（move）由 firstlast 分支从图片3 起绑定，不走本函数。
-    """
+def _shot_role_ref_groups(
+    spec: dict[str, Any], start_index: int = 2, limit: int = 99,
+) -> list[tuple[int, str]]:
+    bindings = spec.get("role_ref_bindings")
+    if isinstance(bindings, (list, tuple)) and bindings:
+        grouped: dict[int, list[str]] = {}
+        for raw in bindings:
+            if not isinstance(raw, dict) or raw.get("has_base_image") is False:
+                continue
+            try:
+                index = int(raw.get("image_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            name = str(raw.get("name") or "").strip()
+            source = str(raw.get("base_image") or "").strip()
+            if name and source and index >= start_index:
+                names = grouped.setdefault(index, [])
+                if name not in names:
+                    names.append(name)
+        groups: list[tuple[int, str]] = []
+        for expected, index in enumerate(sorted(grouped), start=start_index):
+            if index != expected or len(groups) >= limit:
+                break
+            groups.append((index, "、".join(grouped[index])))
+        return groups
     names = [str(name).strip() for name in (spec.get("role_refs") or []) if str(name).strip()]
-    if not names:
+    return [(start_index + index, name) for index, name in enumerate(names[:limit])]
+
+
+def _shot_role_ref_notes(spec: dict[str, Any], start_index: int = 2,
+                         lang: str = "zh") -> tuple[str, ...]:
+    """分镜视频的角色参考图绑定：图片1=本镜画面，图片2 起=角色底图。"""
+    groups = _shot_role_ref_groups(spec, start_index)
+    if not groups:
         return ()
+    pk = pack_for(lang)
     parts = [
-        f"图片{start_index + index}={name} 的角色参考图"
-        "（只锁身份、五官、发型与体型；当下衣着、姿势与所在场景以图片1为准）"
-        for index, name in enumerate(names)
+        f"图片{index}={pk.b_role_ref_note.format(name=name)}"
+        for index, name in groups
     ]
-    return ("视频角色参考：" + "；".join(parts),)
+    return (pk.b_role_ref_header.format(parts="；".join(parts)),)
 
 
 def _beats_have_cuts(spec: dict[str, Any]) -> bool:
@@ -2691,31 +3043,20 @@ def _beats_have_cuts(spec: dict[str, Any]) -> bool:
     return len(beats) > 1 or any(bool(beat.get("cut")) for beat in beats)
 
 
-def _shot_beats_contract(spec: dict[str, Any]) -> ClimaxCameraContract:
+def _shot_beats_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCameraContract:
     """关键帧多镜头：图片1 锁人物身份/造型，场景与机位按[时间分镜]逐段执行。
 
     ⛔ 不再写「所有段共用图片1的场景」：多场景镜（侧门→走廊→卧室、榻边→水盆→门边）
       与这条硬约束互斥，模型只能二选一（丢场景或丢参考图）。场景切换以 ④ 明写的段为准。
     """
+    pk = pack_for(lang)
+    segments = pk.title_segments
     if spec.get("establish"):
-        first_note = (
-            "本片以图片1的空间、道具与光线为准；按[时间分镜]逐段执行，"
-            "段间硬切只换机位与取景，不新增主要人物"
-        )
-    elif spec.get("role_refs"):
-        first_note = (
-            "图片1=本镜人物、服装、姿势与场景参考；角色外貌只按角色参考图锁定；"
-            "按[时间分镜]逐段执行，段间硬切到新机位，段内按该段机位运动；"
-            "所有段以图片1的人物身份与造型为准，不重新设定人物；"
-            "场景与空间按[时间分镜]逐段写明的为准，段间切景只换机位与取景，不新增人物"
-        )
+        first_note = pk.beats_first_establish.format(segments=segments)
+    elif _shot_role_ref_groups(spec):
+        first_note = pk.beats_first_roles.format(segments=segments)
     else:
-        first_note = (
-            "本片以图片1为唯一人物、服装与场景参考；按[时间分镜]逐段执行，"
-            "段间硬切到新机位，段内按该段机位运动；"
-            "所有段以图片1的人物身份与造型为准，不重新设定人物；"
-            "场景与空间按[时间分镜]逐段写明的为准，段间切景只换机位与取景，不新增人物"
-        )
+        first_note = pk.beats_first_plain.format(segments=segments)
     notes: list[str] = [first_note]
     # 视角按这一支视频的逐拍计划走：图片所在拍的视角与图片一致；
     # 其余拍吃判据的 viewpoint，没标再从机位句反推。
@@ -2725,87 +3066,92 @@ def _shot_beats_contract(spec: dict[str, Any]) -> ClimaxCameraContract:
     viewpoint_mode, _viewpoints = _shot_viewpoint_plan(spec)
     if viewpoint_mode == "pov":
         notes.extend(_pov_shot_notes(
-            spec, anchored=True, cuts=_beats_have_cuts(spec), force=True,
+            spec, anchored=True, cuts=_beats_have_cuts(spec), force=True, lang=lang,
         ))
     elif viewpoint_mode == "mixed":
-        notes.append(_POV_VIEW_MIXED)
-        notes.extend(_pov_limb_notes(spec))
+        notes.append(pk.pov_view_mixed)
+        notes.extend(_pov_limb_notes(spec, lang))
     else:
-        notes.append(_OBSERVER_VIEW_NOTE)
-    notes.extend(_image_timing_notes(spec))
-    notes.extend(_shot_role_ref_notes(spec, 2))
+        notes.append(pk.observer_view_note.format(segments=segments))
+    notes.extend(_image_timing_notes(spec, lang))
+    notes.extend(_shot_role_ref_notes(spec, 2, lang))
     sound = str(spec.get("shot_sound_cue") or "").strip()
     if sound:
-        notes.append(f"本帧触发声/事件：{sound}")
+        notes.append(pk.frame_sound_label.format(value=sound))
     return ClimaxCameraContract(
         intent=CLIMAX_INTENT_REVEAL, reason="shot_beats",
         camera="", notes=tuple(notes), beat_fx="", beat_sync="",
     )
 
 
-def _shot_motion_notes(spec: dict[str, Any]) -> tuple[str, ...]:
+def _shot_motion_notes(spec: dict[str, Any], lang: str = "zh") -> tuple[str, ...]:
     """覆盖式分镜的景别/主体运动/触发声：固定机位也必须让身体在动。"""
+    pk = pack_for(lang)
     notes: list[str] = []
     framing = str(spec.get("shot_framing") or "").strip()
     if framing:
-        notes.append(f"景别/角度：{framing}")
+        notes.append(pk.shot_framing_label.format(value=framing))
     motion = str(spec.get("shot_subject_motion") or "").strip()
     if motion:
-        notes.append(f"主体运动（固定机位也必须有）：{motion}")
+        notes.append(pk.shot_motion_label.format(value=motion))
     cue = str(spec.get("shot_sound_cue") or "").strip()
     if cue:
-        notes.append(f"本镜触发声/事件：{cue}")
+        notes.append(pk.shot_sound_label.format(value=cue))
     return tuple(notes)
 
 
-def _shot_hold_contract(spec: dict[str, Any], has_frame: bool) -> ClimaxCameraContract:
+def _shot_hold_contract(spec: dict[str, Any], has_frame: bool,
+                        lang: str = "zh") -> ClimaxCameraContract:
     """cut 镜头：全片固定机位，只让主体在格内做动态延伸。"""
+    pk = pack_for(lang)
     return ClimaxCameraContract(
         intent=CLIMAX_INTENT_HOLD, reason="shot_cut",
-        camera=_HOLD_CAMERA_FRAME if has_frame else _HOLD_CAMERA_NOFRAME,
-        notes=(_HOLD_META, *_pov_shot_notes(spec, anchored=has_frame),
-               *_image_timing_notes(spec), *_shot_role_ref_notes(spec, 2),
-               _HOLD_MOTION, _hold_rhythm(spec), *_shot_motion_notes(spec)),
+        camera=pk.hold_camera_frame if has_frame else pk.hold_camera_noframe,
+        notes=(pk.hold_meta, *_pov_shot_notes(spec, anchored=has_frame, lang=lang),
+               *_image_timing_notes(spec, lang), *_shot_role_ref_notes(spec, 2, lang),
+               pk.hold_motion, _hold_rhythm(spec, lang), *_shot_motion_notes(spec, lang)),
         # 2026-11-09 用户定案：「能量爆发式特效」对分镜没有意义，cut 不写特效句。
         beat_fx="", beat_sync="",
     )
 
 
-def _shot_establish_contract(spec: dict[str, Any]) -> ClimaxCameraContract:
+def _shot_establish_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCameraContract:
     """环境空镜：固定机位或一条连续路径，只演环境级运动。"""
+    pk = pack_for(lang)
     path = str(spec.get("shot_camera") or "").strip()
     late = str(spec.get("shot_image_timing") or "").strip().lower() in ("mid", "end", "at")
     if path:
-        meta = _ESTABLISH_MOVE_LATE_META if late else _ESTABLISH_MOVE_META
+        meta = pk.establish_move_late_meta if late else pk.establish_move_meta
         return ClimaxCameraContract(
             intent=CLIMAX_INTENT_REVEAL, reason="shot_establish_move",
-            camera=_SHOT_MOVE_CAMERA,
-            notes=(meta.format(path=path), *_image_timing_notes(spec),
-                   *_shot_role_ref_notes(spec, 2),
-                   *_shot_motion_notes(spec), _ESTABLISH_WORLD),
+            camera=pk.shot_move_camera,
+            notes=(meta.format(path=path), *_image_timing_notes(spec, lang),
+                   *_shot_role_ref_notes(spec, 2, lang),
+                   *_shot_motion_notes(spec, lang), pk.establish_world),
             beat_fx="", beat_sync="",
         )
-    meta = _ESTABLISH_HOLD_LATE_META if late else _ESTABLISH_HOLD_META
+    meta = pk.establish_hold_late_meta if late else pk.establish_hold_meta
     return ClimaxCameraContract(
         intent=CLIMAX_INTENT_HOLD, reason="shot_establish",
-        camera=_HOLD_CAMERA_FRAME,
-        notes=(meta, *_image_timing_notes(spec),
-               *_shot_role_ref_notes(spec, 2),
-               *_shot_motion_notes(spec), _HOLD_MOTION, _hold_rhythm(spec)),
+        camera=pk.hold_camera_frame,
+        notes=(meta, *_image_timing_notes(spec, lang),
+               *_shot_role_ref_notes(spec, 2, lang),
+               *_shot_motion_notes(spec, lang), pk.hold_motion, _hold_rhythm(spec, lang)),
         beat_fx="", beat_sync="",
     )
 
 
-def _shot_move_single_contract(spec: dict[str, Any]) -> ClimaxCameraContract:
+def _shot_move_single_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCameraContract:
     """move_single：单图 + ①声明的同一条连续机位路径，不逐拍换镜。"""
-    path = str(spec.get("shot_camera") or "").strip() or _REVEAL_CAMERA_PAN
+    pk = pack_for(lang)
+    path = str(spec.get("shot_camera") or "").strip() or pk.reveal_camera_pan
     motion = int(spec.get("motion") or 0)
     return ClimaxCameraContract(
         intent=CLIMAX_INTENT_REVEAL, reason="shot_move_single",
-        camera=_SHOT_MOVE_CAMERA,
-        notes=(_SHOT_MOVE_META.format(path=path), *_pov_shot_notes(spec, anchored=False),
-               *_image_timing_notes(spec), *_shot_role_ref_notes(spec, 2),
-               _REVEAL_WORLD, *_shot_motion_notes(spec)),
+        camera=pk.shot_move_camera,
+        notes=(pk.shot_move_meta.format(path=path), *_pov_shot_notes(spec, anchored=False, lang=lang),
+               *_image_timing_notes(spec, lang), *_shot_role_ref_notes(spec, 2, lang),
+               pk.reveal_world, *_shot_motion_notes(spec, lang)),
         beat_fx="", beat_sync=_climax_beat_sync(motion),
     )
 
@@ -2880,6 +3226,7 @@ def build_video_request(
     pending_frame: bool = False,
     skeleton: "VideoSkeleton | None" = None,
     caps: dict[str, Any] | None = None,
+    lang: str = "zh",
 ) -> dict[str, Any]:
     """组装「上交给视频模型的参数」（dry-run，不提交）。
 
@@ -2914,14 +3261,39 @@ def build_video_request(
     """
     preset = preset or {}
     spec = _clean_spec(spec or {})
-    # 分镜角色参考图：图片1=本镜画面，图片2 起=角色底图（move 由 firstlast 分支从图片3 起）。
+    if mode in (
+        "shot_cut", "shot_move_single", "shot_establish",
+        "shot_establish_move", "shot_move",
+    ):
+        model_scene: dict[str, Any] = _scene_for_model({
+            **spec,
+            "first_frame_desc": first_frame_desc,
+            "last_frame_desc": last_frame_desc,
+            "prev_tail_desc": prev_tail_desc,
+        })
+        first_frame_desc = str(model_scene.pop("first_frame_desc", "") or "")
+        last_frame_desc = str(model_scene.pop("last_frame_desc", "") or "")
+        prev_tail_desc = str(model_scene.pop("prev_tail_desc", "") or "")
+        spec = model_scene
+    # 分镜角色参考图：图片1=本镜画面，图片2 起=角色底图；所有镜型同一编号。
     # 槽数以模板能力为天花板：多声明一张前端不会上传的图，比少一张更坏（第 106 刀同源）。
     if mode in ("shot_cut", "shot_move_single", "shot_establish", "shot_establish_move"):
         ref_limit = _caps_reference_slots(caps)
+        role_groups = _shot_role_ref_groups(spec, limit=ref_limit)
         role_refs = [
-            str(name).strip() for name in (spec.get("role_refs") or []) if str(name).strip()
-        ][:ref_limit]
-        spec = {**spec, "role_refs": role_refs}
+            name for _index, name in role_groups
+            for name in name.split("、")
+        ]
+        allowed_indexes = {index for index, _name in role_groups}
+        role_bindings = spec.get("role_ref_bindings")
+        spec = {
+            **spec,
+            "role_refs": role_refs,
+            **({"role_ref_bindings": [
+                raw for raw in role_bindings
+                if isinstance(raw, dict) and raw.get("image_index") in allowed_indexes
+            ]} if isinstance(role_bindings, (list, tuple)) else {}),
+        }
     style_prefix = str(preset.get("stylePrefix") or preset.get("style_template") or "")
     duration_hint = int(preset.get("videoDurationHint") or 0)
     transition_duration_hint = int(preset.get("transitionDurationHint") or 0)
@@ -2965,13 +3337,14 @@ def build_video_request(
             spec = {**spec, "role_refs": role_refs[:ref_limit]}
         if duration_hint <= 0 and caps:
             duration_hint = int(caps.get("duration") or 0)
-        ff_desc = first_frame_desc or "首帧/楼层开头画面"
-        lf_desc = last_frame_desc or "尾帧/楼层结尾画面"
+        pk = pack_for(lang)
+        ff_desc = first_frame_desc or pk.ff_desc_long
+        lf_desc = last_frame_desc or pk.lf_desc_long
         # 拍界与 ④ 用同一份真源（`compile_firstlast_video_prompt` → `_time_segments`
         # 内部同样调 `_firstlast_beat_plan`，入参逐字对齐才不会两边漂移）。
         beats, beat_dur, quote_stats = _firstlast_beat_plan(
             spec, duration_hint, ff_desc, lf_desc, prev_tail_desc,
-            has_first, has_last, skeleton,
+            has_first, has_last, skeleton, lang,
         )
         dialogue = build_dialogue_reference(audio_lines, beats)
         prompt = compile_firstlast_video_prompt(
@@ -2980,7 +3353,7 @@ def build_video_request(
             first_frame_desc=ff_desc, last_frame_desc=lf_desc,
             prev_tail_desc=prev_tail_desc,
             has_first=has_first, has_last=has_last, audio_lines=audio_lines,
-            skeleton=skeleton,
+            skeleton=skeleton, lang=lang,
         )
         images = [img for img in (first_frame, last_frame if allows_last else "") if img]
         binding = {
@@ -2990,51 +3363,55 @@ def build_video_request(
             binding["图片2"] = _binding_entry(lf_desc, last_frame, pending_frame)
         # 批 3 参考生成：图片3 起是角色参考图，编号与 ② 同源（`role_refs`，已按模板槽数裁剪），
         # 实际文件由前端按视频模板的参考图槽上传。
+        pk = pack_for(lang)
         for idx, name in enumerate(spec.get("role_refs") or [], start=3):
             if name:
-                binding[f"图片{idx}"] = (
-                    f"{name} 的角色参考图（只锁身份、五官、发型与体型；"
-                    "当下衣着、姿势与所在场景以首尾帧画面为准）"
-                )
+                binding[f"图片{idx}"] = pk.b_role_ref_note_anchors.format(name=name)
     elif mode in ("shot_cut", "shot_move_single"):
         # 2026-11-09 分镜序列：cut＝单图固定机位动态延伸；move_single＝单图一条连续运镜。
         shot_seconds = _shot_seconds(spec, duration_hint, caps)
         has_frame = bool(first_frame) or pending_frame
-        desc = _climax_frame_role(spec, first_frame_desc)
+        desc = _climax_frame_role(spec, first_frame_desc, lang)
         ctr = (
-            _shot_beats_contract(spec) if spec.get("shot_video_beats")
-            else (_shot_hold_contract(spec, has_frame) if mode == "shot_cut"
-                  else _shot_move_single_contract(spec))
+            _shot_beats_contract(spec, lang) if spec.get("shot_video_beats")
+            else (_shot_hold_contract(spec, has_frame, lang) if mode == "shot_cut"
+                  else _shot_move_single_contract(spec, lang))
         )
         shot_intent = {"intent": ctr.intent, "reason": ctr.reason}
+        prompt_spec = spec
+        if mode == "shot_move_single" and not spec.get("shot_video_beats"):
+            shot_narrative = str(spec.get("shot_narrative") or spec.get("narrative") or "").strip()
+            prompt_spec = {
+                **{key: value for key, value in spec.items() if key != "floor_narrative"},
+                "narrative": shot_narrative,
+                **({"action_sequence": [
+                        {"beat": pack_for(lang).beat_action_default, "desc": shot_narrative}
+                    ]} if shot_narrative else {}),
+            }
         prompt = compile_climax_video_prompt(
-            spec, style_prefix=style_prefix,
+            prompt_spec, style_prefix=style_prefix,
             duration_hint=shot_seconds, camera="", model_name=model, size=size,
             first_frame_desc=desc, audio_lines=[], has_frame=bool(first_frame),
-            pending_frame=pending_frame, skeleton=skeleton, contract=ctr,
+            pending_frame=pending_frame, skeleton=skeleton, contract=ctr, lang=lang,
         )
         images = [first_frame] if first_frame else []
+        pk = pack_for(lang)
         actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
-        role = f"图片1中心的角色为{'、'.join(actors)}" if actors else desc
+        role = pk.b_image1_actors.format(actors="、".join(actors)) if actors else desc
         binding = {"图片1": _binding_entry(role, first_frame)}
         # 图片2+：角色参考底图（只锁外貌；不参与本镜构图/动作）。
-        for idx, name in enumerate(
-            [str(n).strip() for n in (spec.get("role_refs") or []) if str(n).strip()], start=2,
-        ):
-            binding[f"图片{idx}"] = (
-                f"{name} 的角色参考图（只锁身份、五官、发型与体型；"
-                "当下衣着、姿势与所在场景以图片1为准）"
-            )
+        for idx, name in _shot_role_ref_groups(spec):
+            binding[f"图片{idx}"] = pk.b_role_ref_note.format(name=name)
     elif mode in ("shot_establish", "shot_establish_move"):
         # 2026-11-09 覆盖式分镜：环境空镜——只演空间/道具/群演，不锁人物身份。
         shot_seconds = _shot_seconds(spec, duration_hint, caps)
         has_frame = bool(first_frame) or pending_frame
         ctr = (
-            _shot_beats_contract(spec) if spec.get("shot_video_beats")
-            else _shot_establish_contract(spec)
+            _shot_beats_contract(spec, lang) if spec.get("shot_video_beats")
+            else _shot_establish_contract(spec, lang)
         )
         shot_intent = {"intent": ctr.intent, "reason": ctr.reason}
-        desc = "本镜环境空镜的起始画面"
+        desc = pack_for(lang).establish_start_default
         # 运镜型环境镜：逐拍机位必须用 ① 声明的路径，不能被 spec.camera（如「摇臂俯拍」）
         # 抢走——两者会互相矛盾（离线模拟 2026-11-09 实锤）。
         establish_spec = (
@@ -3045,27 +3422,22 @@ def build_video_request(
             establish_spec, style_prefix=style_prefix,
             duration_hint=shot_seconds, camera="", model_name=model, size=size,
             first_frame_desc=desc, audio_lines=[], has_frame=bool(first_frame),
-            pending_frame=pending_frame, skeleton=skeleton, contract=ctr,
+            pending_frame=pending_frame, skeleton=skeleton, contract=ctr, lang=lang,
         )
         images = [first_frame] if first_frame else []
         binding = {"图片1": _binding_entry(desc, first_frame, pending_frame)}
         # 环境镜也允许角色参考：锚点/主体点名了角色（如示例角色甲入场）且配了底图 ⇒ 图片2+。
-        for idx, name in enumerate(
-            [str(n).strip() for n in (spec.get("role_refs") or []) if str(n).strip()], start=2,
-        ):
-            binding[f"图片{idx}"] = (
-                f"{name} 的角色参考图（只锁身份、五官、发型与体型；"
-                "当下衣着、姿势与所在场景以图片1为准）"
-            )
+        for idx, name in _shot_role_ref_groups(spec):
+            binding[f"图片{idx}"] = pack_for(lang).b_role_ref_note.format(name=name)
     elif mode == "shot_move":
         # 2026-11-09 分镜序列：两张锚点图 + ①一条完整运镜路径 + ④同一条路径逐拍复用。
         allows_last = _caps_allows_last_frame(caps)
         has_first = bool(first_frame) or pending_frame
         has_last = (bool(last_frame) or pending_frame) and allows_last
         shot_seconds = _shot_seconds(spec, duration_hint, caps)
-        path = str(spec.get("shot_camera") or "").strip() or _REVEAL_CAMERA_PAN
-        ff_desc = first_frame_desc or "本镜起始画面"
-        lf_desc = last_frame_desc or "本镜结束画面"
+        path = str(spec.get("shot_camera") or "").strip() or pack_for(lang).reveal_camera_pan
+        ff_desc = first_frame_desc or pack_for(lang).shot_start_default
+        lf_desc = last_frame_desc or pack_for(lang).shot_end_default
         # ⚠ 分镜的叙事窗口是 spec.narrative（本镜两锚点之间）；绝不带整楼 floor_narrative。
         move_spec = {k: v for k, v in spec.items() if k != "floor_narrative"}
         if not str(move_spec.get("narrative") or "").strip():
@@ -3075,7 +3447,7 @@ def build_video_request(
             duration_hint=shot_seconds, camera="", model_name=model, size=size,
             first_frame_desc=ff_desc, last_frame_desc=lf_desc, prev_tail_desc="",
             has_first=has_first, has_last=has_last, audio_lines=None,
-            skeleton=skeleton, camera_override=path,
+            skeleton=skeleton, camera_override=path, lang=lang,
         )
         images = [img for img in (first_frame, last_frame if allows_last else "") if img]
         binding = {"图片1": _binding_entry(ff_desc, first_frame, pending_frame)}
@@ -3092,42 +3464,44 @@ def build_video_request(
         allows_last = _caps_allows_last_frame(caps)
         has_prev_tail = bool(first_frame) or pending_frame
         has_first = (bool(last_frame) or pending_frame) and allows_last
+        pk = pack_for(lang)
         prompt = compile_transition_video_prompt(
             spec, style_prefix=style_prefix,
             duration_hint=transition_duration_hint, camera=camera,
             model_name=model, size=size,
-            prev_tail_desc=prev_tail_desc or "上一楼层尾帧画面",
-            first_frame_desc=first_frame_desc or "当前楼层首帧画面",
+            prev_tail_desc=prev_tail_desc or pk.prev_tail_default,
+            first_frame_desc=first_frame_desc or pk.cur_first_default,
             has_prev_tail=has_prev_tail, has_first=has_first,
-            skeleton=skeleton,
+            skeleton=skeleton, lang=lang,
         )
         images = [img for img in (first_frame, last_frame if allows_last else "") if img]
         binding = {
             "图片1": _binding_entry(
-                prev_tail_desc or "上一楼层尾帧画面", first_frame, pending_frame),
+                prev_tail_desc or pk.prev_tail_default, first_frame, pending_frame),
         }
         if allows_last:
             binding["图片2"] = _binding_entry(
-                first_frame_desc or "当前楼层首帧画面", last_frame, pending_frame)
+                first_frame_desc or pk.cur_first_default, last_frame, pending_frame)
     else:
         # 参考绑定点：图片1只声明「图片1中心的角色为 X」（有在场角色时）；无在场角色
         # 才退回到 _climax_frame_role 的职责占位描述。画面级动作细节由 [时间分镜] 承载。
-        desc = _climax_frame_role(spec, first_frame_desc)
+        desc = _climax_frame_role(spec, first_frame_desc, lang)
         # 机位契约（2026-11-04）：判定口径与 compile_climax_video_prompt 内部一致
         # （size + 是否会有首帧），这里先算一次，既传进编译也带进 trace。
         ctr = resolve_climax_shot_intent(
-            spec, size_cfg, bool(first_frame) or pending_frame)
+            spec, size_cfg, bool(first_frame) or pending_frame, lang)
         shot_intent = {"intent": ctr.intent, "reason": ctr.reason}
         prompt = compile_climax_video_prompt(
             spec, style_prefix=style_prefix,
             duration_hint=duration_hint, camera=camera, model_name=model, size=size,
             first_frame_desc=desc, audio_lines=audio_lines, has_frame=bool(first_frame),
             pending_frame=pending_frame,
-            skeleton=skeleton, contract=ctr,
+            skeleton=skeleton, contract=ctr, lang=lang,
         )
         images = [first_frame] if first_frame else []
         actors = [str(a).strip() for a in (spec.get("actors") or []) if str(a).strip()]
-        role = f"图片1中心的角色为{'、'.join(actors)}" if actors else desc
+        role = (pack_for(lang).b_image1_actors.format(actors="、".join(actors))
+                if actors else desc)
         binding = {
             "图片1": _binding_entry(role, first_frame),
         }

@@ -45,6 +45,25 @@ _last_error = ""            # 最近一次重启/启动失败原因
 _autostart_error = ""       # autostart 失败原因（面板常驻直到端口恢复）
 _recovered_at = 0.0         # 最近一次「重启成功后观测到端口就绪」的时刻（面板 done 条目）
 _restart_ok_at = 0.0        # 最近一次重启尝试无异常返回的时刻（0=从未成功过）
+_shutdown = False           # 应用正在退出：看门狗停止一切自救（2026-11-30）
+
+
+def stop_watchdog() -> None:
+    """应用退出时调用：让看门狗立即停手，不再拉起 ComfyUI（2026-11-30）。
+
+    🔴 为什么必须有：关闭项目时若只 `comfy_launcher.stop()`，看门狗下一个 tick
+    （15 秒内）会发现 `is_managed()` 为假、`_owned` 仍为真、端口已空 ⇒ 判定
+    「托管进程死亡」并**重新拉起 ComfyUI**——用户关掉软件，ComfyUI 却还在，
+    甚至被重新点火。用户实锤：「现在关闭项目 comfyui 怎么没有一起关闭」。
+
+    这里只置标志，不 join 线程：daemon 线程会随进程退出自然结束，join 反而可能
+    卡住关闭（tick 里可能有阻塞的网络探测）。
+    """
+    global _shutdown, _restart_times, _restarting
+    with _lock:
+        _shutdown = True
+        _restarting = False
+        _restart_times.clear()
 
 
 def note_owned() -> None:
@@ -118,6 +137,9 @@ def _item(*, status: str, label: str, progress: str = "", error: str = "",
 
 def _loop() -> None:
     while True:
+        with _lock:
+            if _shutdown:
+                return      # 应用正在退出：立刻停手，不得再拉起 ComfyUI
         try:
             _tick()
         except Exception as exc:  # noqa: BLE001 — 看门狗自身永不退出（否则静默失效）
@@ -126,6 +148,9 @@ def _loop() -> None:
 
 
 def _tick() -> None:
+    with _lock:
+        if _shutdown:
+            return          # 与 _loop 同判据：即使 tick 已在飞行中也不得重启
     from app.config import COMFYUI_BASE_URL
     from app.services import comfy_launcher, comfyui_client
 
@@ -165,8 +190,8 @@ def _mark_recovered() -> None:
 def _attempt_restart(path: str, url: str, python_path: str) -> None:
     global _restarting, _gave_up, _gave_up_reason, _restart_times
     with _lock:
-        if _restarting or _gave_up:
-            return
+        if _restarting or _gave_up or _shutdown:
+            return      # 退出中：绝不因"端口空了"而重新点火 ComfyUI
         now = time.time()
         recent = [t for t in _restart_times if now - t < _RESTART_WINDOW_S]
         if len(recent) >= _MAX_CONSECUTIVE:
@@ -181,6 +206,10 @@ def _attempt_restart(path: str, url: str, python_path: str) -> None:
     def _run() -> None:
         global _restarting, _last_error, _restart_ok_at
         try:
+            # 检查一次：用户在这几毫秒里关掉了程序，就别再拉起 ComfyUI 了。
+            with _lock:
+                if _shutdown:
+                    return
             from app.services import comfy_launcher
 
             comfy_launcher.start(path, url, python_path)

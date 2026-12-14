@@ -7,14 +7,26 @@ const repo = (id: string, patch: Partial<Repo> = {}): Repo => ({
 });
 
 describe("repo presentation", () => {
-  it("首页只展示最近使用的小仓库并限制为五个", () => {
+  it("首页只展示最近使用的小仓库并限制为十个，父仓库不混入", () => {
     const items = [repo("parent", { lastUsedAt: 99 })];
-    for (let index = 1; index <= 7; index += 1) {
+    for (let index = 1; index <= 12; index += 1) {
       items.push(repo(`work-${index}`, { parentId: "parent", lastUsedAt: index }));
     }
-    expect(recentWorks(items).map((item) => item.id)).toEqual([
+    const picked = recentWorks(items).map((item) => item.id);
+    expect(picked).toHaveLength(10);
+    expect(picked).toEqual([
+      "work-12", "work-11", "work-10", "work-9", "work-8",
       "work-7", "work-6", "work-5", "work-4", "work-3",
     ]);
+  });
+
+  it("limit 可覆盖默认上限（0 上限 = 空列表）", () => {
+    const items = [repo("parent", { lastUsedAt: 99 })];
+    for (let index = 1; index <= 3; index += 1) {
+      items.push(repo(`work-${index}`, { parentId: "parent", lastUsedAt: index }));
+    }
+    expect(recentWorks(items, 2).map((item) => item.id)).toEqual(["work-3", "work-2"]);
+    expect(recentWorks(items, 0)).toEqual([]);
   });
 
   it("大仓库最近使用时间取自身和子作品最大值", () => {

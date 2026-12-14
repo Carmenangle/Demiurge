@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Ratio } from "lucide-react";
+// 类别徽章（2026-12-01 用户要求「在对应模型的旁边标好类别」）。
+import { KIND_ALIASES, KIND_LABELS, type ModelKind } from "../../lib/modelKind";
 import {
   ASPECTS, CUSTOM_SIZE_MAX, CUSTOM_SIZE_MIN, IMAGE_QUALITIES, IMAGE_SIZE_STEP, RES_TIERS,
   resolveImageSize, type ImageQuality,
@@ -30,48 +32,93 @@ function useDismissibleMenu() {
 
 // 对话框模型切换器：一个图标按钮，hover 显示当前模型名，点击弹小菜单切换。
 // items 为 {id,name} 列表；空列表时禁用并提示去设置配置。
+//
+// 2026-12-01：支持**按渠道分组**（用户要求「用对应渠道去分组」）。
+// 分组用 `groups` 传；不传就走原来的平铺列表（老调用点不受影响）。
+export type ModelSwitcherGroup = {
+  title: string;
+  subtitle?: string;
+  /** `vision` 为 true 时在名字左侧标「视觉」（2026-12-01 用户要求）。 */
+  items: { id: string; name: string; vision?: boolean }[];
+};
+
 export function ModelSwitcher({
   icon,
   label,
   items,
+  groups,
   activeId,
   emptyHint,
   onPick,
 }: {
   icon: React.ReactNode;
   label: string;
-  items: { id: string; name: string }[];
+  items: { id: string; name: string; vision?: boolean }[];
+  /** 按渠道分组的视图。给了就优先用它，忽略 `items` 的平铺顺序。 */
+  groups?: ModelSwitcherGroup[];
   activeId: string;
   emptyHint: string;
   onPick: (id: string) => void;
 }) {
   const { open, setOpen, rootRef } = useDismissibleMenu();
-  const current = items.find((i) => i.id === activeId) || items[0];
+  const allItems = groups?.length
+    ? groups.flatMap((group) => group.items)
+    : items;
+  const current = allItems.find((i) => i.id === activeId) || allItems[0];
   const title = current ? `${label}：${current.name}` : emptyHint;
+  const renderItem = (i: { id: string; name: string; vision?: boolean }) => (
+    <button
+      key={i.id}
+      type="button"
+      className={`model-switch-item ${i.id === (current?.id || "") ? "active" : ""}`}
+      onClick={() => { onPick(i.id); setOpen(false); }}
+    >
+      {/* 🔴 只标「视觉」，不再标"对话"（2026-12-01 用户要求）。
+          理由：这个选择器本身就是"选对话模型"，每条都写「对话」是纯噪声；
+          而"能不能看图"才是需要一眼看出的差异信息。
+          位置也按用户要求放在**名字左侧**。 */}
+      {i.vision ? (
+        <span
+          title="这个模型能读图（视觉输入）"
+          style={{
+            fontSize: 10, marginRight: 6, padding: "0 5px", borderRadius: 4,
+            border: "1px solid rgba(140,190,120,0.45)",
+            background: "rgba(140,190,120,0.16)",
+            color: "#b4d8a0", verticalAlign: "middle",
+          }}
+        >视觉</span>
+      ) : null}
+      {i.name}
+    </button>
+  );
   return (
     <div ref={rootRef} className="model-switch" style={{ position: "relative" }}>
       <button
         type="button"
         className="icon-btn model-switch-btn"
         title={title}
-        onClick={() => items.length && setOpen((v) => !v)}
-        disabled={items.length === 0}
+        onClick={() => allItems.length && setOpen((v) => !v)}
+        disabled={allItems.length === 0}
       >
         {icon}
       </button>
-      {open && items.length > 0 && (
+      {open && allItems.length > 0 && (
         <div className="model-switch-menu">
           <div className="model-switch-head">{label}</div>
-          {items.map((i) => (
-            <button
-              key={i.id}
-              type="button"
-              className={`model-switch-item ${i.id === (current?.id || "") ? "active" : ""}`}
-              onClick={() => { onPick(i.id); setOpen(false); }}
-            >
-              {i.name}
-            </button>
-          ))}
+          {/* 只有一个分组时不显示分组标题：单组还加标题是纯噪声。 */}
+          {groups && groups.length > 1
+            ? groups.map((group) => (
+              <div key={group.title}>
+                <div
+                  className="model-switch-group"
+                  title={group.subtitle || group.title}
+                >
+                  {group.title}
+                </div>
+                {group.items.map(renderItem)}
+              </div>
+            ))
+            : allItems.map(renderItem)}
         </div>
       )}
     </div>
