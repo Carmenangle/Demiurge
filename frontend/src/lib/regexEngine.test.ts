@@ -1,7 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   runScripts, Placement, hasNestedUnboundedQuant, patternProbeOk, clearRegexProbeCache,
-  MAX_INPUT_CHARS, MAX_PATTERN_CHARS, MAX_SCRIPTS_PER_RUN,
+  MAX_INPUT_CHARS, MAX_PATTERN_CHARS, MAX_SCRIPTS_PER_RUN, PROBE_BUDGET_MS,
   type RegexScript,
 } from "./regexEngine";
 
@@ -119,6 +119,30 @@ describe("regexEngine ReDoS 防护", () => {
 // ⚠ 这几条用例**故意**包含会指数回溯的模式：若探测失效，它们会在这里真跑几十秒——
 // 那本身就是红的信号，不是需要放宽的「慢用例」。
 describe("regexEngine 预算探测（交替歧义与多项式形态）", () => {
+  it("先探短样本，累计超预算就跳过更长的样本", () => {
+    clearRegexProbeCache();
+    const samples: string[] = [];
+    const pattern = "a+";
+    const originalTest = RegExp.prototype.test;
+    const clock = vi.spyOn(performance, "now").mockImplementation(
+      () => samples.length * (PROBE_BUDGET_MS / 2),
+    );
+    const regexTest = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, sample) {
+      if (this.source === `^(?:${pattern})$`) samples.push(sample);
+      return originalTest.call(this, sample);
+    });
+    let accepted: boolean;
+    try {
+      accepted = patternProbeOk(pattern);
+    } finally {
+      regexTest.mockRestore();
+      clock.mockRestore();
+      clearRegexProbeCache();
+    }
+    expect(accepted).toBe(false);
+    expect(samples).toEqual([8, 12, 16].map((length) => "a".repeat(length) + "b"));
+  });
+
   it("交替歧义 (a|aa)+ 被拉黑且不冻结界面", () => {
     clearRegexProbeCache();
     const started = performance.now();
