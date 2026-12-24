@@ -55,6 +55,8 @@ def protected_narrative_text(text: str) -> str:
     content_open = _CONTENT_OPEN_RE.search(source)
     if content:
         body = content.group(1)
+        if prompt_clean.is_protocol_placeholder(body, "content"):
+            body = ""
     elif content_open:
         body = source[content_open.end():]
     else:

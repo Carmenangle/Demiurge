@@ -1,19 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Activity, RefreshCw } from "lucide-react";
-import {
-  bulkPluginModels, claimPluginAccount, claimPluginQuota, deletePluginAccount,
-  importPluginCredentials,
-  listPluginPanels, listPluginProviders, listPluginRequirements,
-  listPlugins, listPluginViews,
-  pasteChannelCredential, pluginGatewayStatus, probePluginProviderChannels, probePluginProviderHealth,
-  pollChannelLogin, probePluginProviderModels, probePluginModels,
-  refreshPluginCredential, refreshPluginProviderModels, refreshPluginQuota,
-  setPluginAccountPriority, startChannelLogin,
-  startPluginGateway, stopPluginGateway, submitChannelLoginStep,
-  syncPluginXdpool, togglePluginModel,
-} from "../api/plugins";
+import { pluginApi, type PluginSource } from "../api/plugins";
+import { MOBILE_PROFILE } from "../lib/mobileProfile";
+import { poolActionReceipt } from "../lib/poolActionReceipt";
 import type { PluginPanel, PluginProvider, PluginRequirementEntry, PluginSummary } from "../types";
 import { PluginPanelsView } from "./PluginPanelView";
+import { FreePoolRoutingSettings } from "./FreePoolRoutingSettings";
 import { LoginPopup } from "./LoginPopup";
 import { PasteCredentialDialog } from "./PasteCredentialDialog";
 import { syncPluginViews } from "../lib/pluginViews";
@@ -28,7 +21,30 @@ import { collectPasteSpecs, type PasteChannelSpec } from "../lib/pluginPasteSpec
  * 与「设置 → 扩展 → 插件」的分工：那边是**管理面**（装/卸/启停/重扫），这里是从插件
  * 入口进来的**使用面**（这个插件给了我哪些网关、通不通、有哪些模型）。
  */
-export function PluginSectionView({ section, configuredModels = [] }: {
+type Props = { section: string; configuredModels?: string[] };
+
+function notifyPluginModelsChanged() {
+  window.dispatchEvent(new Event("demiurge:plugin-models-changed"));
+}
+
+export function PluginSectionView(props: Props) {
+  const split = MOBILE_PROFILE && props.section === "freepool";
+  const [source, setSource] = useState<PluginSource>("local");
+  const [busy, setBusy] = useState(false);
+  return <>
+    {split && <div className="section-content" aria-label="账号池来源">
+      <button className="btn" disabled={busy} aria-pressed={source === "local"} onClick={() => setSource("local")}>手机本机</button>
+      {" "}
+      <button className="btn" disabled={busy} aria-pressed={source === "pc"} onClick={() => setSource("pc")}>电脑</button>
+      <p className="field-hint">{source === "local"
+        ? "正在管理手机自己的账号，不会修改电脑账号池。联机同库不会切换对话的执行端；要使用手机本机号池对话，请先断开联机。"
+        : "正在管理已连接电脑的账号，不会修改手机账号池。"}</p>
+    </div>}
+    <PoolSection key={split ? source : props.section} {...props} source={split ? source : undefined} onBusy={setBusy} />
+  </>;
+}
+
+function PoolSection({ section, configuredModels = [], source, onBusy }: {
   section: string;
   /**
    * 用户**已配置的模型档位**（chat/image/video/embed）。
@@ -40,7 +56,19 @@ export function PluginSectionView({ section, configuredModels = [] }: {
    * 而设置页里的插件面板传的是真实档位、显示正常，两处自相矛盾。
    */
   configuredModels?: string[];
+  source?: PluginSource;
+  onBusy: (busy: boolean) => void;
 }) {
+  const {
+    bulkPluginModels, claimPluginAccount, claimPluginQuota, deletePluginAccount, importPluginCredentials,
+    listPluginPanels, listPluginProviders, listPluginRequirements, listPlugins, listPluginViews,
+    pasteChannelCredential, pluginGatewayStatus, probePluginProviderChannels, probePluginProviderHealth,
+    pollChannelLogin, probePluginProviderModels, probePluginModels, refreshPluginCredential,
+    refreshPluginProviderModels, refreshPluginQuota, setPluginAccountPriority, setPluginProxyMode,
+    startChannelLogin, startPluginGateway, stopPluginGateway, submitChannelLoginStep, syncPluginXdpool,
+    togglePluginModel,
+    freePoolRoutingPolicy,
+  } = pluginApi(source);
   const [pluginId, setPluginId] = useState("");
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [providers, setProviders] = useState<PluginProvider[]>([]);
@@ -71,6 +99,9 @@ export function PluginSectionView({ section, configuredModels = [] }: {
   const [activePanel, setActivePanel] = useState("");
   const [busyAction, setBusyAction] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [routingSaving, setRoutingSaving] = useState(false);
+  useEffect(() => { onBusy(Boolean(busyId || busyAction || routingSaving)); return () => onBusy(false); },
+    [busyAction, busyId, routingSaving, onBusy]);
   /** 登录小窗（v0.8）：一次只处理一个渠道的登录。 */
   /** 粘贴凭据弹窗（v0.12）：9 个无 OAuth 的渠道走这条。 */
   const [paste, setPaste] = useState<{
@@ -117,7 +148,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     const owner = views.find((view) => view.section === section)?.plugin_id || "";
     // 导航跟着后端声明走：插件被禁用后这里会返回空，导航项随即消失（v0.9）。
     // 早先只在启动时注入一次，禁用后侧栏仍挂着入口（2026-12-01 用户实锤）。
-    void syncPluginViews();
+    if (!source) void syncPluginViews();
     setPluginId(owner);
     setPlugins(list);
     setProviders(gateways.filter((item) => item.plugin_id === owner));
@@ -203,7 +234,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
         setNotice(`「${item.label}」续期成功，凭据已更新`);
       } else {
         const first = (result.results || []).find((r) => r.message);
-        setNotice(`「${item.label}」未能续期：${first?.message || "插件未返回原因"}`);
+        setNotice(`「${item.label}」未能续期：${first?.message || result.reason || "插件未返回原因"}`);
       }
       await refresh();
     } catch (e) {
@@ -289,23 +320,13 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     if (!provider) return;
     setBusyId(`group:${channel}`);
     setError("");
+    setNotice(`正在刷新「${channel}」的凭据…`);
     try {
       const result = await refreshPluginCredential(provider.id, "", channel);
-      if (result.ok) {
-        const parts = [
-          `续期 ${result.refreshed ?? 0}`,
-          `跳过 ${result.skipped ?? 0}`,
-          `失败 ${result.failed ?? 0}`,
-        ];
-        const firstIssue = (result.results || []).find((r) => !r.ok && r.message);
-        setNotice(`${channel}：${parts.join(" · ")}`
-          + (firstIssue ? `（${firstIssue.message}）` : ""));
-      } else {
-        setNotice(`${channel}：${result.reason || "没有需要续期的账号"}`);
-      }
-      await refresh();
+      setNotice(`${channel}：${poolActionReceipt(result, "refresh")}`);
+      await refresh().catch((e) => setError((e as Error).message));
     } catch (e) {
-      setError((e as Error).message);
+      setNotice(`续期结果未确认：${(e as Error).message}`);
     } finally {
       setBusyId("");
     }
@@ -351,24 +372,19 @@ export function PluginSectionView({ section, configuredModels = [] }: {
    */
   const claimChannel = async (group: string) => {
     const provider = providers[0];
-    if (!provider) return;
+    if (!provider) {
+      setNotice("无法领取：账号池网关未就绪");
+      return;
+    }
     setBusyId(`group:${group}`);
     setError("");
+    setNotice(`正在领取「${group}」的额度…`);
     try {
       const result = await claimPluginQuota(provider.id, group);
-      const parts = [
-        `领取 ${result.claimed ?? 0}`,
-        `跳过 ${result.skipped ?? 0}`,
-        `失败 ${result.failed ?? 0}`,
-      ];
-      const firstIssue = (result.results || []).find(
-        (r) => !r.ok && r.message,
-      );
-      setNotice(`${group}：${parts.join(" · ")}`
-        + (firstIssue ? `（${firstIssue.message}）` : ""));
-      await refresh();
+      setNotice(`${group}：${poolActionReceipt(result, "claim")}`);
+      await refresh().catch((e) => setError((e as Error).message));
     } catch (e) {
-      setError((e as Error).message);
+      setNotice(`领取未确认：${(e as Error).message}`);
     } finally {
       setBusyId("");
     }
@@ -390,6 +406,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     setError("");
     try {
       const result = await bulkPluginModels(provider.id, group, enable);
+      if (result.ok) notifyPluginModelsChanged();
       setNotice(result.ok
         ? `「${group}」已${enable ? "启用" : "停用"}全部模型（${result.accounts} 个账号）`
         : `未生效：${result.reason || "插件未返回原因"}`);
@@ -419,6 +436,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     try {
       const result = await refreshPluginProviderModels(provider.id, channel);
       if (result.ok) {
+        notifyPluginModelsChanged();
         setNotice(
           `${channel} 模型已刷新：${result.total_models ?? 0} 个`
           + (result.errors && Object.keys(result.errors).length
@@ -427,6 +445,28 @@ export function PluginSectionView({ section, configuredModels = [] }: {
       } else {
         const first = Object.values(result.errors || {})[0];
         setNotice(`刷新失败：${result.reason || first || "插件未返回原因"}`);
+      }
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  /** 保存代理模式（2026-12-06 用户要求的下拉）。选中即生效，不改凭据不重启。 */
+  const setProxyMode = async (mode: string) => {
+    const provider = providers[0];
+    if (!provider) return;
+    setBusyId(`proxy:${mode}`);
+    setError("");
+    try {
+      const result = await setPluginProxyMode(provider.id, mode);
+      if (result.ok) {
+        setNotice(`上游连接方式已改为「${result.label ?? mode}」`
+          + (result.effective_proxy ? `（${result.effective_proxy}）` : "（直连）"));
+      } else {
+        setNotice(`代理模式保存失败：${result.reason ?? "插件未返回原因"}`);
       }
       await refresh();
     } catch (e) {
@@ -465,6 +505,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     setError("");
     try {
       const result = await togglePluginModel(provider.id, model, !currentlyOn);
+      if (result.ok) notifyPluginModelsChanged();
       setNotice(result.ok
         ? `模型 ${model} 已${result.enabled ? "启用" : "停用"}`
         : `切换失败：${result.reason || "插件未返回原因"}`);
@@ -484,6 +525,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     setError("");
     try {
       const result = await togglePluginModel(provider.id, item.title, !item.toggle);
+      if (result.ok) notifyPluginModelsChanged();
       setNotice(result.ok
         ? `模型 ${item.title} 已${result.enabled ? "启用" : "停用"}`
         : `切换失败：${result.reason || "插件未返回原因"}`);
@@ -524,6 +566,9 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     window.open(url, "_blank", "noopener");
   };
 
+  const loginEpoch = useRef(0);
+  useEffect(() => () => { loginEpoch.current += 1; }, []);
+
   const startLogin = async (channel: string) => {
     const provider = providers[0];
     if (!provider) {
@@ -531,10 +576,12 @@ export function PluginSectionView({ section, configuredModels = [] }: {
       setError("找不到这个插件的网关配置，无法发起登录。请点右上角「刷新」重试。");
       return;
     }
+    const epoch = ++loginEpoch.current;
     setBusyId(channel);
     setLogin({ url: "", session: "", state: "pending", message: "" });
     try {
       const started = await startChannelLogin(provider.id, channel);
+      if (loginEpoch.current !== epoch) return;
       if (!started.ok || !started.session) {
         setLogin({ url: "", session: "", state: "failed", message: started.reason || "启动登录失败" });
         return;
@@ -556,7 +603,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
         return;
       }
       // 拿到**真实地址**之后才开（见 openLoginPage 的注释：预开空窗在壳里必失效）。
-      openLoginPage(started.url);
+      if (!MOBILE_PROFILE) openLoginPage(started.url);
       setLogin({
         url: started.url, session: started.session,
         state: started.status === "need_code" ? "need_code" : "pending",
@@ -565,10 +612,22 @@ export function PluginSectionView({ section, configuredModels = [] }: {
         maskedPhone: started.masked_phone,
       });
 
-      // 轮询到终态为止（最多 ~3 分钟，与插件侧超时一致）。
-      for (let attempt = 0; attempt < 200; attempt += 1) {
+      const deadline = Date.now() + (MOBILE_PROFILE ? 600_000 : 200_000);
+      while (Date.now() < deadline) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
-        const status = await pollChannelLogin(provider.id, started.session);
+        if (loginEpoch.current !== epoch) return;
+        const status = await pollChannelLogin(provider.id, started.session).catch((error: unknown) => {
+          if (!MOBILE_PROFILE) throw error;
+          return null;
+        });
+        if (loginEpoch.current !== epoch) return;
+        if (MOBILE_PROFILE && (!status || status.status === "unavailable")) {
+          setLogin((current) => current && current.session === started.session
+            ? { ...current, message: "暂时查不到入池结果，正在重试。若已在微信点过授权，请返回 Demiurge，不必重新登录。" }
+            : current);
+          continue;
+        }
+        if (!status) continue;
         if (status.status === "done") {
           await finishLogin(started.session, status);
           return;
@@ -591,12 +650,17 @@ export function PluginSectionView({ section, configuredModels = [] }: {
       }
       setLogin({
         url: started.url, session: started.session,
-        state: "failed", message: "等待登录超时",
+        state: "failed", message: "等待入池回执超时；没有确认账号是否已入池。请先刷新账号池查看。",
       });
     } catch (e) {
-      setLogin({ url: "", session: "", state: "failed", message: (e as Error).message });
+      if (loginEpoch.current === epoch) {
+        const message = (e as Error).message;
+        setLogin({ url: "", session: "", state: "failed", message: MOBILE_PROFILE && /failed to fetch|networkerror/i.test(message)
+          ? "未能联系所选账号池，尚未发起授权。请确认选的是「手机本机」或电脑在线，再重试。"
+          : message });
+      }
     } finally {
-      setBusyId("");
+      if (loginEpoch.current === epoch) setBusyId("");
     }
   };
 
@@ -622,14 +686,14 @@ export function PluginSectionView({ section, configuredModels = [] }: {
     }
     const lines = [who, "已加入号池。"];
     if (status.account?.chat_ready === false) {
-      lines.push("注意：该渠道的上游对话协议尚未接入，现在还不能直接用来聊天。");
-      if (status.account.note) lines.push(status.account.note);
+      lines.push(status.account.note || "该账号目前不能直接用于聊天。");
     }
     setLogin({
       url: "", session, state: "done",
       message: lines.filter(Boolean).join("\n"),
     });
     await refresh();
+    notifyPluginModelsChanged();
   };
 
   /** 短信两步提交（P0-2）：手机号 → 验证码 → 入池。 */
@@ -770,6 +834,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
         }
         case "gateway.refresh_models": {
           const result = await refreshPluginProviderModels(provider.id);
+          if (result.ok) notifyPluginModelsChanged();
           setNotice(result.ok
             ? `已刷新 ${result.updated} 个账号的模型目录，共 ${result.total_models} 个模型`
               + (result.errors && Object.keys(result.errors).length > 0
@@ -832,18 +897,11 @@ export function PluginSectionView({ section, configuredModels = [] }: {
               : `额度刷新失败：${result.reason || "插件未返回原因"}`);
           } else if (action === "quota.claim") {
             const result = await claimPluginQuota(provider.id, "");
-            setNotice(result.ok
-              ? `领取：成功 ${result.claimed ?? 0} · 跳过 ${result.skipped ?? 0}`
-                + ` · 失败 ${result.failed ?? 0}`
-              : `领取失败：${result.reason || "插件未返回原因"}`);
+            setNotice(poolActionReceipt(result, "claim"));
           } else {
             // 空 accountId + 空 channel = 对**全部**账号续期。
             const result = await refreshPluginCredential(provider.id, "");
-            setNotice(result.ok
-              ? `已续期 ${result.refreshed ?? 0} 个账号`
-                + (result.skipped ? ` · 跳过 ${result.skipped}` : "")
-                + (result.failed ? ` · 失败 ${result.failed}` : "")
-              : `续期失败：${result.reason || "插件未返回原因"}`);
+            setNotice(poolActionReceipt(result, "refresh"));
           }
           await refresh();
           break;
@@ -1026,7 +1084,10 @@ export function PluginSectionView({ section, configuredModels = [] }: {
       {gap && gap.missing_model.length > 0 && (
         <p className="field-hint">还需要配置的模型档位：{gap.missing_model.join("、")}</p>
       )}
-      {notice && (
+      {section === "freepool" && providers.some((provider) => provider.id === "freepool") && (
+        <FreePoolRoutingSettings request={freePoolRoutingPolicy} onSaving={setRoutingSaving} />
+      )}
+      {notice && createPortal(
         // 🔴 操作结果用**右下角浮层 + 自动消失**（2026-12-04 用户要求）。
         //
         // 原来它是一条普通的 `<p>`，钉在页面顶部：
@@ -1037,8 +1098,8 @@ export function PluginSectionView({ section, configuredModels = [] }: {
         // 浮层不占布局、不遮挡账号行，几秒后自己退场。
         <div
           role="status"
+          className="plugin-action-notice"
           style={{
-            position: "fixed", right: 20, bottom: 20, zIndex: 60,
             maxWidth: 460, padding: "10px 14px", borderRadius: 10,
             background: "rgba(28,30,38,0.96)",
             border: "1px solid rgba(255,255,255,0.14)",
@@ -1060,7 +1121,7 @@ export function PluginSectionView({ section, configuredModels = [] }: {
               }}
             >×</button>
           </div>
-        </div>
+        </div>, document.body
       )}
 
       {/* v0.4：插件声明了面板就渲染声明式面板（核心渲染，插件零任意 JS）；
@@ -1100,6 +1161,8 @@ export function PluginSectionView({ section, configuredModels = [] }: {
             else if (action === "group.enable_models") void bulkModels(channel, true);
             else if (action === "group.disable_models") void bulkModels(channel, false);
             else if (action === "models.refresh") void refreshModels(channel);
+            // 代理模式下拉：第二个参数是选中的 value（direct/system/proxy）。
+            else if (action === "gateway.set_proxy") void setProxyMode(channel);
           }}
           busyId={busyId}
         />
@@ -1240,8 +1303,9 @@ export function PluginSectionView({ section, configuredModels = [] }: {
           maskedPhone={login.maskedPhone}
           submitting={login.stepBusy}
           onSubmitStep={(step, value) => { void submitLoginStep(step, value); }}
-          onClose={() => setLogin(null)}
+          onClose={() => { loginEpoch.current += 1; setBusyId(""); setLogin(null); }}
           onCopy={() => { void navigator.clipboard?.writeText(login.url).catch(() => undefined); }}
+          externalOnTap={MOBILE_PROFILE}
         />
       ) : null}
     </div>

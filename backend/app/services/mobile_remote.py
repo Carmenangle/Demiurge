@@ -20,9 +20,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import json
 import logging
+import ssl
 
 from pathlib import Path
 from urllib.parse import urlparse
@@ -45,6 +47,8 @@ LOCAL_TOKEN_COOKIE = local_auth.COOKIE_NAME
 # 这些路径永远由手机本机处理：联机配置自身、健康探测（壳层暂停/保活判据）。
 _EXCLUDE_PREFIXES = ("/api/mobile",)
 _EXCLUDE_EXACT = ("/api/health",)
+_LOCAL_POOL = "/api/mobile/local-freepool/"
+_PC_POOL = "/api/mobile/pc-freepool/"
 
 _WS_RELAY_PATH = "/api/comfyui/ws"  # 手机前端唯一使用的 WS（进度中继）
 
@@ -86,6 +90,7 @@ def load_config() -> dict:
         "enabled": bool(raw.get("enabled")),
         "base_url": str(raw.get("base_url") or "").strip().rstrip("/"),
         "token": str(raw.get("token") or "").strip(),
+        **({"tls_cert": raw["tls_cert"]} if isinstance(raw.get("tls_cert"), str) and raw["tls_cert"] else {}),
     }
 
 
@@ -117,10 +122,24 @@ def normalize_base_url(raw: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def save_config(*, base_url: str, token: str, enabled: bool) -> dict:
+def pinned_context(cert: str) -> ssl.SSLContext:
+    der = base64.b64decode(cert, validate=True)
+    if not 0 < len(der) <= 1024:
+        raise ValueError("无效的设备证书")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+    return context
+
+
+def tls_verify(cert: str = "") -> ssl.SSLContext | bool:
+    return pinned_context(cert) if cert else True
+
+
+def save_config(*, base_url: str, token: str, enabled: bool, tls_cert: str = "") -> dict:
     """原子写联机配置；token 传空串表示保留现值（不提供「清空令牌」语义，禁用即断开）。"""
     current = load_config()
-    token = (token or "").strip() or current["token"]
+    supplied = (token or "").strip()
+    token = supplied or current["token"]
     if enabled:
         base_url = normalize_base_url(base_url)
         if len(token) < 8:
@@ -130,6 +149,13 @@ def save_config(*, base_url: str, token: str, enabled: bool) -> dict:
         if base_url:
             base_url = normalize_base_url(base_url)
     payload = {"enabled": bool(enabled), "base_url": base_url, "token": token}
+    if not supplied and current["base_url"] == base_url:
+        tls_cert = tls_cert or current.get("tls_cert", "")
+    if current.get("tls_cert") and not supplied and base_url != current["base_url"] and enabled:
+        raise RemoteConfigError("更换配对电脑请重新扫码，或使用新电脑的手动令牌")
+    if tls_cert:
+        pinned_context(tls_cert)
+        payload["tls_cert"] = tls_cert
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
@@ -154,7 +180,7 @@ def public_config(cfg: dict | None = None) -> dict:
     }
 
 
-async def probe(*, base_url: str, token: str) -> dict:
+async def probe(*, base_url: str, token: str, tls_cert: str = "") -> dict:
     """探 PC 的 /api/health：返回 {reachable, detail, latency_ms, health}。"""
     import time
 
@@ -163,6 +189,7 @@ async def probe(*, base_url: str, token: str) -> dict:
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(5.0, connect=4.0), trust_env=False,
+            verify=tls_verify(tls_cert),
         ) as client:
             resp = await client.get(url, headers={PC_TOKEN_HEADER: token})
     except httpx.HTTPError as exc:
@@ -193,7 +220,7 @@ _USER_STATE_PATH = "/api/user-state"
 _COMFY_STATUS_PATH = "/api/comfyui/status"
 
 
-async def comfyui_state(*, base_url: str, token: str) -> dict:
+async def comfyui_state(*, base_url: str, token: str, tls_cert: str = "") -> dict:
     """电脑的 ComfyUI 有没有按它自己设置的地址开着（联机时地址真源在电脑）。
 
     两步都由手机后端发 HTTP：读电脑 `user-state.settings.comfyuiUrl` ⇒ 让**电脑**按该
@@ -206,6 +233,7 @@ async def comfyui_state(*, base_url: str, token: str) -> dict:
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(6.0, connect=4.0), trust_env=False,
+            verify=tls_verify(tls_cert),
         ) as client:
             state = await client.get(f"{base}{_USER_STATE_PATH}",
                                      headers={PC_TOKEN_HEADER: token})
@@ -242,7 +270,8 @@ async def online_status() -> dict:
             "active": False, "base_url": cfg.get("base_url", ""), "reachable": False,
             "latency_ms": None, "comfyui_url": "", "comfyui_running": False, "detail": "",
         }
-    result = await probe(base_url=cfg["base_url"], token=cfg["token"])
+    tls = {"tls_cert": cfg["tls_cert"]} if cfg.get("tls_cert") else {}
+    result = await probe(base_url=cfg["base_url"], token=cfg["token"], **tls)
     out = {
         "active": True, "base_url": cfg["base_url"], "reachable": result["reachable"],
         "latency_ms": result["latency_ms"], "comfyui_url": "", "comfyui_running": False,
@@ -250,7 +279,7 @@ async def online_status() -> dict:
     }
     if not result["reachable"]:
         return out
-    comfy = await comfyui_state(base_url=cfg["base_url"], token=cfg["token"])
+    comfy = await comfyui_state(base_url=cfg["base_url"], token=cfg["token"], **tls)
     out.update({"comfyui_url": comfy["url"], "comfyui_running": comfy["running"],
                 "detail": comfy["detail"]})
     return out
@@ -291,8 +320,29 @@ class RemoteProxyMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
+            path = scope.get("path", "")
             cfg = load_config()
-            if is_active(cfg) and should_proxy_path(scope.get("path", "")):
+            if path.startswith((_LOCAL_POOL, _PC_POOL)):
+                local = path.startswith(_LOCAL_POOL)
+                suffix = path[len(_LOCAL_POOL if local else _PC_POOL):]
+                target = "/api/plugins/" + suffix
+                if any(part in (".", "..") or "%" in part or "\\" in part for part in suffix.split("/")):
+                    await _send_json(send, 404, "不是账号池接口")
+                    return
+                if (suffix not in ("", "views", "providers", "panels", "requirements")
+                        and not suffix.startswith("providers/freepool/")):
+                    await _send_json(send, 404, "不是账号池接口")
+                    return
+                # Never silently fall back to the other credential store.
+                scoped = {**scope, "path": target, "raw_path": target.encode()}
+                if local:
+                    await self.app(scoped, receive, send)
+                elif is_active(cfg):
+                    await self._http(scoped, receive, send, cfg)
+                else:
+                    await _send_json(send, 409, "请先连接电脑，再查看电脑账号池")
+                return
+            if is_active(cfg) and should_proxy_path(path):
                 await self._http(scope, receive, send, cfg)
                 return
         elif scope["type"] == "websocket":
@@ -320,7 +370,7 @@ class RemoteProxyMiddleware:
 
         timeout = httpx.Timeout(_READ_TIMEOUT, connect=_CONNECT_TIMEOUT)
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
-                                     trust_env=False) as client:
+                                     trust_env=False, verify=tls_verify(cfg.get("tls_cert", ""))) as client:
             request = client.build_request(method, target, headers=headers, content=body or None)
             try:
                 response = await client.send(request, stream=True)
@@ -363,6 +413,7 @@ class RemoteProxyMiddleware:
                 ping_timeout=20,
                 max_size=None,
                 proxy=None,
+                ssl=pinned_context(cfg["tls_cert"]) if cfg.get("tls_cert") else None,
             ) as upstream:
                 await _relay_ws(ws, upstream)
         except Exception as exc:  # noqa: BLE001 — 上游不可达/协议错：收尾关闭，细节只进日志

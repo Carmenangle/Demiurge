@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   arrangeStoryGrid, autoLayout, computeAxisSnap, genMediaUrl, generationNodeType, groupKeyOf, isArchiveProductNode,
-  migrateMediaLayoutKeys, nodeAbsolutePosition, nodeDetail, placeNewNodes, planStoryArrange, projectNodes,
+  migrateMediaLayoutKeys, nodeAbsolutePosition, nodeDetail, placeNewNodes, planStoryArrange, projectNodes, type CanvasNode,
 } from "./canvasRuntime";
 
 const makeGen = (id: string, prompt: string, ts = 0) =>
@@ -446,6 +446,26 @@ describe("canvasRuntime", () => {
     it("找不到 byGroup 时返回 null", () => {
       const detail = nodeDetail({ id: "ghost", type: "image-group", x: 0, y: 0, w: 240, h: 300, generationIds: [] }, new Map());
       expect(detail).toBeNull();
+    });
+
+    it("生成节点从本地取图地址还原实际目录，资产分组单独展示", () => {
+      const media = makeGen("local", "测试提示词", 1);
+      const file = "D:\\作品\\分镜\\图 + 1.png";
+      const { nodes, byGroup } = projectNodes([{
+        ...media, image_url: `/api/comfyui/local-view?path=${encodeURIComponent(file)}`,
+        group_path: ["收藏", "分镜"],
+      }]);
+      const detail = nodeDetail(nodes[0], byGroup, "d:/作品/");
+      expect(detail?.sourceFolder).toBe("分镜");
+      expect(detail?.assetGroup).toBe("收藏 / 分镜");
+      expect(nodeDetail(nodes[0], byGroup, "d:/作品/分")?.sourceFolder).toBe("D:/作品/分镜");
+    });
+
+    it("只从 local-view 取目录，参考图也使用当前作品根", () => {
+      const reference: CanvasNode = { id: "ref", type: "reference-image", x: 0, y: 0, w: 240, h: 300, generationIds: [] };
+      const referenceImageUrl = `/api/comfyui/local-view?path=${encodeURIComponent("/app/works/片段/reference/照片.png")}`;
+      expect(nodeDetail({ ...reference, referenceImageUrl }, new Map(), "/app/works")?.sourceFolder).toBe("片段/reference");
+      expect(nodeDetail({ ...reference, referenceImageUrl: "https://example.test/preview?path=/missing/file.png" }, new Map())?.sourceFolder).toBeUndefined();
     });
   });
 });

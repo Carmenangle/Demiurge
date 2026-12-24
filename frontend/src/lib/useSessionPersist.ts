@@ -46,6 +46,7 @@ export interface SessionPersistDeps {
   scenarioSnapshotTurnRef: MutableRefObject<number>;
   streamingId: string | null;
   regeneratingIds: Set<string>;
+  rewindingThreadRef?: MutableRefObject<string | null>;
 }
 
 /**
@@ -78,7 +79,7 @@ function rememberGraphs(messages: ChatMessage[], target: Map<string, string>): v
 export function useSessionPersist({
   threadId, chatKey, repo, settings, messages, setMessages, loadedRef, messagesRef,
   activeThreadRef, agentBusyRef, bgRunningRef, snapTimer, scenarioSnapshotTurnRef,
-  streamingId, regeneratingIds,
+  streamingId, regeneratingIds, rewindingThreadRef,
 }: SessionPersistDeps): void {
   // 最近一次**成功落库**的工作流图签名（msgId → JSON）。用来判断本轮是否只有图变了；
   // 图变了就不许被"后台有任务在跑"挡掉（见下方 graphDirty 的说明）。
@@ -114,6 +115,7 @@ export function useSessionPersist({
       rememberGraphs(original, persistedGraphRef.current);
     }
     snapTimer.current = setTimeout(async () => {
+      if (rewindingThreadRef?.current === tid) return;
       // 🔴 「有任务在跑就跳过快照」必须放行一种情况：`capturedGraph` 被改过（2026-11-30 用户实锤）。
       //
       // 原护栏挡住的是「流式正文/重生成未终态时把半截内容固化」，那是对的；
@@ -135,6 +137,7 @@ export function useSessionPersist({
       // 图片落盘可能耗时；期间若追加了用户消息、开始新 Agent 或切换仓库，
       // 旧任务连 localStorage/后端都不得写，不能只保护 React 内存。
       // ⚠ 图变更（graphDirty）不受 bgRunningRef 影响：理由同上，出图与否与图本身无关。
+      if (rewindingThreadRef?.current === tid) return;
       if (agentBusyRef.current || (!graphDirty && bgRunningRef.current) || !canCommitSnapshot(
         messagesRef.current, original, activeThreadRef.current, tid,
       )) return;

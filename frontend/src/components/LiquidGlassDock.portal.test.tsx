@@ -96,6 +96,22 @@ describe("吉祥物拉绳（2026-11-25）", () => {
     expect(rope!.style.getPropertyValue("--lg-mascot-y")).toBe("-7px");
   });
 
+  it("手机（≤720px）让开两行顶栏：静止位置落到 78px，不再压住「仓库」选择器（2026-12-06 真机）", () => {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    try {
+      act(() => {
+        root.render(<LiquidGlassDock lg={DEFAULT_LIQUID_GLASS} update={() => {}} />);
+      });
+      const rope = container.querySelector<HTMLElement>(".lg-rope--mascot")!;
+      expect(rope.style.getPropertyValue("--lg-mascot-y")).toBe("78px");
+      // 归位同样回 78：只改初始值、归位仍写 -7 的话，点一次「浮标归位」就压回顶栏
+      expect(localStorage.getItem("demiurge_liquid_glass_mascot_y")).toBe("78");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: original });
+    }
+  });
+
   it("重启后清除旧版遗留纵坐标，吉祥物从顶缘开始", () => {
     localStorage.setItem("demiurge_liquid_glass_mascot_y", "63");
     act(() => {

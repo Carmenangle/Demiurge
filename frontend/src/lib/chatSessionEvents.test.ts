@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { ChatStreamEvent } from "../api/chatStreamProtocol";
+import { decodeChatStreamEvent, type ChatStreamEvent } from "../api/chatStreamProtocol";
 import type { ChatMessage } from "../types/chat";
 import {
   appendAudioSlot, appendImageSlot, appendTransitionSlot, appendUnknownMessages, appendVideoSlotAfter, applyInterruptedStop, bindMediaSlotPrompt, dedupeSlotParts, dropMediaSlot, markMediaSlotFailed, markMediaSlotKind, overrideRetryPrompt, pickFreshAssistantMedia, pruneUnsubmittedMediaSlots, reduceChatStreamEvent, resetMediaSlotForRetry, resolveMediaSlot, retryPromptText,
@@ -114,6 +114,23 @@ describe("reduceChatStreamEvent", () => {
       { type: "media-slot", slotId: "slot-1", status: "pending" },
       { type: "text", text: "\n后续段落。" },
     ]);
+  });
+
+  it("场景联动事件将房间参考与镜头序号解码到原位视频槽", () => {
+    const event = decodeChatStreamEvent({
+      protocol: "laf-chat-stream", version: 1, type: "illustrate_request",
+      data: {
+        id: "clip-1", prompt: "图片1=厨房", motion: 0, actors: [],
+        scene_spec: { scene_linked: true }, video_mode: "shots",
+        shot_sequence_id: "story-sequence", shot_index: 1, shot_total: 3,
+        shot_scene_reference: { kind: "scene", name: "kitchen", status: "skipped", image_path: "rooms/kitchen.png" },
+      },
+    });
+    expect(event).toMatchObject({ shotSceneReference: { image_path: "rooms/kitchen.png" } });
+    const messages = reduceChatStreamEvent(base(), "bot", event);
+    expect(messages[0].parts).toMatchObject([{
+      type: "media-slot", kind: "video", slotId: "clip-1", shotSequenceId: "story-sequence", shotIndex: 1, shotTotal: 3,
+    }]);
   });
 
   it("illustrate_request 携带 lastFrameDesc → 槽位存储并随视频完成保留（V1.5/B2 尾帧反查数据源）", () => {

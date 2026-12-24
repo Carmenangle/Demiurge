@@ -19,6 +19,19 @@ vi.mock("./comfyReadiness", () => ({
   ensureComfyReady: vi.fn(async () => true),
 }));
 
+const pollDelegate = vi.hoisted(() => ({
+  fn: null as null | ((...args: unknown[]) => unknown),
+}));
+
+vi.mock("./workflowGenerationRuntime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./workflowGenerationRuntime")>();
+  pollDelegate.fn = actual.pollWorkflowResult as unknown as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    pollWorkflowResult: vi.fn((...args: unknown[]) => pollDelegate.fn!(...args)),
+  };
+});
+
 vi.mock("../api/comfyui", () => ({
   comfyStatus: vi.fn(async () => ({ running: true })),
   probeComfyHosts: vi.fn(async () => ({ items: [] })),
@@ -68,8 +81,9 @@ vi.mock("../api/loras", () => ({
 
 import {
   mergeAudio, moveComfyOutputToInput, submitWorkflow, uploadImage,
-  uploadRemoteImageToInput, getResult,
+  uploadRemoteImageToInput, getResult, interruptComfy,
 } from "../api/comfyui";
+import { pollWorkflowResult } from "./workflowGenerationRuntime";
 import { ensureComfyReady } from "./comfyReadiness";
 import {
   claimIllustrationSubmission, genFramePrompts, genProfilePrompt, reportIllustrationSubmission,
@@ -1744,6 +1758,198 @@ describe("槽级通道分流（第 134 刀）", () => {
   });
 });
 
+// ───────────── P6.1：提交失败禁止自动重提 / 无任务 ID 中断 ─────────────
+describe("P6.1 提交未确认保护", () => {
+  const FRAME_TPL = {
+    id: "tpl1", name: "图片模板", node_order: [],
+    exposed: [{ node_id: "6", field: "text", semantic: "prompt" }],
+    primary_output_node_id: "9",
+  } as never;
+  const FRAME_PRESET = {
+    templateId: "tpl1", firstlast: true, negativePrompt: "",
+    appearanceSource: "character_card", loraMode: "single",
+  };
+  const VIDEO_PRESET = {
+    templateId: "tpl1", videoTemplateId: "vid1", smartVideo: true,
+    negativePrompt: "", appearanceSource: "character_card", loraMode: "single",
+  };
+  const frameInput = (over: Record<string, unknown> = {}) => ({
+    ...baseInput,
+    source: "manual" as const,
+    sceneSpec: { narrative: "剧情N", profile: "krea2" },
+    firstFrameDesc: "首帧画面",
+    lastFrameDesc: "尾帧画面",
+    finalFramePrompts: { first: "成稿首帧", last: "成稿尾帧" },
+    ...over,
+  });
+
+  beforeEach(() => {
+    vi.mocked(interruptComfy).mockResolvedValue(undefined as never);
+    vi.mocked(pollWorkflowResult).mockResolvedValue({
+      kind: "complete", result: { images: ["frame.png"] },
+    } as never);
+    vi.mocked(genFramePrompts).mockResolvedValue({
+      frames: { first: { prompt: "重编译首帧" }, last: { prompt: "重编译尾帧" } },
+    } as never);
+  });
+
+  afterEach(() => {
+    vi.mocked(pollWorkflowResult).mockImplementation(
+      ((...args: unknown[]) => pollDelegate.fn!(...args)) as typeof pollWorkflowResult,
+    );
+    vi.mocked(genFramePrompts).mockResolvedValue({ frames: {} } as never);
+  });
+
+  it.each([
+    ["空回执", () => { vi.mocked(submitWorkflow).mockResolvedValue({} as never); }, "ComfyUI 没有返回任务 ID"],
+    ["提交超时", () => {
+      vi.mocked(submitWorkflow).mockRejectedValue(new Error("请求超时（超过 90 秒）。ComfyUI 未在时限内接受本次任务"));
+    }, "请求超时（超过 90 秒）。ComfyUI 未在时限内接受本次任务"],
+    ["服务端拒绝", () => {
+      vi.mocked(submitWorkflow).mockRejectedValue(new Error("ComfyUI 拒绝提交：节点类型不存在"));
+    }, "ComfyUI 拒绝提交：节点类型不存在"],
+  ])("首帧%s → 只提交一次、不中断、落 frame_gen 失败槽且保留重试入参", async (_label, arrange, message) => {
+    arrange();
+    const md0 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md0.deps, frameInput());
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(1);
+    expect(interruptComfy).not.toHaveBeenCalled();
+    expect(pollWorkflowResult).not.toHaveBeenCalled();
+    expect(md0.pollResult).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).toHaveBeenCalledTimes(1);
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[0]).toBe("m1");
+    expect(call[1]).toBe("s1");
+    expect(call[2]).toBe("frame_gen");
+    expect(call[3]).toBe(`首帧生图失败：${message}`);
+    expect(call[5]).toEqual(expect.objectContaining({
+      prompt: "原始P", messageId: "m1", slotId: "s1", source: "manual",
+      firstFrameDesc: "首帧画面", lastFrameDesc: "尾帧画面",
+    }));
+  });
+
+  it("尾帧提交失败 → 首帧一次 + 尾帧一次，不自动重提、不中断", async () => {
+    vi.mocked(submitWorkflow)
+      .mockResolvedValueOnce({ prompt_id: "pid-first", node_count: 1 } as never)
+      .mockRejectedValue(new Error("ComfyUI 拒绝提交：HTTP 500"));
+    const md0 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md0.deps, frameInput());
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(2);
+    expect(interruptComfy).not.toHaveBeenCalled();
+    expect(pollWorkflowResult).toHaveBeenCalledTimes(1);
+    expect(pollWorkflowResult).toHaveBeenCalledWith("pid-first", "http://127.0.0.1:8188", "image");
+    expect(md0.discardFailedIllustration).toHaveBeenCalledTimes(1);
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[2]).toBe("frame_gen");
+    expect(call[3]).toBe("尾帧生图失败：ComfyUI 拒绝提交：HTTP 500");
+  });
+
+  it("已取得 prompt_id 的正常跟踪保留：不重复提交、不中断、按任务 ID 轮询", async () => {
+    vi.mocked(submitWorkflow)
+      .mockResolvedValueOnce({ prompt_id: "pid-first", node_count: 1 } as never)
+      .mockResolvedValueOnce({ prompt_id: "pid-last", node_count: 1 } as never);
+    const md0 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md0.deps, frameInput());
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(2);
+    expect(interruptComfy).not.toHaveBeenCalled();
+    expect(vi.mocked(pollWorkflowResult).mock.calls).toEqual([
+      ["pid-first", "http://127.0.0.1:8188", "image"],
+      ["pid-last", "http://127.0.0.1:8188", "image"],
+    ]);
+    expect(md0.pollResult).toHaveBeenCalledTimes(2);
+    expect(md0.pollResult.mock.calls[0][0]).toBe("pid-first");
+    expect(md0.pollResult.mock.calls[1][0]).toBe("pid-last");
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+
+  it("已确认 prompt_id 后的 stalled 自愈保留：带任务 ID 中断并重提一次", async () => {
+    vi.mocked(submitWorkflow)
+      .mockResolvedValueOnce({ prompt_id: "pid-stalled", node_count: 1 } as never)
+      .mockResolvedValueOnce({ prompt_id: "pid-retry", node_count: 1 } as never);
+    vi.mocked(pollWorkflowResult)
+      .mockResolvedValueOnce({
+        kind: "stalled", error: "长时间未开始加载节点（ComfyUI 队列未运转），已停止",
+      } as never)
+      .mockResolvedValueOnce({ kind: "complete", result: { images: ["frame.png"] } } as never);
+    const md0 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md0.deps, frameInput({
+      lastFrameDesc: "", finalFramePrompts: { first: "成稿首帧" },
+    }));
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(2);
+    expect(interruptComfy).toHaveBeenCalledTimes(1);
+    expect(interruptComfy).toHaveBeenCalledWith("http://127.0.0.1:8188", "pid-stalled");
+    expect(vi.mocked(pollWorkflowResult).mock.calls).toEqual([
+      ["pid-stalled", "http://127.0.0.1:8188", "image"],
+      ["pid-retry", "http://127.0.0.1:8188", "image"],
+    ]);
+    expect(md0.discardFailedIllustration).not.toHaveBeenCalled();
+    expect(md0.pollResult).toHaveBeenCalledTimes(1);
+    expect(md0.pollResult.mock.calls[0][0]).toBe("pid-retry");
+  });
+
+  it("失败槽手动重新生成：使用原入参再次提交并正常回填", async () => {
+    vi.mocked(submitWorkflow).mockResolvedValue({} as never);
+    const md0 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md0.deps, frameInput());
+    const snapshot = md0.discardFailedIllustration.mock.calls[0][5] as Record<string, unknown>;
+    expect(snapshot).toEqual(expect.objectContaining({
+      prompt: "原始P", messageId: "m1", slotId: "s1", source: "manual",
+      firstFrameDesc: "首帧画面", lastFrameDesc: "尾帧画面",
+    }));
+
+    vi.clearAllMocks();
+    vi.mocked(genFramePrompts).mockResolvedValue({
+      frames: { first: { prompt: "重编译首帧" }, last: { prompt: "重编译尾帧" } },
+    } as never);
+    vi.mocked(submitWorkflow)
+      .mockResolvedValueOnce({ prompt_id: "manual-first", node_count: 1 } as never)
+      .mockResolvedValueOnce({ prompt_id: "manual-last", node_count: 1 } as never);
+    vi.mocked(pollWorkflowResult).mockResolvedValue({
+      kind: "complete", result: { images: ["frame.png"] },
+    } as never);
+    const md1 = makeDeps({ preset: FRAME_PRESET, templates: [FRAME_TPL] });
+    await submitChain(md1.deps, { ...snapshot, source: "manual" });
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(submitWorkflow).mock.calls.map((call) => call[3]))
+      .toEqual(["重编译首帧", "重编译尾帧"]);
+    expect(md1.pollResult).toHaveBeenCalledTimes(2);
+    expect(md1.discardFailedIllustration).not.toHaveBeenCalled();
+  });
+
+  it("普通插画提交失败：只提交一次、不中断", async () => {
+    vi.mocked(submitWorkflow).mockRejectedValue(new Error("ComfyUI 提交未确认，未自动重复提交"));
+    const md0 = makeDeps();
+    await submitChain(md0.deps, { ...baseInput, source: "manual" });
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(1);
+    expect(interruptComfy).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).toHaveBeenCalledTimes(1);
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[2]).toBe("submit");
+    expect(call[3]).toBe("ComfyUI 提交未确认，未自动重复提交");
+  });
+
+  it("视频提交入口失败：只提交一次、不中断", async () => {
+    vi.mocked(submitWorkflow).mockRejectedValue(new Error("ComfyUI 提交未确认，未自动重复提交"));
+    const md0 = makeDeps({ preset: VIDEO_PRESET });
+    await submitChain(md0.deps, {
+      ...baseInput, source: "manual", videoOnly: true, videoPrompt: "视频P",
+    });
+
+    expect(submitWorkflow).toHaveBeenCalledTimes(1);
+    expect(interruptComfy).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration).toHaveBeenCalledTimes(1);
+    const call = md0.discardFailedIllustration.mock.calls[0];
+    expect(call[2]).toBe("submit");
+    expect(call[3]).toBe("ComfyUI 提交未确认，未自动重复提交");
+  });
+});
+
 // ───────────── 逐字搬移锁 + 源码形态锁 ─────────────
 describe("逐字搬移锁（T2.2-A 插画链）", () => {
   const MOVED: [string, number][] = [
@@ -2028,6 +2234,60 @@ describe("T175 链 2 · 图片物料与单图视频参考", () => {
     vi.mocked(uploadImage).mockImplementation(async (_file: File) => ({ name: "uploaded.png" }) as never);
   });
 
+  const sceneLinkedInput = {
+    ...baseInput, eventVideoMode: "shots", shotSequenceId: "seq1", shotType: "cut",
+    sceneSpec: { narrative: "从侧门沿着红毯走到高台下。", scene_linked: true },
+    shotReferenceForm: "cloud", videoPrompt: "图片1=房间；图片2=甲，从左往右第2套",
+    shotSceneReference: { ...sceneMaterial, name: "room", status: "skipped" },
+    shotCharacterRefs: [{ name: "甲", image_index: 2, base_image: "D:/out/a.png", has_base_image: true }],
+  };
+
+  it("场景联动直接向工作流提交房间图与角色图，复用原位视频槽", async () => {
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    md0.state.messages = [{
+      id: "m1", role: "assistant", text: "正文",
+      parts: [{ type: "media-slot", slotId: "s1", status: "pending", shotIndex: 0 }],
+    }] as never;
+    await submitChain(md0.deps, sceneLinkedInput);
+    expect(genProfilePrompt).not.toHaveBeenCalled();
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["scene.png", "a.png"]);
+    expect(submitWorkflow).toHaveBeenCalledTimes(1);
+    const [template, values] = vi.mocked(submitWorkflow).mock.calls[0];
+    expect(template).toBe("vid1");
+    expect(values).toMatchObject({ "80.prompt": sceneLinkedInput.videoPrompt, "81.image": "up_scene.png", "82.image": "up_a.png" });
+    expect(md0.state.messages[0].parts).toMatchObject([{ slotId: "s1", kind: "video", shotIndex: 0 }]);
+  });
+
+  it("云端场景联动无本地视频模板也直接用同一组图片，保留镜头位置", async () => {
+    const md0 = makeDeps({ preset: { ...PRESET as object, videoTemplateId: "" }, templates: [] });
+    await submitChain(md0.deps, { ...sceneLinkedInput, videoChannel: "cloud" });
+    expect(generateVideo).toHaveBeenCalledTimes(1);
+    const [request, persist] = vi.mocked(generateVideo).mock.calls[0];
+    expect(request).toMatchObject({ prompt: sceneLinkedInput.videoPrompt, images: ["D:/out/scene.png", "D:/out/a.png"] });
+    expect(persist.target).toEqual({ messageId: "m1", slotId: "s1" });
+    expect(regenerateImage).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("场景联动任何已绑定图片上传失败后，不提交引用缺图的视频稿", async () => {
+    vi.mocked(uploadImage).mockImplementation(async (file: File) => {
+      if (file.name === "a.png") throw new Error("state image upload failed");
+      return { name: `up_${file.name}` } as never;
+    });
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    await submitChain(md0.deps, sceneLinkedInput);
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration.mock.calls[0]?.[3]).toContain("甲参考图上传失败");
+  });
+
+  it("场景图缺失时保留原位失败槽，禁止拿上一轮成图代替", async () => {
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    await submitChain(md0.deps, { ...sceneLinkedInput, shotSceneReference: undefined, videoBaseUrl: "/old.png" });
+    expect(uploadImage).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
+    expect(md0.discardFailedIllustration.mock.calls[0]?.[2]).toBe("image_required");
+  });
+
   it("cloud 形态 + base_image 图片模板：场景图上传主底图，角色状态图顺序上传参考槽", async () => {
     const md0 = makeDeps({ preset: PRESET, templates: [IMG_BASE_REFS, VIDEO_TPL] });
     await submitChain(md0.deps, {
@@ -2093,6 +2353,40 @@ describe("T175 链 2 · 图片物料与单图视频参考", () => {
     expect(videoCall?.[1]).toMatchObject({
       "81.image": "up_shot.png", "82.image": "up_a.png", "83.image": "up_b.png",
     });
+  });
+
+  it.each([true, false])("本地参考模板给分镜图绑定图片1（中段=%s）", async (middle) => {
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, VIDEO_REF_ONLY] });
+    md0.state.messages = [{
+      id: "m1", role: "assistant", text: "正文",
+      parts: [{ type: "media-slot", slotId: "s1", status: "done", kind: "image", url: "/shot.png" }],
+    }] as never;
+    const videoPrompt = middle ? "图片1对应第2秒。先推门，再切到桌面特写。" : "从图片1开场。";
+    await submitChain(md0.deps, {
+      ...baseInput, slotId: "s1:video", videoOnly: true, eventVideoMode: "shots",
+      shotSequenceId: "seq1", shotIndex: 0, videoBaseUrl: "/shot.png",
+      shotReferenceForm: "local", sceneSpec: { reference_frame_only: middle }, videoPrompt,
+    });
+    const videoCall = vi.mocked(submitWorkflow).mock.calls.find((call) => call[0] === "vid1");
+    expect(vi.mocked(uploadImage).mock.calls.map((call) => call[0].name)).toEqual(["shot.png"]);
+    expect(videoCall?.[1]).toMatchObject({ "81.image": "up_shot.png" });
+    expect(Object.values(videoCall?.[1] ?? {})).toContain(videoPrompt);
+  });
+
+  it("重试中段分镜时，专用首帧模板不会收到中段图", async () => {
+    const firstFrameTemplate = {
+      id: "vid1", name: "首帧视频模板", node_order: [], primary_output_node_id: "9",
+      exposed: [{ node_id: "81", field: "image", semantic: "image", control: "image", binding: "first_frame_image" }],
+    } as never;
+    const md0 = makeDeps({ preset: PRESET, templates: [TPL, firstFrameTemplate] });
+    await submitChain(md0.deps, {
+      ...baseInput, slotId: "s1:video", videoOnly: true, eventVideoMode: "shots",
+      shotSequenceId: "seq1", shotIndex: 0, videoBaseUrl: "/shot.png",
+      shotReferenceForm: "local", sceneSpec: { reference_frame_only: true },
+      videoPrompt: "图片1对应第2秒。先推门，再切到桌面特写。",
+    });
+    expect(uploadImage).not.toHaveBeenCalled();
+    expect(submitWorkflow).not.toHaveBeenCalled();
   });
 
   it("角色上传失败后截断，并删除提示词中失败位及后续角色声明", async () => {

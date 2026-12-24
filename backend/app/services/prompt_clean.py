@@ -50,6 +50,22 @@ BARE_STRIP_TAGS = ("roll", "encounter", "fate", "illustration", "表格更新", 
 # 正文提取（`image_prompt_extract.protected_narrative_text`）：状态/控制块 + 剧情事件块都要清
 NARRATIVE_STRIP_TAGS = ("status", "状态更新", "表格更新", "roll", "encounter", "fate")
 
+# 模型有时会把协议示例原样输出。只认整块、精确的协议占位文本，避免把正常
+# 状态或正文里提到「状态栏／正文」的叙述误判为空值。
+_PROTOCOL_PLACEHOLDERS = {
+    "status": frozenset({"状态栏", "status", "status bar"}),
+    "content": frozenset({"正文", "content", "内容"}),
+}
+
+
+def is_protocol_placeholder(value: str, kind: str) -> bool:
+    """判断协议块内部是否只是模型照抄的字面占位符。"""
+    candidates = _PROTOCOL_PLACEHOLDERS.get(kind)
+    if not candidates:
+        return False
+    normalized = re.sub(r"[\s\u3000]+", "", str(value or "")).casefold()
+    return any(normalized == re.sub(r"[\s\u3000]+", "", item).casefold() for item in candidates)
+
 
 def tags_alternation(tags: tuple[str, ...]) -> str:
     """把 tag 元组编成正则分支串（保持声明序，便于人工核对）。公开：各清洗侧都用它拼桶形正则。"""

@@ -112,23 +112,27 @@ def _knowledge_catalog_text() -> str:
 def _recipe_catalog_text() -> str:
     """已保留（saved）固化流程预设清单：注入编译/自由循环上下文供复用匹配（草稿不出现）。"""
     try:
-        from app.services import plan_tasks as _pt
+        from app.services import plan_tasks as _pt, recipe_match
         saved = [r for r in _pt.list_recipes().values()
-                 if str(r.get("status") or "saved") == "saved"]
+                 if isinstance(r, dict) and str(r.get("status") or "saved") == "saved"]
     except Exception:  # noqa: BLE001 - 清单不可用时不阻断对话
         return ""
     if not saved:
         return ""
     lines = []
     for r in sorted(saved, key=lambda x: str(x.get("created_at") or 0), reverse=True):
-        plan = r.get("plan") or {}
-        steps = plan.get("steps") or []
-        ops = "、".join(str(s.get("operation") or "") for s in steps[:6])
-        lines.append(f"- 《{r.get('name')}》 id={r.get('id')}"
-                     f"（{len(steps)} 步：{ops}）意图：{r.get('intent') or ''}")
-    return ("【固化流程预设】以下是用户已确认固化的可重放流程。用户目标与某条高度一致时，"
-            "优先调用 plan.instantiate_recipe 整条重放（省 token，durable/expensive 步骤照常走审批）；"
-            "不完全一致才逐步编排：\n" + "\n".join(lines))
+        plan = r.get("plan")
+        steps = plan.get("steps") if isinstance(plan, dict) else None
+        if not isinstance(steps, list):
+            continue
+        ops = "、".join(str(s.get("operation") or "") for s in steps[:6] if isinstance(s, dict))
+        line = f"- 《{r.get('name')}》（{len(steps)} 步：{ops}）"
+        if recipe_match.replay_safety(r) == "hard":
+            line += f" 可整条重放 id={r.get('id')} 意图：{r.get('intent') or ''}"
+        else:
+            line += " 仅骨架复用"
+        lines.append(line)
+    return "【固化流程预设】已保留流程：\n" + "\n".join(lines) if lines else ""
 
 
 def _live_trace(ctx: CtxLike, agent: str):
@@ -485,6 +489,65 @@ def _task_session_continuation(ctx: Any, intent_text: str) -> bool:
     return bool(session and session.get("task_type") == "design_discussion")
 
 
+def _repaint_checkpoint(ctx: CtxLike) -> dict | None:
+    thread_id = str(ctx.get("thread_id") or "")
+    output_dir = str(ctx.get("output_dir") or "")
+    if not thread_id or not output_dir:
+        return None
+    from app.services import fabric_checkpoint, plan_validator
+
+    cp = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
+    if cp and plan_validator.requires_repaint(str(cp.get("intent") or "")):
+        return cp
+    return None
+
+
+def _repaint_progress_checkpoint(ctx: CtxLike, text: str) -> dict | None:
+    """短句只接续本会话已入队的重绘，不借历史猜任务。"""
+    if text.strip().rstrip("。！!？?").strip() not in ("继续", "继续执行", "查看进度", "查看重绘进度"):
+        return None
+    from app.services import fabric_loop
+
+    cp = _repaint_checkpoint(ctx)
+    if cp and cp.get("status") == "running" and fabric_loop.has_submission_receipts(cp.get("steps") or []):
+        return cp
+    return None
+
+
+def _repaint_approval_pending(ctx: CtxLike) -> bool:
+    cp = _repaint_checkpoint(ctx)
+    return bool(cp and cp.get("status") == "awaiting_approval" and cp.get("pending_tool"))
+
+
+def _workspace_file_approval_checkpoint(ctx: CtxLike) -> dict | None:
+    from app.services import fabric_checkpoint
+
+    thread_id = str(ctx.get("thread_id") or "")
+    output_dir = str(ctx.get("output_dir") or "").strip()
+    if not thread_id or not output_dir:
+        return None
+    pending = fabric_checkpoint.pending(output_dir=output_dir, thread_id=thread_id)
+    checkpoint = pending[0] if pending else None
+    if (checkpoint and checkpoint.get("status") == "awaiting_approval" and checkpoint.get("pending_tool")
+            and plan_compiler.is_workspace_file_intent(str(checkpoint.get("intent") or ""))):
+        return checkpoint
+    return None
+
+
+def _check_repaint_progress(cp: dict, output_dir: str, trace: list[str]) -> dict:
+    from app.services import fabric_checkpoint, fabric_loop
+
+    outcome = fabric_loop.check_repaint_progress(cp, output_dir, str(cp.get("repo_id") or cp["thread_id"]))
+    if outcome.status == "done":
+        fabric_checkpoint.delete(cp["id"])
+        return {"result_text": outcome.reply, "trace": trace + ["🧵 批量重绘已回填"]}
+    if outcome.steps != cp.get("steps"):
+        fabric_checkpoint.save({**cp, "steps": outcome.steps})
+    if outcome.status == "queued":
+        return {"result_text": outcome.reply, "trace": trace + ["🧵 已核对批量重绘进度"]}
+    return {"result_text": outcome.error, "trace": trace + ["🧵 已核对批量重绘进度"]}
+
+
 def _recent_user_texts(ctx: Any, limit: int = 3) -> list:
     """快照里最近 N 条用户消息原文（讨论粘性判定用，不含本轮）。"""
     try:
@@ -706,13 +769,51 @@ def _fabric_run_args(ctx: Any, *, intent: str, history: str,
     # （① 刀同款 skill_unlock_payload，时点从「模型 load_doc 后」提前到「开局第 0 步」）。
     # 解锁工具直接进 messages[0] 静态头 manifest，本 run 逐字节稳定、不写回（前缀缓存铁律）；
     # 未注册名 fail-closed 不显形。解锁≠免批：durable/expensive 仍走 authorize 审批。
-    caps = _fabric_capabilities(_delivery, configured, force_delivery=bool(_invoked))
+    from app.services.plan_validator import requires_repaint
+    from app.services import fabric_delivery
+    repaint = requires_repaint(intent)
+    if repaint:
+        configured = configured | {"image"}
+    workspace_file = not _invoked and not repaint and plan_compiler.is_workspace_file_intent(intent)
+    if workspace_file:
+        from app.services import capability_registry, capability_sandbox, repo_meta
+
+        violation = repo_meta.works_root_violation(output_dir)
+        scope = repo_meta.repo_scope_path(output_dir, repo_id) if not violation else None
+        if violation or scope is None or not capability_sandbox.path_allowed(str(scope), output_dir):
+            raise ValueError(violation or "请先选择要操作文件的作品。")
+        output_dir = str(scope.resolve())
+        caps = [cap for cap in capability_registry.with_availability(configured)
+                if cap["operation"] in capability_registry.FABRIC_WORKSPACE_FILE_OPS]
+    else:
+        caps = _fabric_capabilities(_delivery, configured, force_delivery=bool(_invoked))
+    if repaint:
+        from app.services import capability_registry
+        operations = {"workflow.list_templates", "workflow.read_exposed_fields",
+                      "workflow.inspect_numbered_repaint", "workflow.submit_batch", "media.collect_comfy_outputs"}
+        present = {c["operation"] for c in caps}
+        caps.extend(c for c in capability_registry.with_availability(configured)
+                    if c["operation"] in operations and c["operation"] not in present)
+        caps = [{**c, "available": True} if c["operation"] in operations else c for c in caps]
     if _invoked:
         from app.services import fabric_loop
         fabric_loop.skill_unlock_payload(
             {"tools": list(_invoked.get("tools") or [])}, caps, configured)
+    discipline = _fabric_discipline(ctx)
+    if workspace_file:
+        discipline += ("\n【工作区文件】路径使用上面列出的作品目录内的绝对路径。"
+                       "修改文件先读取，再用 file.edit 精确改动。新建文档用 file.write_text，"
+                       "执行后读取确认，再报告实际变更和文件名。")
+    if repaint and access_mode == "approval":
+        discipline += ("\n【编号重绘】先按用户提供的模板名称查暴露字段。素材路径以本轮明确指定的为准。"
+                       "批量执行请求直接用 workflow.submit_batch 发起整批审批，variants 传 []，"
+                       "附 source_dir 和 prompt_path；获批后由后台预检、提交和回填。"
+                       "不要用 file.read_text 读提示词，不要请用户手填模板 ID 或节点号。"
+                       "如果用户仅要求只读预检，则只用预检工具，不发起提交审批。")
     return dict(
         intent=intent, history=history,
+        delivery_kind=fabric_delivery.contract(
+            intent, str(_invoked.get("skill") or "") if isinstance(_invoked, dict) else ""),
         capabilities=caps,
         access_mode=access_mode, lease_id=lease_id,
         output_dir=output_dir, repo_id=repo_id,
@@ -729,7 +830,7 @@ def _fabric_run_args(ctx: Any, *, intent: str, history: str,
         trace=_live_trace(ctx, "fabric"),
         resume=resume,
         checkpoint_fn=checkpoint_fn,
-        system_extra=_fabric_discipline(ctx),
+        system_extra=discipline,
         work_brief=work_brief,
     )
 
@@ -814,6 +915,10 @@ def _fabric_finalize(outcome: Any, text: str, trace: list[str],
         return {"result_text": outcome.reply + recipe_marker,
                 "trace": trace + ["🧵 智能编造自由循环完成"],
                 "artifacts": artifacts}
+    if outcome.status == "queued":
+        return {"result_text": outcome.reply, "trace": trace + ["🧵 已提交到 ComfyUI，等待生成结果"]}
+    if outcome.status == "partial":
+        return {"result_text": outcome.error, "trace": trace + ["🧵 批量任务未全部完成"]}
     return {"result_text": f"智能编造执行未完成（{outcome.status}）：{outcome.error}",
             "trace": trace + [f"🧵 智能编造循环中断：{outcome.status}"]}
 
@@ -861,10 +966,8 @@ def _recipe_hard_replay(hit: dict, score: float, ctx: Any, output_dir: str,
                         trace: list[str]) -> dict | None:
     """命中同类配方时尝试**硬重放**（2026-09-10）。返回 dict=已投递并给出明示；None=不重放。
 
-    只对「内容无关」的配方硬重放：固化把步骤参数原样存下，内容型参数（如
-    `doc.create_repo` 的 content）也在里面——硬重放那样的配方只会把当时生成的内容原样
-    再写一遍，本轮素材一变就写错了。这类配方改走**骨架复用**（不重放，交给自由循环按
-    本次素材重新生成），由既有的配方清单提示词承担，这里只留一条 trace 便于排障。
+    只有已登记、从本轮作品重新取材的机械流程才可硬重放。骨架配方留给正常编排；
+    实例化入口独立校验，自动命中与清单分类不能替代提交闸。
 
     「明示 + 可反悔」：投递后如实告知命中了哪条、相似度多少，并指路下方计划卡的「取消」。
     """
@@ -922,6 +1025,8 @@ def _approval_grant_paths(cp: dict, operation: str, output_dir: str) -> list[str
     if binds_action:
         if not str(cp.get("pending_action_hash") or "").strip():
             return []
+        if extra and not output_dir:
+            return extra
         return [output_dir] + [p for p in extra if p != output_dir]
     return extra or [output_dir]
 
@@ -997,10 +1102,21 @@ def _fabric_approval_text(outcome: Any) -> str:
     """
     _paths = [str(p) for p in (getattr(outcome, "pending_paths", None) or []) if str(p).strip()]
     _op = str(outcome.pending_tool or "")
+    _params = getattr(outcome, "pending_params", None) or {}
+    if _op == "workflow.submit_batch" and _params.get("source_dir") and _params.get("prompt_path"):
+        from app.services import template_store
+
+        template = template_store.get_template(str(_params.get("template_id") or "")) or {}
+        name = str(template.get("name") or "所选重绘模板")
+        return (f"智能编造需要批准：使用「{name}」批量重绘\n\n"
+                f"- 素材目录：{_params['source_dir']}\n"
+                f"- 编号提示词：{_params['prompt_path']}\n"
+                f"- 提交到：{_params.get('url') or '当前 ComfyUI'}\n\n"
+                "批准后检查整个备料目录，提交其中所有校验通过的编号并自动回填；跳过缺项，不覆盖原素材。"
+                "本次批准仅放行这一批。回复「批准」继续、「取消」中止。")
     head = f"智能编造需要批准：下一步将执行「{_op}」"
     if _paths:
-        head += f"，读取作品域外的 {_paths[0]}"
-    _params = getattr(outcome, "pending_params", None) or {}
+        head += "，读取作品域外的 " + "、".join(_paths)
     if not _params:
         return head + "。回复「批准」继续、「取消」中止。"
     # 有动作指纹 = 写类一次性授权；没有 = 读类按路径持续放行。措辞不能混着说，
@@ -1014,17 +1130,22 @@ def _fabric_approval_text(outcome: Any) -> str:
 
 
 def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
-                          trace: list[str]) -> dict | None:
+                          trace: list[str], *, checkpoint: dict | None = None) -> dict | None:
     """对话审批词处理 approval 自由循环 checkpoint（2026-09-06）。
 
     返回 dict=已处理（批准后续跑/取消）；None=没有待审批的自由循环 checkpoint。
     """
     from app.services import capability_sandbox as _sb, fabric_checkpoint, fabric_loop
 
-    pending = fabric_checkpoint.pending(output_dir=output_dir)
-    if not pending:
-        return None
-    cp = pending[0]
+    thread_id = str(ctx.get("thread_id") or "")
+    cp = checkpoint
+    if cp is None:
+        pending = fabric_checkpoint.pending(output_dir=output_dir)
+        if thread_id:
+            pending = [entry for entry in pending if not entry.get("thread_id") or entry["thread_id"] == thread_id]
+        if not pending:
+            return None
+        cp = pending[0]
     if word in ("取消", "cancel", "撤销"):
         try:
             _sb.revoke(str(cp.get("lease_id") or ""))
@@ -1040,6 +1161,24 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
     # 批准:追加租约授权 → 从断点续跑。
     # running 断点（step_limit/error 后）无 pending_tool，跳过授权直接续跑。
     _pending_tool = str(cp.get("pending_tool") or "")
+    params = cp.get("pending_params") or {}
+    if (_pending_tool == "workflow.submit_batch" and params.get("source_dir")
+            and params.get("prompt_path") and cp.get("status") == "awaiting_approval"):
+        from app.services import plan_tasks
+
+        if not thread_id or cp.get("thread_id") != thread_id:
+            return {"result_text": "请在发起批量重绘的会话中批准。", "trace": trace}
+        try:
+            task = plan_tasks.enqueue_approved_repaint(
+                params, action_hash=str(cp.get("pending_action_hash") or ""),
+                output_dir=output_dir, repo_id=thread_id)
+        except (OSError, ValueError) as exc:
+            return {"result_text": f"批量重绘未交给后台：{exc}", "trace": trace}
+        fabric_checkpoint.delete(cp["id"])
+        detail = "这批已有后台任务，未重复提交。" if task["deduped"] else (
+            "已交给后台：它会预检、提交合格素材、等待出图并回填，不需要再批准。")
+        return {"result_text": f"{detail}\n\n[[plan:{task['task_id']}]]",
+                "trace": trace + ["🧵 批量重绘已交给后台"]}
     _grant_hash = _approval_grant_hash(cp, _pending_tool) if _pending_tool else ""
     if _pending_tool:
         _lease_id = str(cp.get("lease_id") or "")
@@ -1164,8 +1303,7 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
         return {"result_text": _fabric_approval_text(outcome),
                 "trace": trace + ["🧵 智能编造等待审批"]}
     if outcome.status == "done":
-        # 仅完成清理断点；step_limit/error 保留 running 断点供用户再接续
-        # （2026-09-07 实锤修复：此前无条件 delete，step_limit 后无法续跑）。
+        # 只有实际完成才清除；已入队的回执仍用于断点续查防重。
         fabric_checkpoint.delete(cp_id)
     else:
         fabric_checkpoint.save({
@@ -1180,6 +1318,44 @@ def _fabric_approval_word(word: str, ctx: Any, output_dir: str,
     return _fabric_finalize(outcome, cp_intent, trace, ctx, output_dir)
 
 
+def _explicit_repaint_proposal(intent: str, output_dir: str) -> Any:
+    """识别用户给齐的整批请求；缺字段或有歧义交回现有编排。"""
+    from pathlib import Path
+    from app.services import capability_sandbox, comfy_launcher, fabric_loop, plan_validator, template_store, url_guard
+    from app.services.capability_handlers import _template_name_key
+
+    if not plan_validator.requires_repaint(intent) or fabric_loop._repaint_precheck_only(intent):
+        return None
+    # 路径名里的日期不是图号。快捷路径只做全部合格项；挑具体编号或数量走通用编排。
+    instructions = re.sub(r"(?m)^\s*(?:[-*]\s*)?(?:备料根目录|编号提示词文档)[:：].*$", "", intent)
+    if re.search(r"(?<!\w)[a-z][a-z0-9-]*_\d{2,}\b|(?:只|前|选)\s*[一二两三四五六七八九十\d]+\s*(?:张|组)|(?:自定义|指定|固定)\s*(?:seed|种子)", instructions, re.I):
+        return None
+    paths = {}
+    for key, label in (("source_dir", "备料根目录"), ("prompt_path", "编号提示词文档")):
+        matches = re.findall(rf"^\s*(?:[-*]\s*)?{label}[:：][ \t]*(.+?)\s*$", intent, re.M)
+        if len(matches) != 1:
+            return None
+        value = matches[0].strip().strip('`"「」')
+        path = Path(value)
+        if not path.is_absolute():
+            return None
+        paths[key] = str(path.resolve())
+    header = re.split(r"(?m)^\s*(?:[-*]\s*)?备料根目录[:：]", intent, maxsplit=1)[0]
+    normalized = "".join(_template_name_key(header).split())
+    templates = [row for row in template_store.list_templates() if (
+        (name := "".join(_template_name_key(str(row.get("name") or "")).split())) and name in normalized)]
+    if len(templates) != 1:
+        return None
+    url = url_guard.validate_comfyui_url(comfy_launcher.load_config()["url"])
+    params = {**paths, "template_id": templates[0]["id"], "url": url, "variants": []}
+    operation = "workflow.submit_batch"
+    return fabric_loop.FabricOutcome(
+        status="awaiting_approval", pending_tool=operation, pending_params=params,
+        pending_paths=[p for p in paths.values() if not capability_sandbox.path_allowed(p, output_dir)],
+        pending_action_hash=fabric_loop.action_fingerprint(operation, params),
+    )
+
+
 def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
                              trace, output_dir, configured,
                              task_type: str = "") -> dict:
@@ -1190,7 +1366,26 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
     awaiting_approval 落断点）。task_type="design_discussion" 时按合同模板把
     最近灵感卡/历史附件/提示词规范注入讨论历史（上下文合同 P1）。
     """
-    from app.services import capability_sandbox, fabric_checkpoint, fabric_loop
+    from app.services import capability_sandbox, fabric_checkpoint, fabric_delivery, fabric_loop
+    thread_id = str(ctx.get("thread_id") or "")
+    if thread_id:
+        try:
+            proposal = _explicit_repaint_proposal(intent_text, output_dir)
+            if proposal is not None:
+                previous = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
+                if not (previous and fabric_loop.has_submission_receipts(previous.get("steps") or [])):
+                    fabric_checkpoint.save({
+                        "id": f"fabric:{thread_id}", "status": "awaiting_approval",
+                        "intent": intent_text, "delivery_intent": judge_text, "thread_id": thread_id,
+                        "repo_id": str(ctx.get("repo_id") or thread_id), "output_dir": output_dir,
+                        "pending_tool": proposal.pending_tool, "pending_params": proposal.pending_params,
+                        "pending_paths": proposal.pending_paths, "pending_action_hash": proposal.pending_action_hash,
+                        "steps": [], "messages": [],
+                    })
+                    return {"result_text": _fabric_approval_text(proposal),
+                            "trace": trace + ["🧵 智能编造等待整批审批"]}
+        except (OSError, ValueError) as exc:
+            return {"result_text": f"无法准备整批重绘审批：{exc}", "trace": trace}
     try:
         lease = capability_sandbox.grant(
             subject=f"fabric:{ctx.get('thread_id') or ctx.get('message_id') or 'sess'}",
@@ -1203,14 +1398,17 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
     history_text = _fabric_knowledge_history(ctx, text, task_type=task_type)
     cp_id = f"fabric:{ctx.get('thread_id') or ctx.get('message_id') or 'sess'}"
     repo_id = str(ctx.get("repo_id") or ctx.get("thread_id") or "")
-    thread_id = str(ctx.get("thread_id") or "")
     resume: dict | None = None
     # 2026-09-07 重试的资本：启动前检查未完成断点（running/awaiting_approval），
     # 有则自动恢复，不从头重跑（中断/step_limit/error 后不再白跑）。
-    # 匹配放宽：同会话（thread_id）有未完成断点即续跑——重发指令时文本略变
-    # （加标点/换措辞）也能恢复，不被「intent 不一致」误判从头开始。
+    # 普通 Fabric 保留同会话宽松匹配；明确交付的回执只属于断点所绑定的原任务。
     _cp = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
-    if _cp is not None:
+    from app.services.plan_validator import requires_repaint
+    delivery_skill = str((ctx.get("_invoked_skill") or {}).get("skill") or "")
+    if _cp is not None and fabric_delivery.can_resume(intent_text, _cp, delivery_skill) and (
+                            not requires_repaint(intent_text) or _cp.get("intent") == intent_text
+                            or fabric_loop.has_submission_receipts(_cp.get("steps") or [])):
+        intent_text = fabric_delivery.resumed_intent(intent_text, _cp, delivery_skill)
         resume = {"messages": list(_cp.get("messages") or []),
                   "steps": list(_cp.get("steps") or [])}
         # 续跑沿用断点里的技能标记（本轮无斜杠时），保证能力面解锁与断点 manifest 一致。
@@ -1238,9 +1436,10 @@ def _run_fabric_content_loop(ctx, state, *, intent_text, judge_text, text,
             resume=resume, checkpoint_fn=_cp_fn,
             delivery_intent=judge_text,
         ))
-        if outcome.status in ("step_limit", "error") and _auto < 2:
+        if outcome.status in ("step_limit", "error") and outcome.can_auto_resume and _auto < 2:
             _cp2 = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
-            if _cp2 is None:
+            if (_cp2 is None or not fabric_delivery.can_resume(intent_text, _cp2, delivery_skill)
+                    or (requires_repaint(intent_text) and _cp2.get("intent") != intent_text)):
                 break
             _auto += 1
             resume = {"messages": list(_cp2.get("messages") or []),

@@ -101,6 +101,7 @@ export interface GenLike {
   description?: string;
   created_at?: number;
   repo_id?: string;
+  group_path?: string[];
   /** 视频/音频节点：media_type + 对应 URL（video_url / audio_url）
       ⚠ 后端真源是 camelCase `mediaType`，且视频/音频地址就写在 `image_url` 里
       （RAG 生成记录只有一个地址字段）⇒ 判定/播放一律走 `generationNodeType` / `genMediaUrl`，
@@ -581,10 +582,29 @@ export interface NodeDetailData {
   gens: GenLike[];       // 该节点包含的全部 generation（图组按时间倒序）
   prompt: string;        // 主提示词（第一张图）
   imageUrls: string[];   // 全部图片 URL
+  sourceFolder?: string;
+  assetGroup?: string;
+}
+
+function canvasSourceFolder(mediaUrl: string, outputDir: string): string | undefined {
+  let url: URL;
+  try { url = new URL(mediaUrl, "http://demiurge.local"); } catch { return; }
+  if (!url.pathname.endsWith("/comfyui/local-view")) return;
+  const path = url.searchParams.get("path")?.replace(/\\/g, "/") || "";
+  const slash = path.lastIndexOf("/");
+  if (slash < 0) return;
+  const folder = path.slice(0, slash) || "/";
+  const root = outputDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  // Windows 的存档和取图 URL 可能用不同大小写；手机本机的 Linux 路径区分大小写。
+  const windows = /^[a-z]:\/|^\/\//i.test(path);
+  const normalizedFolder = windows ? folder.toLowerCase() : folder;
+  const normalizedRoot = windows ? root.toLowerCase() : root;
+  if (normalizedRoot && normalizedFolder === normalizedRoot) return "作品根目录";
+  return normalizedRoot && normalizedFolder.startsWith(`${normalizedRoot}/`) ? folder.slice(root.length + 1) : folder;
 }
 
 /** 组装详情面板数据；找不到时返回 null */
-export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>): NodeDetailData | null {
+export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>, outputDir = ""): NodeDetailData | null {
   if (node.type === "input") {
     return {
       id: node.id,
@@ -603,6 +623,7 @@ export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>): N
       gens: [],
       prompt: node.referenceImageTitle || "",
       imageUrls: node.referenceImageUrl ? [node.referenceImageUrl] : [],
+      sourceFolder: canvasSourceFolder(node.referenceImageUrl || "", outputDir),
     };
   }
   if (node.type === "story") {
@@ -618,6 +639,8 @@ export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>): N
   const gens = byGroup.get(node.id) || [];
   if (gens.length === 0) return null;
   const first = gens[0];
+  const sourceFolder = canvasSourceFolder(genMediaUrl(first), outputDir);
+  const assetGroup = first.group_path?.join(" / ");
   if (node.type === "video" || node.type === "audio") {
     return {
       id: node.id,
@@ -628,6 +651,8 @@ export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>): N
       // 视频/音频节点这里存的是**媒体地址**（后端写在 image_url 里），消费方按 type 决定用
       // <video>/<audio> 还是 <img>；不能假设它是图片。
       imageUrls: gens.map((g) => genMediaUrl(g)).filter(Boolean),
+      sourceFolder,
+      assetGroup,
     };
   }
   if (node.type === "image-group") {
@@ -638,6 +663,8 @@ export function nodeDetail(node: CanvasNode, byGroup: Map<string, GenLike[]>): N
       gens,
       prompt: first.prompt,
       imageUrls: gens.map((g) => g.image_url),
+      sourceFolder,
+      assetGroup,
     };
   }
   return null;

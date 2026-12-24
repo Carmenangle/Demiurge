@@ -3,7 +3,7 @@ import {
   needsImageInput, hasImageProvided, pickBestText, slimSnapshot, promptHistory,
   prependLoraTriggers, prepareConversationRegeneration, resolveGenerationPrompt,
   acceptSlimmedMessages, canCommitSnapshot,
-  promptAdditionsForSelectedLora, triggersForSelectedLora, shouldDeleteEditSource,
+  promptAdditionsForSelectedLora, triggersForSelectedLora,
   resolveLoraPromptMetadata, applyLoraTriggerWords,
   resolveVideoBaseImage,
   resolveVideoBaseImageRef,
@@ -775,31 +775,5 @@ describe("userMessageRichContent（灵感卡编辑回填还原）", () => {
     };
     const c = userMessageRichContent(msg);
     expect(c.attachments).toBeUndefined();
-  });
-});
-
-
-describe("shouldDeleteEditSource（复制编辑提交决策）", () => {
-  const mk = (id: string, role: "user" | "assistant") => ({ id, role, text: id });
-
-  it("来源仍是最后一条用户消息 → 删除（编辑替换语义）", () => {
-    const items = [mk("u1", "user"), mk("a1", "assistant"), mk("u2", "user")];
-    expect(shouldDeleteEditSource(items, "u2")).toBe(true);
-  });
-
-  it("来源是旧楼层（后面还有对话）→ 不删，防砍断中段剧情", () => {
-    const items = [mk("u1", "user"), mk("a1", "assistant"), mk("u2", "user"), mk("a2", "assistant")];
-    expect(shouldDeleteEditSource(items, "u1")).toBe(false);
-  });
-
-  it("最后一条用户消息不是来源 → 不删", () => {
-    const items = [mk("u1", "user"), mk("a1", "assistant"), mk("u2", "user")];
-    expect(shouldDeleteEditSource(items, "u1")).toBe(false);
-  });
-
-  it("无来源标记或空列表 → 不删", () => {
-    expect(shouldDeleteEditSource([mk("u1", "user")], null)).toBe(false);
-    expect(shouldDeleteEditSource([mk("u1", "user")], undefined)).toBe(false);
-    expect(shouldDeleteEditSource([], "u1")).toBe(false);
   });
 });

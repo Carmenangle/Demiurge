@@ -470,7 +470,7 @@ def test_批准后续跑提示带上确切动作让模型逐字重发(tmp_path, 
     assert pend[0]["pending_params"]["path"] == str(target)
 
     res2 = af._fabric_approval_word("批准", ctx, str(work), [])
-    assert "整理完成" in res2["result_text"], res2
+    assert "未核验到本次合集卡" in res2["result_text"], res2
     assert target.is_file()
     grant_prompt = [s for s in seen if "approval_granted" in s][-1]
     assert "逐字重发" in grant_prompt, "续跑提示必须要求模型原样重发被批动作"

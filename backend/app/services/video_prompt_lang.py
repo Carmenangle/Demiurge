@@ -103,6 +103,8 @@ class VideoLangPack:
     b_role_ref_note: str         # {name}（② manifest 用；以图片1为准）
     b_role_ref_note_anchors: str  # {name}（以首尾帧画面为准）
     b_role_ref_header: str       # {parts}
+    wardrobe_sheet_line: str     # {name}/{count}/{order}/{used}/{used_text}（多套服装横拼图，W1）
+    role_ref_downgraded: str     # {names}（超出参考位预算、降级为文本的角色，W3）
     b_image1_actors: str         # {actors}
     b_climax_establish_late: str  # {second}
     b_climax_establish: str
@@ -298,6 +300,17 @@ EN = VideoLangPack(
     b_role_ref_note="{name}'s character reference (locks identity, face, hairstyle and build only; current clothing, pose and scene follow image 1)",
     b_role_ref_note_anchors="{name}'s character reference (locks identity, face, hairstyle and build only; current clothing, pose and scene follow the first/last frames)",
     b_role_ref_header="Character references: {parts}",
+    wardrobe_sheet_line=(
+        "{name} 's character reference is a horizontal sheet of {count} outfits, "
+        "left to right: {order}; this shot uses only outfit {used} ({used_text}) — "
+        "the other cells are comparison only and must not appear in frame, "
+        "and the outfits must never be mixed into one"
+    ),
+    role_ref_downgraded=(
+        "{names} do not take a reference-image slot: render them from the text and their written "
+        "appearance only, never from any face in the reference images, and never as duplicates of "
+        "the main characters"
+    ),
     b_image1_actors="The characters at the centre of image 1 are {actors}",
     b_climax_establish_late=(
         "image 1 = the frame at second {second} of this shot (space, props, lighting and characters all follow image 1; "
@@ -509,6 +522,15 @@ JA = VideoLangPack(
     b_role_ref_note_anchors="{name} のキャラクター参照（アイデンティティ・顔・髪型・体格だけを固定。"
                             "現在の服装・ポーズ・シーンは最初/最後のフレームに従う）",
     b_role_ref_header="キャラクター参照：{parts}",
+    wardrobe_sheet_line=(
+        "{name} のキャラクター参照は {count} 着の衣装を横に並べた画像で、"
+        "左から順に {order}；このカットで使うのは {used} 着目（{used_text}）のみ。"
+        "ほかのマスは照合用で画面に出さず、複数の衣装を混ぜて一着にしない"
+    ),
+    role_ref_downgraded=(
+        "{names} は参照画像の枠を使わない：本文と書かれた外見だけで描き、"
+        "参照画像のどの顔も当てはめず、主要キャラクターの複製にもしない"
+    ),
     b_image1_actors="画像1の中心にいるキャラクターは {actors}",
     b_climax_establish_late=(
         "画像1=この鏡の {second} 秒目の画面（空間・小道具・光・人物はすべて画像1に従う。"
@@ -723,6 +745,15 @@ KO = VideoLangPack(
     b_role_ref_note_anchors="{name} 의 캐릭터 참조(정체성·얼굴·헤어스타일·체형만 고정. "
                             "현재 의상·포즈·장면은 첫/마지막 프레임을 따른다)",
     b_role_ref_header="캐릭터 참조: {parts}",
+    wardrobe_sheet_line=(
+        "{name} 의 캐릭터 참조는 {count} 벌의 의상을 가로로 이어 붙인 이미지이며, "
+        "왼쪽부터 {order}；이 컷에서 쓰는 것은 {used} 번째({used_text})만. "
+        "나머지 칸은 대조용이라 화면에 내보내지 말고, 여러 의상을 섞어 한 벌로 만들지 말 것"
+    ),
+    role_ref_downgraded=(
+        "{names} 는 참조 이미지 자리를 차지하지 않는다: 본문과 서술된 외형만으로 그리며, "
+        "참조 이미지의 어떤 얼굴도 적용하지 말고 주요 캐릭터의 복제로도 만들지 않는다"
+    ),
     b_image1_actors="이미지 1 중심의 캐릭터는 {actors}",
     b_climax_establish_late=(
         "이미지 1=이 컷의 {second}초 지점 화면(공간·소품·조명·인물 모두 이미지 1을 따른다. "
@@ -797,3 +828,50 @@ KO = VideoLangPack(
 )
 
 PACKS: dict[str, VideoLangPack] = {"en": EN, "ja": JA, "ko": KO}
+
+
+@dataclass(frozen=True)
+class KlingLangPack:
+    reference: str
+    ending: str
+    camera: str
+    action: str
+    result: str
+    sound: str
+    cut: str
+    pov: str
+    observer: str
+    focus: str
+    environment: str
+    continuity: str
+    sections: tuple[str, str]
+    separator: str = ". "
+    period: str = "."
+
+
+KLING_PACKS = {
+    "zh": KlingLangPack(
+        "开场沿用图片1的构图。维持画面内人物的身份、衣着和场景的空间关系。对白只做无声口型。",
+        "结尾保持最后一拍的构图和可见状态。",
+        "机位", "动作", "可见结果", "音效", "硬切", "第一人称", "第三人称",
+        "焦点", "环境", "起帧延续", ("参考图", "结尾"), "；", "。",
+    ),
+    "en": KlingLangPack(
+        "Open on the composition in Image 1. Preserve visible identities, wardrobe and spatial continuity. Mouth speech silently.",
+        "End by holding the last beat's framing and visible state.",
+        "Camera", "Action", "Visible result", "Sound effect", "Hard cut", "First-person POV", "Observer POV",
+        "Focus", "Environment", "Opening continuity", ("Reference image", "Ending"),
+    ),
+    "ja": KlingLangPack(
+        "画像1の構図から始める。画面内の人物の同一性、衣装、空間関係を保つ。台詞は声を出さず口の動きだけで表す。",
+        "最終ビートの構図と目に見える状態を保って終わる。",
+        "カメラ", "動作", "目に見える結果", "効果音", "カット", "一人称視点", "三人称視点",
+        "焦点", "環境", "冒頭の連続性", ("参照画像", "結末"), "。", "。",
+    ),
+    "ko": KlingLangPack(
+        "이미지 1의 구도로 시작한다. 화면 속 인물의 정체성, 의상과 공간 관계를 유지한다. 대사는 소리 없이 입술로 표현한다.",
+        "마지막 비트의 구도와 화면에 보이는 상태를 유지하며 끝낸다.",
+        "카메라", "동작", "화면에 보이는 결과", "효과음", "하드 컷", "일인칭 시점", "삼인칭 시점",
+        "초점", "환경", "첫 장면의 연속성", ("참고 이미지", "마무리"),
+    ),
+}

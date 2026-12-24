@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 import uuid
+from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 from app.services.collection_artifacts import DOC_ASSET_MAX_BYTES, DOC_ASSET_SUFFIXES
-from app.services.workflow_submission import WorkflowSubmissionError, submit_template
+from app.services.workflow_submission import BatchTemplateSubmission, WorkflowSubmissionError, submit_template
 
 if TYPE_CHECKING:
     from app.services.rag_backend import EmbedConfig
@@ -24,36 +27,101 @@ _LOG = logging.getLogger("uvicorn.error")
 _READ_BLOCK_BYTES = 64 * 1024
 
 
-def list_templates() -> dict[str, Any]:
-    """列出全部工作流模板（dict 形态，产出键 templates，供 inputs_from 点引用）。"""
+#: 模型面模板记录只留编排需要的轻字段。`workflow_data` / `api_workflow` 是整份
+#: ComfyUI 图（单条可达 1 MB），属于执行层真源，不该进模型上下文：2026-12-07
+#: 实测 14 条模板的清单灌成 3.3 MB → 上游 400 `11115 prompt is too long`。
+_TEMPLATE_MODEL_FIELDS = ("id", "name", "description", "updated_at")
+
+
+def _template_for_model(template: dict[str, Any]) -> dict[str, Any]:
+    slim = {key: template.get(key) for key in _TEMPLATE_MODEL_FIELDS}
+    if isinstance(slim["name"], str):
+        slim["name"] = slim["name"][:256]
+    if isinstance(slim["description"], str):
+        slim["description"] = slim["description"][:500]
+    exposed = template.get("exposed")
+    slim["exposed"] = [
+        {k: v[:256] if isinstance(v, str) else v for k, v in item.items()
+         if k in ("node_id", "field", "label", "control", "binding", "default")
+         and (v is None or isinstance(v, (str, int, float, bool)))}
+        for item in exposed if isinstance(item, dict)
+    ] if isinstance(exposed, list) else []
+    return slim
+
+
+def list_templates(query: str = "", offset: int = 0, limit: int = 20) -> dict[str, Any]:
+    """按名称/描述查询已登记模板，返回有界模型视图。"""
     from app.services import template_store
-    return {"templates": template_store.list_templates()}
+    terms = _template_name_key(query).split()
+    offset, limit = max(0, offset), max(1, min(limit, 20))
+    matches = [t for t in template_store.list_templates() if all(
+        term in _template_name_key(f"{t.get('name', '')} {t.get('description', '')}") for term in terms)]
+    page: list[dict[str, Any]] = []
+    for template in matches[offset:offset + limit]:
+        item = _template_for_model(template)
+        if len(item["exposed"]) > 12:
+            item["exposed_count"] = len(item["exposed"])
+            item["exposed"] = item["exposed"][:12]
+        if len(json.dumps(page + [item], ensure_ascii=False)) > 32_000 and page:
+            break
+        page.append(item)
+    end = offset + len(page)
+    return {"templates": page, "total": len(matches), "next_offset": end if end < len(matches) else None}
 
 
-def read_exposed_fields(template_id: str) -> dict[str, Any]:
+def read_exposed_fields(template_id: str, offset: int = 0, limit: int = 40) -> dict[str, Any]:
     """读取单个模板的 exposed 字段定义；模板不存在时抛错，不静默返回 null。"""
     from app.services import template_store
-    template = template_store.get_template(template_id)
+    template = template_store.get_template(resolve_template_id(template_id))
     if template is None:
         raise ValueError(f"模板不存在：{template_id}")
-    return {"template": template}
+    item = _template_for_model(template)
+    fields = item["exposed"]
+    offset, limit = max(0, offset), max(1, min(limit, 40))
+    page: list[dict[str, Any]] = []
+    for field in fields[offset:offset + limit]:
+        if len(json.dumps(page + [field], ensure_ascii=False)) > 32_000 and page:
+            break
+        page.append(field)
+    item["exposed"] = page
+    end = offset + len(item["exposed"])
+    return {"template": item, "total_fields": len(fields), "next_offset": end if end < len(fields) else None}
 
 
 def submit_batch(template_id: str, variants: list[dict[str, Any]], prompt: str = "",
                  url: str = "", client_id: str = "", lora_name: str = "",
                  loras: list[dict[str, Any]] | None = None,
-                 lora_mode: str = "single") -> dict[str, Any]:
+                 lora_mode: str = "single", *, source_dir: str = "",
+                 prompt_path: str = "", cancel_event: Event | None = None) -> dict[str, Any]:
     """同模板多变体批量提交：每个变体一次 submit_template，单条失败隔离不中断整批。
 
     ComfyUI 自身 FIFO 排队；本函数只负责逐条入队并回带逐条结果。
     """
+    batch = BatchTemplateSubmission()
+    if source_dir or prompt_path:
+        if variants:
+            raise ValueError("目录驱动与手填变体不能混用")
+        return _submit_numbered_repaint(template_id, source_dir, prompt_path, url, client_id, batch, cancel_event)
+    if not variants:
+        raise ValueError("请提供至少一条变体，或提供素材目录和编号提示词文档")
     results: list[dict[str, Any]] = []
+    resolved_ids: dict[str, str] = {}
     for index, values in enumerate(variants):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if not isinstance(values, dict):
             results.append({"index": index, "ok": False, "detail": "变体值必须是对象"})
             continue
-        template_id = resolve_template_id(str(values.get("template_id") or template_id))
-        values["template_id"] = template_id
+        values = dict(values)
+        wanted = str(values.get("template_id") or template_id)
+        try:
+            if wanted not in resolved_ids:
+                resolved_ids[wanted] = resolve_template_id(wanted)
+        except ValueError as exc:
+            results.append({"index": index, "ok": False, "detail": str(exc)})
+            continue
+        selected_id = resolved_ids[wanted]
+        values["template_id"] = selected_id
         # 顶层 lora_name 下发到缺省变体（用户指定 LoRA 而模型只在顶层写时）
         if lora_name and not values.get("lora_name"):
             values["lora_name"] = lora_name
@@ -74,8 +142,11 @@ def submit_batch(template_id: str, variants: list[dict[str, Any]], prompt: str =
                             "detail": "缺少 prompt（共享与变体级均未提供）"})
             continue
         try:
-            outcome = submit_template(template_id, values, step_prompt, url, client_id,
-                                      loras=var_loras, lora_mode=lora_mode)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            outcome = submit_template(selected_id, values, step_prompt, url, client_id,
+                                      loras=var_loras, lora_mode=lora_mode, batch=batch,
+                                      cancel_event=cancel_event)
             if unresolved:
                 outcome["lora_unresolved"] = unresolved
             results.append({"index": index, "ok": True,
@@ -91,6 +162,71 @@ def submit_batch(template_id: str, variants: list[dict[str, Any]], prompt: str =
         "failed": sum(1 for item in results if not item["ok"]),
         "results": results,
     }
+
+
+def inspect_numbered_repaint(source_dir: str, prompt_path: str) -> dict[str, Any]:
+    from app.services import workflow_repaint_inputs
+    return workflow_repaint_inputs.inspect(source_dir, prompt_path)
+
+
+def _submit_numbered_repaint(template_name: str, source_dir: str, prompt_path: str,
+                            url: str, client_id: str, batch: BatchTemplateSubmission,
+                            cancel_event: Event | None = None) -> dict[str, Any]:
+    from app.services import comfyui_client, workflow_repaint_inputs
+
+    template_id = resolve_template_id(template_name)
+    template, graph, normalized_url = batch.get(template_id, url)
+    bindings: dict[str, list[dict]] = {}
+    for row in template.get("exposed", []):
+        bindings.setdefault(str(row.get("binding") or ""), []).append(row)
+    slots = {}
+    for role in ("base_image", "mask_image", "auxiliary_image", "prompt"):
+        rows = bindings.get(role, [])
+        if len(rows) != 1:
+            raise WorkflowSubmissionError(422, f"模板「{template['name']}」没有唯一的 {role} 输入定义")
+        node, key = str(rows[0]["node_id"]), str(rows[0]["field"])
+        if key not in (graph.get(node) or {}).get("inputs", {}):
+            raise WorkflowSubmissionError(422, f"模板「{template['name']}」转换后缺少 {role} 输入（{node}.{key}）")
+        slots[role] = f"{node}.{key}"
+    dimensions = {}
+    for role, index in (("repaint_width", 0), ("repaint_height", 1)):
+        rows = bindings.get(role, [])
+        if not rows:
+            continue
+        if len(rows) != 1:
+            raise WorkflowSubmissionError(422, f"模板「{template['name']}」没有唯一的 {role} 输入定义")
+        node, key = str(rows[0]["node_id"]), str(rows[0]["field"])
+        if key in (graph.get(node) or {}).get("inputs", {}):
+            targets = [(node, key)]
+        else:
+            targets = template.get("_widget_targets", {}).get(f"{node}.{key}", [])
+        if not targets or any(field not in (graph.get(nid) or {}).get("inputs", {})
+                              for nid, field in targets):
+            raise WorkflowSubmissionError(422, f"模板「{template['name']}」转换后缺少尺寸输入 {node}.{key}")
+        dimensions[index] = targets
+
+    ready, results = workflow_repaint_inputs.collect(source_dir, prompt_path)
+    whites: dict[tuple[int, int], str] = {}
+    for item in ready:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            inputs = workflow_repaint_inputs.materialize(normalized_url, item, whites)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            values = {field: inputs[role] for role, field in slots.items()}
+            # 显式复合键保证字符串节点的目标唯一；不依赖模型猜字段、默认 seed 或图尺寸。
+            output = submit_template(template_id, values, "", url, client_id, batch=batch,
+                                     cancel_event=cancel_event,
+                                     widget_overrides={f"{nid}.{field}": item["size"][index]
+                                                       for index, targets in dimensions.items()
+                                                       for nid, field in targets})
+            results.append({"name": item["name"], "prompt_id": output["prompt_id"], "ok": True})
+        except (WorkflowSubmissionError, comfyui_client.ComfyError, OSError, ValueError) as exc:
+            results.append({"name": item["name"], "ok": False, "detail": str(exc)})
+    results.sort(key=lambda row: row["name"])
+    return {"submitted": sum(1 for row in results if row["ok"]),
+            "failed": sum(1 for row in results if not row["ok"]), "results": results}
 
 
 def read_text_file(path: str, max_chars: int = 20000, offset: int = 0) -> dict[str, Any]:
@@ -231,10 +367,11 @@ def _artifact_label_slug(label: str) -> str:
 
 def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str = "",
                           output_dir: str = "", repo_id: str = "",
-                          submit_result: dict[str, Any] | None = None,
+                          submit_result: dict[str, Any] | list[dict[str, Any]] | None = None,
                           names: list[str] | None = None,
                           prompts: list[str] | None = None,
-                          timeout_seconds: int = 600) -> dict[str, Any]:
+                          timeout_seconds: int = 600, poll_once: bool = False,
+                          cancel_event: Event | None = None) -> dict[str, Any]:
     """智能编造产物采集：轮询 ComfyUI 历史取图 → 落作品文件夹 → 注册进资产库（generation RAG）。
 
     每个取到的图在资产库里挂 prompt（提交时的提示词）+ tags「智能编造计划」，
@@ -251,27 +388,25 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
     # submit_batch（results 数组）/ submit_template（顶层 prompt_id）/ 其列表三种形态
     # submit_result 链接值优先（编译期写入的 prompt_ids 可能是占位符）
     ids: list[str] = []
+    seen_ids: set[str] = set()
     # 逐条记下**变体原序**与变体名：只收成功条目会让「采到第几条」与「第几个变体」错位——
     # 一条提交失败就把后面所有产物的序号、names/prompts 全体串位（落盘名、对话消息、
     # RAG 提示词跟着一起错配）。原序从 submit 结果一路带到落盘与入库。
     slots: list[int] = []
     var_names: list[str] = []
-    if submit_result:
-        items = submit_result if isinstance(submit_result, list) else [submit_result]
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            if item.get("prompt_id"):
-                ids.append(str(item["prompt_id"]))
-                slots.append(_slot_of(item, len(slots)))
-                var_names.append(str(item.get("name") or ""))
-            for r in item.get("results") or []:
-                if r.get("ok") and r.get("prompt_id"):
-                    ids.append(str(r["prompt_id"]))
-                    slots.append(_slot_of(r, len(slots)))
-                    var_names.append(str(r.get("name") or ""))
+    submit_items = _ordered_submit_items(submit_result)
+    prompt_by_id: dict[str, str] = {}
+    for item in submit_items:
+        pid = str(item.get("prompt_id") or "")
+        if not pid or pid in seen_ids or not item.get("ok", True):
+            continue
+        seen_ids.add(pid)
+        ids.append(pid)
+        slots.append(_slot_of(item, len(slots)))
+        var_names.append(str(item.get("name") or ""))
+        prompt_by_id[pid] = str(item.get("prompt") or "")
     if not ids:
-        ids = [str(x) for x in (prompt_ids or [])]
+        ids = list(dict.fromkeys(str(x) for x in (prompt_ids or []) if x))
         slots = list(range(len(ids)))
         var_names = [""] * len(ids)
     if not ids:
@@ -312,6 +447,8 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
     named_this_run: set[str] = set()   # 本次采集已占用的产物名（同批标签撞车时才加尾号）
     prompt_ids = ids
     for position, prompt_id in enumerate(prompt_ids):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         # 一律按**变体原序**取材：names 是调用方按变体写的，采到的第几条不能拿来当变体序
         # （有失败变体时两者不等，会把标签/提示词/文件名整批错配到别的变体上）。
         slot = slots[position] if position < len(slots) else position
@@ -324,7 +461,7 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
         label = label or f"output-{slot + 1}"
         ck = _load_ck()
         prev = ck["done"].get(str(prompt_id))
-        if prev and isinstance(prev, dict) and prev.get("file"):
+        if prev and isinstance(prev, dict) and prev.get("file") and Path(prev["file"]).is_file():
             # 上一轮/上一执行器已落盘：幂等跳过（文件、消息、RAG 都不重做）
             results.append({"prompt_id": prompt_id, "label": label, "ok": True,
                             "skipped": True, "file": prev.get("file"),
@@ -334,28 +471,56 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
         status = ""
         result: dict[str, Any] | None = None
         while _time.time() < deadline:
-            result = comfyui_client.fetch_result(comfyui_url, prompt_id)
-            status = str(result.get("status"))
-            if status in ("done", "completed"):
+            if cancel_event is not None and cancel_event.is_set():
                 break
-            if status == "not_found":
-                break  # 单条任务丢失只隔离该条，不中止整批采集（其余图照常入库）
-            _time.sleep(2.0)
+            try:
+                result = comfyui_client.fetch_result(comfyui_url, prompt_id)
+            except comfyui_client.ComfyError as exc:
+                if not poll_once:
+                    raise
+                result = {"status": "check_failed", "error": exc.detail}
+            status = str(result.get("status"))
+            if poll_once or status in ("done", "completed", "not_found", "failed"):
+                break
+            if cancel_event is None:
+                _time.sleep(2.0)
+            else:
+                cancel_event.wait(2.0)
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if status == "not_found":
-            results.append({"prompt_id": prompt_id, "label": label, "ok": False,
+            results.append({"prompt_id": prompt_id, "label": label, "ok": False, "status": status,
                             "detail": "任务在 ComfyUI 中丢失（可能已重启）"})
             continue
+        if status == "failed":
+            results.append({"prompt_id": prompt_id, "label": label, "ok": False, "status": status,
+                            "detail": str((result or {}).get("error") or "ComfyUI 工作流执行失败")})
+            continue
         if status not in ("done", "completed"):
+            if poll_once:
+                reported = status if status in ("pending", "running") else "check_failed"
+                detail = ("任务仍在排队或运行" if reported != "check_failed"
+                          else str((result or {}).get("error") or "尚无法核对 ComfyUI 状态"))
+                results.append({"prompt_id": prompt_id, "label": label, "ok": False,
+                                "status": reported, "detail": detail})
+                continue
             raise RuntimeError(f"等待任务 {prompt_id[:8]} 出图超时（{timeout_seconds}s）")
         images = (result or {}).get("images") or []
         if not images:
-            results.append({"prompt_id": prompt_id, "label": label, "ok": False,
+            results.append({"prompt_id": prompt_id, "label": label, "ok": False, "status": "failed",
                             "detail": "任务完成但没有图片产物"})
             continue
         first = images[0]
-        data, _content_type = comfyui_client.fetch_view(
-            comfyui_url, first["filename"], type=first.get("type", "output"),
-            subfolder=first.get("subfolder", ""))
+        try:
+            data, _content_type = comfyui_client.fetch_view(
+                comfyui_url, first["filename"], type=first.get("type", "output"),
+                subfolder=first.get("subfolder", ""))
+        except comfyui_client.ComfyError as exc:
+            if not poll_once:
+                raise
+            results.append({"prompt_id": prompt_id, "label": label, "ok": False,
+                            "status": "check_failed", "detail": exc.detail})
+            continue
         # 产物命名：**有明确标签（图号/套装名）时直接用标签做文件名** —— `0218.jpg` → `0218.png`。
         # 用户口径是「产物名＝图号」，逐图号审核时光看文件名就能对回原图；同一图号重绘＝
         # 覆盖同名文件（幂等，旧图不保留）。同**一次**采集内标签撞车才加 `-2/-3` 尾号，
@@ -378,13 +543,8 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
         # 图片消息内容 = 套装名称 + 完整提示词（优先 prompts 参数，其次 submit_result
         # 里该变体实际使用的 prompt，最后回退套装名）。
         _prompt_text = str(prompts[slot] if prompts and slot < len(prompts) else "")
-        if not _prompt_text and submit_result:
-            # submit_batch 整包形态：prompt 在 results[i]（顶层只有 submitted/failed），
-            # 直接 [submit_result][index].get("prompt") 会取到整包/空 dict → 提示词丢失，
-            # 消息只剩套装名（2026-09-04 阮秋白 14 套画像实锤）。先摊平成逐条结果再按变体原序取。
-            _items = _ordered_submit_items(submit_result)
-            _item = _items[slot] if slot < len(_items) and isinstance(_items[slot], dict) else {}
-            _prompt_text = str(_item.get("prompt") or "")
+        if not _prompt_text:
+            _prompt_text = prompt_by_id.get(prompt_id, "")
         if not _prompt_text:
             _prompt_text = str(label)
         _message_text = f"{label}\n\n{_prompt_text}" if _prompt_text != label else label
@@ -414,16 +574,31 @@ def collect_comfy_outputs(prompt_ids: list[str] | None = None, comfyui_url: str 
     return {"collected": sum(1 for r in results if r.get("ok")), "results": results}
 
 
+def _template_name_key(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).casefold().strip()
+
+
 def resolve_template_id(template_id: str) -> str:
-    """template_id 查不到时按名称包含匹配归一（容忍「模板」后缀等修饰）。"""
+    """接受内部 ID 或唯一名称；多匹配不擅自选择。"""
     from app.services import template_store
+    if not template_id.strip():
+        raise ValueError("请提供已登记的模板名称")
     if template_store.get_template(template_id) is not None:
         return template_id
-    cleaned = template_id.replace("模板", "").strip()
-    for t in template_store.list_templates():
-        if (t["id"] == template_id or t["id"].startswith(template_id)
-                or t.get("name") == cleaned or cleaned in t.get("name", "")):
-            return t["id"]
+    cleaned = _template_name_key(template_id).removesuffix("模板").strip()
+    templates = template_store.list_templates()
+    exact = [t for t in templates if t["id"] == template_id]
+    if exact:
+        return exact[0]["id"]
+    exact = [t for t in templates if _template_name_key(str(t.get("name", ""))) == cleaned]
+    matches = exact or [t for t in templates if cleaned and (
+        str(t["id"]).startswith(template_id) or cleaned in _template_name_key(str(t.get("name", ""))))]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    if matches:
+        raise ValueError("有多个匹配模板，请按名称选择：" + "、".join(str(t.get("name", "")) for t in matches[:6]))
+    if any(c in template_id for c in ("/", "\\", ":")):
+        raise ValueError("未找到对应的已登记模板，请提供模板名称")
     return template_id
 
 

@@ -28,13 +28,14 @@ import logging
 import os
 import sqlite3
 import threading
+from pathlib import Path
 import time
 import uuid
 from uuid import uuid4
 from typing import Any
 
 from app.db import get_connection
-from app.services import capability_registry, capability_sandbox, plan_validator, task_progress_store
+from app.services import capability_registry, capability_sandbox, plan_validator, recipe_match, task_progress_store
 from app.services.structured_contracts import GenerationPlan, PlanBudgets, PlanStep
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 _WAKE = threading.Condition()
 _WORKER: threading.Thread | None = None
 _CONTROLLERS: dict[str, threading.Event] = {}
+_CONTROLLER_LOCK = threading.Lock()
 _WORKER_ID = f"{os.getpid()}:{uuid4().hex}"
 
 LEASE_MS = 60_000
@@ -106,13 +108,65 @@ def canonical_hash(plan: GenerationPlan) -> str:
 def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
                 configured_models: set[str] | frozenset[str] = frozenset()) -> dict:
     """校验 → 幂等去重 → 落库排队。返回 {task_id, deduped, duplicate_of?}。"""
+    return _submit_task(plan, output_dir=output_dir, repo_id=repo_id, configured_models=configured_models)
+
+
+def _numbered_step(plan: GenerationPlan) -> PlanStep | None:
+    return next((step for step in plan.steps if step.operation == "workflow.submit_batch" and any(
+        step.params.get(key) for key in capability_registry.read_path_params(step.operation))), None)
+
+
+def _repaint_hash(params: dict) -> str:
+    from app.services.fabric_loop import action_fingerprint
+
+    return action_fingerprint("workflow.submit_batch", params)
+
+
+def _repaint_paths(params: dict, output_dir: str) -> list[str]:
+    return list(dict.fromkeys([output_dir, params["source_dir"], params["prompt_path"]]))
+
+
+def enqueue_approved_repaint(params: dict, *, action_hash: str, output_dir: str,
+                             repo_id: str) -> dict:
+    """只供会话的一次性审批入口；后台收集步骤固定，不取模型参数。"""
+    if not action_hash or _repaint_hash(params) != action_hash:
+        raise ValueError("重绘审批参数已变化，请重新申请批准")
+    from app.services.url_guard import validate_comfyui_url
+
+    if (not params.get("source_dir") or not params.get("prompt_path") or params.get("variants") != []
+            or not output_dir or set(params) - {"template_id", "source_dir", "prompt_path", "variants", "url", "client_id"}):
+        raise ValueError("重绘审批必须限定模板、素材根、提示词文件和 ComfyUI 主机")
+    if any(not (p := Path(str(params[k]))).is_absolute() or str(p.resolve()) != str(p)
+           for k in ("source_dir", "prompt_path")):
+        raise ValueError("重绘路径已变化，请重新申请批准")
+    validate_comfyui_url(str(params.get("url") or ""))
+    from app.services import template_store
+
+    if template_store.get_template(str(params.get("template_id") or "")) is None:
+        raise ValueError("获批的模板已不存在，请重新选择")
+    plan = GenerationPlan(
+        intent="编号素材批量重绘", repo_id=repo_id,
+        approval_required=["workflow.submit_batch"],
+        steps=[PlanStep(id="submit", operation="workflow.submit_batch", params=dict(params)),
+               PlanStep(id="collect", operation="media.collect_comfy_outputs",
+                        params={"comfyui_url": params["url"]}, inputs_from=["submit.submit_result"])],
+    )
+    return _submit_task(plan, output_dir=output_dir, repo_id=repo_id,
+                        configured_models={"image"}, repaint_hash=action_hash)
+
+
+def _submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str,
+                 configured_models: set[str] | frozenset[str], repaint_hash: str = "") -> dict:
     # 运行环境归一与编译器同款：collect 落盘目标由环境决定（堵 reversible 绕过路径域）
     from app.services.capability_handlers import resolve_template_id
+    repaint = _numbered_step(plan)
+    if repaint is not None and not repaint_hash:
+        raise ValueError("目录驱动重绘请用智能编造交互审批，不通过机械计划重放目录读取")
     submit_ids = []
     for st in plan.steps:
         if st.operation.startswith("workflow.submit"):
             tid_param = str(st.params.get("template_id") or "")
-            if tid_param:
+            if tid_param and st is not repaint:
                 st.params["template_id"] = resolve_template_id(tid_param)
             submit_ids.append(st.id)
     for step in plan.steps:
@@ -125,8 +179,6 @@ def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
             step.params, step.operation,
             output_dir=output_dir, repo_id=repo_id or plan.repo_id, force=True)
         if step.operation == "plan.instantiate_recipe":
-            # 配方重放的落盘域同样由环境决定（handler 内还会对配置真源做等值校验）
-            step.params["output_dir"] = output_dir
             if step.inputs_from:
                 # 编译器可能把 collect 写成链接到 submit 步骤本身（如 ["s3"]）；
                 # 执行器语义里 collect 需要 submit_result/prompt_ids，这里归一为虚拟键
@@ -140,32 +192,43 @@ def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
                 step.inputs_from = [f"{sid}.submit_result" for sid in submit_ids]
     errors = plan_validator.validate(
         plan, capabilities=capability_registry.runtime_capabilities(),
-        configured_models=configured_models, allowed_prefix=output_dir)
+        configured_models=configured_models, allowed_prefix=output_dir,
+        approved_numbered_repaint=bool(repaint_hash))
     if errors:
         raise ValueError("计划未通过校验：\n- " + "\n- ".join(errors))
     content_hash = canonical_hash(plan)
     with get_connection() as connection:
         connection.execute("begin immediate")
+        dedup = (*_DEDUP_BLOCKING, "partial", "error", "cancelled") if repaint_hash else _DEDUP_BLOCKING
         row = connection.execute(
             f"select id from plan_tasks where content_hash=? and status in "
-            f"({','.join('?' for _ in _DEDUP_BLOCKING)}) order by created_at desc limit 1",
-            (content_hash, *_DEDUP_BLOCKING),
+            f"({','.join('?' for _ in dedup)}) order by created_at desc limit 1",
+            (content_hash, *dedup),
         ).fetchone()
         if row is not None:
             return {"task_id": str(row["id"]), "deduped": True}
         task_id = uuid.uuid4().hex
         now = _now()
+        lease_id = ""
+        if repaint is not None:
+            if _repaint_hash(repaint.params) != repaint_hash:
+                raise ValueError("重绘模板已变化，请重新申请批准")
+            lease = capability_sandbox.grant(subject=task_id, capabilities=[], ttl_seconds=86400)
+            lease_id = lease["id"]
+            for path in _repaint_paths(repaint.params, output_dir):
+                capability_sandbox.grant_operation(lease_id, repaint.operation, path=path, action_hash=repaint_hash)
         # 一个用户任务 = 一个后台活动：新计划提交时，自动取消同一作品旧的
         # queued/awaiting_approval 任务（重试/重新生成的旧版本让位，不堆积）。
-        connection.execute(
-            "update plan_tasks set status='cancelled', updated_at=? "
-            "where output_dir=? and repo_id=? and status in ('queued','awaiting_approval')",
-            (now, output_dir, repo_id or plan.repo_id))
+        if not repaint_hash:
+            connection.execute(
+                "update plan_tasks set status='cancelled', updated_at=? "
+                "where output_dir=? and repo_id=? and status in ('queued','awaiting_approval')",
+                (now, output_dir, repo_id or plan.repo_id))
         connection.execute(
             "insert into plan_tasks (id, repo_id, output_dir, intent, plan_json, content_hash,"
-            " status, created_at, updated_at) values (?,?,?,?,?,?,?,?,?)",
+             " status, created_at, updated_at, lease_id) values (?,?,?,?,?,?,?,?,?,?)",
             (task_id, repo_id or plan.repo_id, output_dir, plan.intent,
-             plan.model_dump_json(), content_hash, "queued", now, now))
+             plan.model_dump_json(), content_hash, "queued", now, now, lease_id))
         for seq, step in enumerate(plan.steps):
             connection.execute(
                 "insert into plan_task_steps (task_id, seq, step_id, operation, params_json,"
@@ -174,7 +237,7 @@ def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
                  json.dumps(step.params, ensure_ascii=False),
                  json.dumps(step.inputs_from, ensure_ascii=False), now))
         connection.commit()
-    if _agent_access_mode() == capability_sandbox.ACCESS_FULL:
+    if not repaint_hash and _agent_access_mode() == capability_sandbox.ACCESS_FULL:
         try:
             lease = capability_sandbox.grant(
                 subject=task_id, capabilities=[{"operation": "*", "path": ""}],
@@ -192,6 +255,8 @@ def submit_task(plan: GenerationPlan, *, output_dir: str, repo_id: str = "",
         with get_connection() as connection:
             connection.execute("update plan_tasks set lease_id=?, updated_at=? where id=?",
                                (lease["id"], _now(), task_id))
+    if repaint_hash:
+        _publish_progress(task_id, "queued")
     _wake()
     return {"task_id": task_id, "deduped": False}
 
@@ -271,6 +336,8 @@ def _dump_task(row, steps) -> dict:
             variants = s["params"].get("variants")
             if isinstance(variants, list):
                 images_total += len(variants)
+                if not variants and s["params"].get("source_dir"):
+                    images_total += int(s["outputs"].get("submitted") or 0)
         elif s["operation"] == "workflow.submit_template":
             images_total += 1
     images_done = 0
@@ -311,6 +378,8 @@ def approve_task(task_id: str, *, approved_by: str = "user") -> dict:
     if task["status"] in TASK_TERMINAL:
         raise ValueError("任务已终态，无需批准")
     plan = GenerationPlan.model_validate(json.loads(_plan_json(task_id)))
+    if _numbered_step(plan) is not None:
+        raise ValueError("编号重绘只接受会话中绑定具体批次的一次性批准")
     seen: set[tuple[str, str]] = set()
     capabilities: list[dict[str, str]] = []
     for step in plan.steps:
@@ -360,16 +429,63 @@ def retry_step(task_id: str, step_id: str) -> bool:
     return ok
 
 
+_COMFY_SUBMISSION_OPS = {"workflow.submit_batch", "workflow.submit_template"}
+_CANCEL_UNCONFIRMED = "已停止计划；未能确认 ComfyUI 已撤回，请重试取消"
+
+
+def _comfy_plan_client_id(task_id: str, step_id: str) -> str:
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"demiurge:plan:{task_id}:{step_id}").hex
+
+
+def _cancel_comfy_work(task: dict, *, include_inflight: bool) -> bool:
+    from app.services import comfyui_client
+
+    targets: dict[str, tuple[set[str], set[str]]] = {}
+    for step in task["steps"]:
+        if step["operation"] not in _COMFY_SUBMISSION_OPS:
+            continue
+        url = str(step["outputs"].get("_submission_url") or step["params"].get("url") or "")
+        output = step["outputs"]
+        rows = output.get("results") or [output]
+        receipts = {str(row["prompt_id"]) for row in rows
+                    if isinstance(row, dict) and row.get("prompt_id")}
+        if not receipts and not include_inflight:
+            continue
+        if not url:
+            if receipts:
+                targets.setdefault("", (set(), set()))[0].update(receipts)
+            continue
+        prompt_ids, client_ids = targets.setdefault(url, (set(), set()))
+        prompt_ids.update(receipts)
+        if include_inflight:
+            client_ids.add(_comfy_plan_client_id(task["id"], step["step_id"]))
+    results = [bool(url) and comfyui_client.cancel_plan_prompts(url, prompt_ids=ids, client_ids=clients)
+               for url, (ids, clients) in targets.items()]
+    return all(results)
+
+
 def cancel_task(task_id: str) -> bool:
-    cancel = _CONTROLLERS.get(task_id)
-    if cancel is not None:
-        cancel.set()
+    task = get_task(task_id)
+    if task is None or task["status"] == "done":
+        return False
     with get_connection() as connection:
-        changed = connection.execute(
-            "update plan_tasks set status='cancelled', updated_at=? where id=? and status in "
-            "('queued','awaiting_approval','blocked')", (_now(), task_id)).rowcount
+        connection.execute("update plan_tasks set status='cancelled', error=?, updated_at=? "
+                           "where id=? and status!='done'", (_CANCEL_UNCONFIRMED, _now(), task_id))
+    with _CONTROLLER_LOCK:
+        cancel = _CONTROLLERS.get(task_id)
+        if cancel is not None:
+            cancel.set()
+    latest = get_task(task_id)
+    if latest is None or latest["status"] != "cancelled":
+        return False
+    ok = _cancel_comfy_work(latest, include_inflight=cancel is not None or task["status"] in ("running", "cancelled"))
+    if cancel is None:
+        _set_task(task_id, "cancelled", "" if ok else _CANCEL_UNCONFIRMED)
+    else:
+        if (current := get_task(task_id)) is not None:
+            _publish_progress(task_id, current["status"])
     _wake()
-    return changed == 1 or cancel is not None
+    return ok and cancel is None
 
 
 def save_recipe(task_id: str, *, name: str = "") -> dict:
@@ -471,18 +587,26 @@ def list_recipes() -> dict[str, dict]:
 
 def instantiate_recipe(recipe_id: str, *, output_dir: str, repo_id: str = "",
                        param_overrides: dict[str, dict] | None = None) -> dict:
-    """配方实例化：按步骤覆盖 params 后作为新计划重投（走同一校验+幂等闸门）。"""
+    """所有重放入口的提交边界；仅重放当前作品的机械步骤。"""
     recipe = _load_recipes().get(recipe_id)
     if recipe is None:
         raise LookupError("配方不存在")
     if str(recipe.get("status") or "saved") != "saved":
         raise ValueError("草稿配方需先保留（keep）才能重放")
+    if recipe_match.replay_safety(recipe) != "hard":
+        raise ValueError("该配方仅供骨架复用，不能整条重放。请按当前素材重新编排。")
+    if not output_dir.strip() or not (repo_id := repo_id.strip()):
+        raise ValueError("重放需要明确的当前作品，不能沿用配方原作品。")
     plan = GenerationPlan.model_validate(recipe["plan"])
-    overrides = param_overrides or {}
+    overrides = {} if param_overrides is None else param_overrides
+    if not isinstance(overrides, dict) or overrides.keys() - {step.id for step in plan.steps}:
+        raise ValueError("重放覆盖参数引用了无效步骤。")
     for step in plan.steps:
-        patch = overrides.get(step.id)
-        if isinstance(patch, dict):
-            step.params.update(patch)
+        patch = overrides.get(step.id, {})
+        if not isinstance(patch, dict) or not recipe_match.valid_replay_options(step.operation, patch):
+            raise ValueError(f"步骤 {step.id} 的覆盖仅支持已登记的机械选项，不能传入素材或作品参数。")
+        step.params.update(patch)
+    plan.repo_id = repo_id
     plan.intent = f"[配方:{recipe['name']}] {plan.intent}"[:200]
     return submit_task(plan, output_dir=output_dir, repo_id=repo_id)
 
@@ -583,7 +707,8 @@ def _worker_loop() -> None:
             continue
         task_id = str(task["id"])
         cancel = threading.Event()
-        _CONTROLLERS[task_id] = cancel
+        with _CONTROLLER_LOCK:
+            _CONTROLLERS[task_id] = cancel
         heartbeat_stop = threading.Event()
         threading.Thread(target=_heartbeat_loop, args=(task_id, heartbeat_stop),
                          name=f"plan-heartbeat-{task_id[:8]}", daemon=True).start()
@@ -591,10 +716,17 @@ def _worker_loop() -> None:
             _run_task(task, cancel)
         except Exception as exc:  # noqa: BLE001 - worker 必须持久化失败并继续队列
             logger.exception("plan task %s crashed", task_id)
-            _set_task(task_id, "error", error=str(exc))
+            if not cancel.is_set():
+                _set_task(task_id, "error", error=str(exc))
         finally:
             heartbeat_stop.set()
-            _CONTROLLERS.pop(task_id, None)
+            with _CONTROLLER_LOCK:
+                needs_cleanup = cancel.is_set()
+                _CONTROLLERS.pop(task_id, None)
+            if needs_cleanup and (stopped := get_task(task_id)) is not None:
+                # 取消请求可能发生在 POST 尚未得到回执时。等 handler 返回后补撤一次。
+                ok = _cancel_comfy_work(stopped, include_inflight=True)
+                _set_task(task_id, "cancelled", "" if ok else _CANCEL_UNCONFIRMED)
 
 
 def _claim_next():
@@ -642,6 +774,10 @@ def _heartbeat_loop(task_id: str, stop: threading.Event) -> None:
 
 def _run_task(task, cancel: threading.Event) -> None:
     task_id = str(task["id"])
+    with get_connection() as connection:
+        row = connection.execute("select status from plan_tasks where id=?", (task_id,)).fetchone()
+    if row is None or row["status"] == "cancelled":
+        return
     output_dir = str(task["output_dir"])
     lease_id = str(task["lease_id"])
     plan = GenerationPlan.model_validate(json.loads(str(task["plan_json"])))
@@ -650,6 +786,7 @@ def _run_task(task, cancel: threading.Event) -> None:
             "select * from plan_task_steps where task_id=? order by seq asc",
             (task_id,)).fetchall()
     outputs: dict[str, dict] = {}
+    numbered_batch = _numbered_step(plan)
     # LoopDetection（P5）：同一任务内对同一文件的写次数超限即阻断，防「反复写同一文件」循环
     write_counts: dict[str, int] = {}
     # 配额计数：done 的 expensive 步 + 失败尝试（失败的 GPU 提交同样消耗配额）
@@ -670,11 +807,14 @@ def _run_task(task, cancel: threading.Event) -> None:
             continue  # 配额已在任务级初始汇总计入，循环不重复加
         operation = str(step["operation"])
         level = _step_level(operation)
+        stored_params = json.loads(step["params_json"] or "{}")
+        numbered_repaint = operation == "workflow.submit_batch" and any(
+            stored_params.get(key) for key in capability_registry.read_path_params(operation))
 
         # ── P3 审批闸门：写类步骤 + 越域 readonly 读取 ──
         out_domain_reads = (_out_domain_paths(step, output_dir)
                             if level == "readonly" else [])
-        if level in ("durable", "expensive"):
+        if level in ("durable", "expensive") and not numbered_repaint:
             try:
                 capability_sandbox.authorize(lease_id, operation, path=output_dir)
             except PermissionError as exc:
@@ -707,6 +847,24 @@ def _run_task(task, cancel: threading.Event) -> None:
         # 避免「计划能编译、执行时 TypeError」——实锤 character.embed_worldbook。
         params.update(_env_params_for_handler(
             operation, params, output_dir=output_dir, repo_id=str(task["repo_id"])))
+        if operation == "plan.instantiate_recipe":
+            # 旧排队计划和步骤引用也不能替换当前作品。
+            capability_registry.inject_env_params(
+                params, operation, output_dir=output_dir, repo_id=str(task["repo_id"]), force=True)
+        if operation == "workflow.submit_batch" and any(
+            params.get(key) for key in capability_registry.read_path_params(operation)
+        ):
+            try:
+                if not numbered_repaint or params != stored_params or not all(
+                    params.get(k) and str(Path(params[k]).resolve()) == params[k] for k in ("source_dir", "prompt_path")
+                ):
+                    raise PermissionError("重绘素材路径或参数已变化")
+                capability_sandbox.authorize_paths(
+                    lease_id, operation, paths=_repaint_paths(params, output_dir), action_hash=_repaint_hash(params),
+                    require_action_hash=True, subject=task_id)
+            except (OSError, ValueError) as exc:
+                _on_step_failure(task_id, step, f"此批重绘未执行：{exc}", ctx=ctx, rest=steps, seq=seq)
+                return
         if operation == "file.write_text":
             write_path = str(params.get("path") or "")
             write_counts[write_path] = write_counts.get(write_path, 0) + 1
@@ -720,11 +878,32 @@ def _run_task(task, cancel: threading.Event) -> None:
                 return
         _trace(ctx, "plan.step_started", task_id=task_id, step=step["step_id"], operation=operation)
         try:
-            result = _dispatch(operation, params)
+            if numbered_repaint:
+                from app.services import template_store
+
+                if template_store.get_template(params["template_id"]) is None:
+                    raise ValueError("获批模板已不存在，不能改用其他模板")
+            if operation in _COMFY_SUBMISSION_OPS:
+                params["client_id"] = _comfy_plan_client_id(task_id, str(step["step_id"]))
+                if params.get("url"):
+                    with get_connection() as connection:
+                        connection.execute("update plan_task_steps set outputs_json=? where task_id=? and seq=?",
+                                           (json.dumps({"_submission_url": params["url"]}), task_id, seq))
+            if cancel.is_set():
+                return
+            result = _dispatch(operation, params, cancel_event=cancel)
+            if (operation == "workflow.submit_batch" and isinstance(result, dict)
+                    and "submitted" in result and not result["submitted"] and not cancel.is_set()):
+                reasons = [str(row.get("detail", "")) for row in result.get("results", [])[:3]]
+                raise RuntimeError("批量任务未入队：" + "；".join(reasons))
         except Exception as exc:  # noqa: BLE001 - 单步失败隔离
+            if cancel.is_set():
+                return
             _on_step_failure(task_id, step, str(exc), ctx=ctx, rest=steps, seq=seq)
             return
         outputs[str(step["step_id"])] = result if isinstance(result, dict) else {"result": result}
+        if operation in _COMFY_SUBMISSION_OPS and params.get("url"):
+            outputs[str(step["step_id"])] = {**outputs[str(step["step_id"])], "_submission_url": params["url"]}
         if level == "expensive":
             gpu_done += 1
         with get_connection() as connection:
@@ -734,6 +913,22 @@ def _run_task(task, cancel: threading.Event) -> None:
                 (json.dumps(outputs[str(step["step_id"])], ensure_ascii=False, default=str),
                  _now(), task_id, seq))
         _trace(ctx, "plan.step_done", task_id=task_id, step=step["step_id"], operation=operation)
+        if numbered_repaint:
+            _publish_progress(task_id, "running")
+        if cancel.is_set():
+            _finalize(task_id, steps, seq + 1, cancelled=True)
+            return
+
+    if numbered_batch is not None and "collect" in outputs:
+        submitted = outputs.get(numbered_batch.id, {})
+        collected = outputs["collect"]
+        queued = int(submitted.get("submitted") or 0)
+        complete = int(collected.get("collected") or 0)
+        if submitted.get("failed") or complete != queued:
+            _set_task(task_id, "partial", (
+                f"已入队 {queued} 组，已回填 {complete} 组，"
+                f"跳过或未入队 {submitted.get('failed', 0)} 组。详见逐项记录。"))
+            return
 
     _finalize(task_id, steps, len(steps))
 
@@ -806,7 +1001,7 @@ def _resolve_params(step, outputs: dict[str, dict]) -> dict:
     return params
 
 
-def _dispatch(operation: str, params: dict) -> Any:
+def _dispatch(operation: str, params: dict, *, cancel_event: threading.Event | None = None) -> Any:
     cap = capability_registry.get(operation)
     if cap is None or not cap.handler:
         raise RuntimeError(f"能力 {operation} 未注册 handler（执行面拒绝未知动作）")
@@ -817,6 +1012,8 @@ def _dispatch(operation: str, params: dict) -> Any:
     if "client_id" in accepted and not kwargs.get("client_id"):
         # ComfyUI /prompt 要求合法 UUID 的 client_id；聊天链路由前端提供，执行器自行生成
         kwargs["client_id"] = uuid.uuid4().hex
+    if cancel_event is not None and operation in _COMFY_SUBMISSION_OPS | {"media.collect_comfy_outputs"}:
+        kwargs["cancel_event"] = cancel_event
     return func(**kwargs)
 
 
@@ -856,7 +1053,7 @@ def _block_step(task_id: str, step, error: str, *, task_status: str, reason: str
                 "where task_id=? and seq=?",
                 (attempts, f"[{reason}] {error}", _now(), task_id, int(step["seq"])))
         connection.execute(
-            "update plan_tasks set status=?, error=?, updated_at=? where id=?",
+            "update plan_tasks set status=?, error=?, updated_at=? where id=? and status!='cancelled'",
             (task_status, f"[{reason}] {error}", _now(), task_id))
     _trace(ctx, "plan.step_blocked", task_id=task_id, step=step["step_id"],
            operation=step["operation"], reason=reason, error=error)
@@ -890,18 +1087,18 @@ def _finalize(task_id: str, steps, upto_seq: int, *, cancelled: bool = False) ->
         current = connection.execute("select status from plan_tasks where id=?", (task_id,)).fetchone()
         # blocked/awaiting_approval 是给用户的明确信号，终态归一不得覆盖它们
         current_status = str(current["status"]) if current else ""
-        if current_status not in ("blocked", "awaiting_approval"):
+        if current_status not in ("blocked", "awaiting_approval", "cancelled"):
             if status in ("done", "cancelled"):
                 # 2026-09-09 实锤：重试成功后 status=done 但 error 仍留着旧的
                 # needs_approval（前端显示「完成却报错」）。终态成功/取消必须清空 error；
                 # partial 保留（最后失败原因是有效诊断）。
                 connection.execute(
                     "update plan_tasks set status=?, error='', worker_id='', lease_expires_at=0, "
-                    "updated_at=? where id=?", (status, _now(), task_id))
+                    "updated_at=? where id=? and status!='cancelled'", (status, _now(), task_id))
             else:
                 connection.execute(
                     "update plan_tasks set status=?, worker_id='', lease_expires_at=0, updated_at=? "
-                    "where id=?", (status, _now(), task_id))
+                    "where id=? and status!='cancelled'", (status, _now(), task_id))
         else:
             status = current_status
     _trace({"thread_id": f"plan-{task_id[:8]}", "repo_id": ""}, "plan.terminal",
@@ -914,8 +1111,10 @@ def _set_task(task_id: str, status: str, error: str = "") -> None:
     with get_connection() as connection:
         connection.execute(
             "update plan_tasks set status=?, error=?, worker_id='', lease_expires_at=0, "
-            "updated_at=? where id=?", (status, error, _now(), task_id))
-    _publish_progress(task_id, status)
+            "updated_at=? where id=? and (status!='cancelled' or ?='cancelled')",
+            (status, error, _now(), task_id, status))
+    if (task := get_task(task_id)) is not None:
+        _publish_progress(task_id, task["status"])
 
 
 def _publish_progress(task_id: str, status: str) -> None:

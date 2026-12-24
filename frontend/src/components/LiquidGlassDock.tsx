@@ -31,10 +31,20 @@ const MASCOT_X_KEY = "demiurge_liquid_glass_mascot_x";
 const MASCOT_Y_KEY = "demiurge_liquid_glass_mascot_y";
 // 静止时绳顶藏在视口上方 7px：只露角色本体，拖下来才看得见绳子。
 const MASCOT_REST_Y = -7;
+// 手机顶栏是两行（≈75px）。吉祥物若还吊在 -7，就正好压在「仓库」选择器上，把下拉框
+// 挡掉一半（2026-12-06 真机）。手机断点（≤720px，与 styles.css 同口径）改为吊在顶栏下缘。
+const MASCOT_MOBILE_MAX_WIDTH = 720;
+const MASCOT_MOBILE_REST_Y = 78;
 const MASCOT_PULL_THRESHOLD = 60;
 const MASCOT_RETURN_MS = 380;
 // jsdom / 首帧拿不到布局高度时的兜底（与 CSS 里 58px 的图片高度一致）。
 const MASCOT_FALLBACK_HEIGHT = 58;
+
+/** 吉祥物静止纵向位置：桌面吊在视口上缘，手机让开顶栏。 */
+function mascotRestY(): number {
+  if (typeof window === "undefined") return MASCOT_REST_Y;
+  return window.innerWidth <= MASCOT_MOBILE_MAX_WIDTH ? MASCOT_MOBILE_REST_Y : MASCOT_REST_Y;
+}
 
 // 迁移映射跨盘符/大小写比较：统一分隔符 + 小写（Windows 路径不区分大小写）
 function pathKey(path: string): string {
@@ -410,7 +420,7 @@ export function LiquidGlassDock({
       ? Math.min(95, Math.max(5, raw))
       : 50;
   });
-  const [mascotY, setMascotY] = useState(MASCOT_REST_Y);
+  const [mascotY, setMascotY] = useState<number>(() => mascotRestY());
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [storeInfo, setStoreInfo] = useState<WallpaperStoreInfo | null>(null);
@@ -437,7 +447,7 @@ export function LiquidGlassDock({
   useEffect(() => subscribeFloatingPanels("glass", () => setOpen(false)), []);
 
   useEffect(() => {
-    try { localStorage.setItem(MASCOT_Y_KEY, String(MASCOT_REST_Y)); } catch { /* 隐私模式忽略 */ }
+    try { localStorage.setItem(MASCOT_Y_KEY, String(mascotRestY())); } catch { /* 隐私模式忽略 */ }
   }, []);
 
   useEffect(() => () => {
@@ -495,7 +505,7 @@ export function LiquidGlassDock({
       setMascotX((x) => Math.min(95, Math.max(5, x)));
       setMascotY((y) => Math.min(
         window.innerHeight - MASCOT_FALLBACK_HEIGHT,
-        Math.max(MASCOT_REST_Y, y),
+        Math.max(mascotRestY(), y),
       ));
     };
     window.addEventListener("resize", onResize);
@@ -546,7 +556,7 @@ export function LiquidGlassDock({
         drag.startXPercent + (rawDx / window.innerWidth) * 100));
       const nextY = Math.min(
         window.innerHeight - drag.mascotHeight,
-        Math.max(MASCOT_REST_Y, drag.startMascotY + dy),
+        Math.max(mascotRestY(), drag.startMascotY + dy),
       );
       drag.mascotX = nextX;
       drag.mascotY = nextY;
@@ -569,7 +579,7 @@ export function LiquidGlassDock({
       persistMascotX(drag.mascotX);
       if (drag.down > 3) {
         setMascotReturning(true);
-        persistMascotY(MASCOT_REST_Y);
+        persistMascotY(mascotRestY());
         if (drag.down >= MASCOT_PULL_THRESHOLD) setOpen(true);
         if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
         returnTimerRef.current = setTimeout(() => {
@@ -1095,7 +1105,7 @@ export function LiquidGlassDock({
                         onClick={() => {
                           persistPos(52);
                           persistMascotX(50);
-                          persistMascotY(MASCOT_REST_Y);
+                          persistMascotY(mascotRestY());
                         }}
                       >
                         浮标归位（吉祥物回顶部中央）

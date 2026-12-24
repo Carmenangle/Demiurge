@@ -7,6 +7,8 @@ import {
   machineLabelOf,
   resolveComfyUrl,
   resolveComfyUrls,
+  resolveCreativeComfyMachine,
+  canChooseCreativeComfyMachine,
   sameComfyUrl,
 } from "./comfyMachines";
 import type { Settings } from "../stores/settings";
@@ -78,6 +80,27 @@ describe("resolveComfyUrl", () => {
 
   it("地址为空 ⇒ 回空串（调用方沿用既有 `|| \"\"` 语义）", () => {
     expect(resolveComfyUrl({ comfyuiUrl: "" } as Settings, "image")).toBe("");
+  });
+});
+
+describe("resolveCreativeComfyMachine", () => {
+  it("普通无剧情卡作品、画布和旧非剧情模式能选机，有剧情卡的剧情对话不能", () => {
+    expect(canChooseCreativeComfyMachine("story", false, false)).toBe(true);
+    expect(canChooseCreativeComfyMachine("story", true, true)).toBe(true);
+    expect(canChooseCreativeComfyMachine("code", true, false)).toBe(true);
+    expect(canChooseCreativeComfyMachine("story", true, false)).toBe(false);
+  });
+
+  it("非剧情模式按当前明选的机台执行，不读剧情模态设置", () => {
+    expect(resolveCreativeComfyMachine(twoMachines, "cloud").url).toBe("https://cloud.example.com:8188");
+    expect(resolveCreativeComfyMachine(twoMachines, "lan").id).toBe("lan");
+    expect(resolveCreativeComfyMachine(twoMachines).id).toBe(DEFAULT_MACHINE_ID);
+  });
+
+  it("剧情、默认选项、失效 id 回到默认地址，不修改设置", () => {
+    expect(resolveCreativeComfyMachine(twoMachines, "deleted").id).toBe(DEFAULT_MACHINE_ID);
+    expect(resolveCreativeComfyMachine(twoMachines, DEFAULT_MACHINE_ID).url).toBe(twoMachines.comfyuiUrl);
+    expect(twoMachines.comfyRoute).toEqual({ video: "cloud", image: "lan" });
   });
 });
 

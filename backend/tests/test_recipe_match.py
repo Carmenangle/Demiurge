@@ -3,6 +3,8 @@
 这一层的取向是**宁可漏问，不可多问**：误判「已有」只是少问一次（无害），
 误判「没有」则每一条同类请求都被打断一次。所以边界断言比命中断言更重要。
 """
+import pytest
+
 from app.services import recipe_match
 
 _TASK = ("帮我把世界书里所有角色条目、角色卡外貌与近期纪要整理合并成一个设定文档，"
@@ -66,15 +68,35 @@ def test_可固化意图只认交付与自建工具():
     assert recipe_match.is_solidifiable("") is False
 
 
-def test_长文本参数判为骨架复用():
-    """内容型配方不能硬重放：固化把 content 原样存下，重放只会再写一遍旧内容。"""
-    skeleton = {"plan": {"steps": [{"params": {"content": "x" * 300}}]}}
+@pytest.mark.parametrize(("op", "params"), [
+    ("doc.create_repo", {"content": "短正文"}),
+    ("character.upsert_repo", {"card": {"name": "下一集", "description": "x" * 300}}),
+    ("worldbook.upsert_repo", {"entries": [{"content": "小节"}]}),
+    ("character.migrate_mechanical", {"path": "old.json"}),
+    ("workflow.submit_batch", {"variants": [{"prompt": "猫"}]}),
+    ("media.collect_comfy_outputs", {"prompt_ids": ["old-id"]}),
+    ("plan.instantiate_recipe", {"recipe_id": "other"}),
+    ("unregistered.operation", {}),
+    ("worldbook.check_density", {"entries": [{"content": "小节"}]}),
+])
+def test_具体素材与未登记的能力只能复用骨架(op, params):
+    skeleton = {"plan": {"steps": [{"operation": op, "params": params}]}}
     assert recipe_match.replay_safety(skeleton) == "skeleton"
 
 
-def test_无长文本参数允许硬重放():
-    hard = {"plan": {"steps": [{"params": {"rel_path": "a.md", "template": "t1"}}]}}
+def test_只从当前作品取材的已登记机械步骤可重放():
+    hard = {"plan": {"steps": [
+        {"operation": "worldbook.check_density", "params": {"min_role_chars": 1800}},
+        {"operation": "character.embed_worldbook", "params": {"base": "旧地址"}},
+    ]}}
     assert recipe_match.replay_safety(hard) == "hard"
+    hard["plan"]["steps"][1]["inputs_from"] = ["s1.entries"]
+    assert recipe_match.replay_safety(hard) == "skeleton"
+
+
+@pytest.mark.parametrize("plan", [None, {}, {"steps": []}, {"steps": [None]}, {"steps": "broken"}])
+def test_空配方或坏配方不被当成可重放(plan):
+    assert recipe_match.replay_safety({"plan": plan}) == "skeleton"
 
 
 def test_指纹同文同值异文异值():

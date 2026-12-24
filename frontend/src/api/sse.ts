@@ -14,14 +14,17 @@ const STREAM_DROP_MESSAGE =
   "连接中断：与后端的流式连接已断开（网络波动或后端重启）。" +
   "本轮进度不丢，可在后台活动面板查看；重新发送即可继续。";
 
+export type SSEFailure = { kind: "http"; status: number } | { kind: "interrupted" };
+
 // 打开一条 SSE 流：POST body 到 path，逐事件回调 onEvent。
 // onEvent 返回 "stop" 可提前结束（如收到 error 后不再继续）。
 // onDone(err?) 在流正常结束、[DONE]、中止、或出错时调用一次。返回中止函数。
+// failure 让需要确认 [DONE] 的调用方识别提前 EOF，并保留 HTTP 错误类型。
 export function openSSE(
   path: string,
   body: unknown,
   onEvent: (obj: Record<string, unknown>) => void | "stop",
-  onDone: (err?: string) => void,
+  onDone: (err?: string, failure?: SSEFailure) => void,
 ): () => void {
   const ctrl = new AbortController();
   (async () => {
@@ -35,7 +38,7 @@ export function openSSE(
       if (!resp.ok || !resp.body) {
         let detail = `HTTP ${resp.status}`;
         try { detail = (await resp.json())?.detail || detail; } catch { /* ignore */ }
-        onDone(detail);
+        onDone(detail, { kind: "http", status: resp.status });
         return;
       }
       const reader = resp.body.getReader();
@@ -57,10 +60,10 @@ export function openSSE(
           if (onEvent(obj) === "stop") { onDone(); return; }
         }
       }
-      onDone();
+      onDone(undefined, { kind: "interrupted" });
     } catch (e) {
       if ((e as Error).name === "AbortError") onDone();
-      else onDone(STREAM_DROP_MESSAGE);
+      else onDone(STREAM_DROP_MESSAGE, { kind: "interrupted" });
     }
   })();
   return () => ctrl.abort();

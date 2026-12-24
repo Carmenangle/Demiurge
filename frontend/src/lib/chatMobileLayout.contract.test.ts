@@ -38,8 +38,8 @@ function blockOf(haystack: string, selector: string): string {
   throw new Error(`规则 ${selector} 的花括号没配对`);
 }
 
-const mobile = media720Blocks().find((b) => b.includes(".nci-body"));
-if (!mobile) throw new Error("窄屏段里找不到 .nci-body（对话页那段 @media 被搬走或改名了）");
+const mobile = media720Blocks().find((b) => b.includes(".nci-mobile-dialog"));
+if (!mobile) throw new Error("窄屏段里找不到 .nci-mobile-dialog");
 const MOBILE = mobile;
 
 describe("窄屏对话页版式合同（2026-10-26 用户报「对话设置把对话遮挡了」）", () => {
@@ -67,17 +67,15 @@ describe("窄屏对话页版式合同（2026-10-26 用户报「对话设置把�
     expect(blockOf(MOBILE, ".bot-content")).toContain("max-width: calc(100% - 42px)");
   });
 
-  it("「对话设置」浮层改视口锚定（桌面 420px + right:0 在 390px 上左边界 -208px 被裁）", () => {
-    const body = blockOf(MOBILE, ".nci-body");
-    expect(body).toContain("position: fixed");
-    expect(body).toContain("left: 12px");
-    // 面板必须让开自己的触发钮：盖住它既打不开也关不掉（实测 .nci-item 拦 pointer events）。
-    expect(body).toContain("margin-top: 36px");
+  it("手机诊断按视口限高，内容独立滚动", () => {
+    const dialog = blockOf(MOBILE, ".nci-mobile-dialog");
+    expect(dialog).toContain("position: fixed");
+    expect(dialog).toContain("100dvh");
+    expect(blockOf(MOBILE, ".nci-dialog-body")).toContain("overflow-y: auto");
   });
 
   it("窄屏收成「缩小到放得下」而不是横向滚动：绝对定位浮层会被滚动容器裁掉", () => {
-    // `.nci-body`／`.model-switch-menu` 是 position:absolute 的子层，
-    // 一旦给这两行加 overflow-x:auto/scroll，它们会被静默裁掉 → 手机上打不开也看不见。
+    // `.model-switch-menu` 等定位子层不能被栏位裁掉。
     for (const sel of [".chat-view-head", ".chat-actions"]) {
       const rule = blockOf(MOBILE, sel);
       expect(`${sel} 不能用横向滚动收一屏：${rule}`).not.toMatch(/overflow-x:\s*(auto|scroll)/);

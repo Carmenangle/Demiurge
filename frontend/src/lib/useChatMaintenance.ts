@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { clearCache as clearCacheApi, compactHistory, saveSnapshot } from "../api/ai";
 import type { ChatMessage } from "../types/chat";
 import {
@@ -43,6 +43,9 @@ export function useChatMaintenance({
   const chatKey = `laf_chat_${threadId}`;
   const [contextReminder, setContextReminder] = useState<{ bucket: number; tokens: number } | null>(null);
   const [compacting, setCompacting] = useState(false);
+  const clearingRef = useRef(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [clearCacheError, setClearCacheError] = useState("");
 
   useEffect(() => {
     const tokens = contextTokenEstimate(messages);
@@ -71,7 +74,7 @@ export function useChatMaintenance({
   };
 
   const compact = async (): Promise<boolean> => {
-    if (isBusy || compacting) return false;
+    if (isBusy || compacting || clearingRef.current) return false;
     const confirmed = await askConfirm(
       "压缩会总结本仓库从第一条到最后一条的完整会话，不受普通 Agent 最近 6+6 条读取范围限制。\n"
       + "旧消息将替换为一条“摘要文本 + 最后成果图”；资产库和知识库不会删除。确定压缩吗？",
@@ -98,23 +101,30 @@ export function useChatMaintenance({
   };
 
   const clearCache = async (): Promise<boolean> => {
-    if (isStreaming || compacting) return false;
-    const confirmed = await askConfirm(
-      "清除缓存会清空当前对话内容，并删除本仓库上传的参考图（reference 文件夹）。\n"
-      + "已生成的图片（资产库）和知识库内容都会保留，不受影响。确定清除吗？",
-    );
-    if (!confirmed) return false;
+    if (isStreaming || compacting || clearingRef.current) return false;
+    clearingRef.current = true;
+    setClearingCache(true);
+    setClearCacheError("");
     try {
-      await clearCacheApi(threadId, outputDir);
+      const result = await clearCacheApi(threadId, outputDir);
+      if (!result.ok) throw new Error("服务端未确认缓存已清除。");
+      cancelPendingSnapshot();
       setMessages([]);
       resetContextReminder();
       try { storage.removeItem(chatKey); } catch { /* ignore */ }
       return true;
     } catch (error) {
-      pushError("清除缓存失败：" + (error as Error).message);
+      setClearCacheError((error instanceof Error ? error.message : String(error)) || "请求失败，请稍后重试。");
       return false;
+    } finally {
+      clearingRef.current = false;
+      setClearingCache(false);
     }
   };
 
-  return { compact, compacting, clearCache, contextReminder, dismissContextReminder };
+  return {
+    compact, compacting, clearCache, clearingCache, clearCacheError,
+    dismissClearCacheError: () => setClearCacheError(""),
+    contextReminder, dismissContextReminder,
+  };
 }

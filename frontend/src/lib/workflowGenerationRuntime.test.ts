@@ -153,7 +153,9 @@ describe("workflow generation runtime", () => {
 
     runtime.track({ promptId: "p1", comfyuiUrl: "http://comfy", mediaType: "video" });
 
-    expect(report).toHaveBeenCalledWith("p1", "work", 10, "video");
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      prompt_id: "p1", mediaType: "video", comfyuiUrl: "http://comfy", createdAt: 10,
+    }), "work");
   });
 
   it("用户显式取消后即使 ComfyUI 迟到完成也不归档", async () => {
@@ -1069,7 +1071,7 @@ describe("服务端在途登记（跨浏览器可见）", () => {
     const cleared: string[] = [];
     const runtime = new WorkflowGenerationRuntime("work", {
       storage: memoryStorage(), now: () => 1234,
-      reportPending: (promptId, threadId, createdAt) => reported.push([promptId, threadId, createdAt]),
+      reportPending: (entry, threadId) => reported.push([entry.prompt_id, threadId, entry.createdAt]),
       clearPending: (promptId) => cleared.push(promptId),
     });
 
@@ -1095,5 +1097,30 @@ describe("服务端在途登记（跨浏览器可见）", () => {
     runtime.start({ promptId: "p9", comfyuiUrl: "http://comfy" }, observer());
     await scheduled.shift()!();
     expect(cleared).toEqual(["p9"]);
+  });
+
+  it("空本机记录从相同会话接续原机台、节点和媒体槽", async () => {
+    const fetchPending = vi.fn(async () => ({ items: [
+      { prompt_id: "peer", thread_id: "work", created_at: 100,
+        kind: "video" as const, recovery: { comfyuiUrl: "http://remote-comfy",
+          outputNodeIds: ["9"], target: { messageId: "msg", slotId: "slot" } } },
+      { prompt_id: "other", thread_id: "other-work", created_at: 100,
+        recovery: { comfyuiUrl: "http://other-comfy" } },
+    ] }));
+    const fetchResult = vi.fn(async () => completed);
+    const runtime = new WorkflowGenerationRuntime("work", {
+      storage: memoryStorage(), fetchPending, fetchResult,
+    });
+    const [peer] = await runtime.recoverList();
+    expect(fetchPending).toHaveBeenCalledWith("work");
+    expect(runtime.list()).toEqual([peer]);
+    expect(peer).toMatchObject({ mediaType: "video", target: {
+      messageId: "msg", slotId: "slot", background: true,
+    } });
+    const watch = observer();
+    expect(await runtime.inspect(peer, "http://default-comfy", watch)).toBe("complete");
+    expect(fetchResult).toHaveBeenCalledWith("peer", "http://remote-comfy", ["9"]);
+    expect(watch.finalize).toHaveBeenCalledWith(completed, peer);
+    expect(await runtime.recoverList()).toEqual([]);
   });
 });

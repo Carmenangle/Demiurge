@@ -71,8 +71,10 @@ export function WorkflowTemplates({ settings }: { settings: Settings }) {
 
   return (
     <PageShell
-      title="工作流模板"
-      actions={
+      className={parsed ? "workflow-template-page is-editing" : "workflow-template-page"}
+      title={parsed ? "配置工作流模板" : "工作流模板"}
+      back={parsed ? () => setParsed(null) : undefined}
+      actions={!parsed && (
         <>
           <button className="btn" onClick={onSyncNodes} disabled={nodeSyncing}
             title="扫描 ComfyUI 已装节点建立知识库，供 AI 搭工作流检索">
@@ -88,16 +90,16 @@ export function WorkflowTemplates({ settings }: { settings: Settings }) {
             <FolderSearch size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
             扫描默认目录
           </button>
-          <label className="btn primary" style={{ cursor: "pointer" }}>
+          <label className="btn primary workflow-template-import" style={{ cursor: "pointer" }}>
             <FileUp size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />
             选择文件导入
             <input type="file" accept=".json" hidden onChange={onPickFile} />
           </label>
         </>
-      }
+      )}
     >
 
-      {!settings.workflowDir && (
+      {!parsed && !settings.workflowDir && (
         <p style={{ color: "var(--text-muted)" }}>
           未设置工作流默认读取路径。可在「设置 → 路径」中配置后扫描该目录，或直接「选择文件导入」。
         </p>
@@ -177,7 +179,6 @@ export function WorkflowTemplates({ settings }: { settings: Settings }) {
           template={editingTemplate}
           comfyUrl={settings.comfyuiUrl}
           chat={activeChatModel(settings)}
-          onBack={() => setParsed(null)}
           onSaved={onSaved}
         />
       )}
@@ -235,7 +236,6 @@ function NodeEditor({
   template,
   comfyUrl,
   chat,
-  onBack,
   onSaved,
 }: {
   fileName: string;
@@ -246,7 +246,6 @@ function NodeEditor({
   template: Template | null;
   comfyUrl: string;
   chat: { baseUrl: string; apiKey: string; modelName: string; proxyUrl?: string };
-  onBack: () => void;
   onSaved: () => void;
 }) {
   const [name, setName] = useState(template?.name || fileName.replace(/\.json$/i, ""));
@@ -531,9 +530,6 @@ function NodeEditor({
   return (
     <div style={{ marginTop: 16 }}>
       <div className="template-editor-summary">
-        <button className="back-btn" onClick={onBack}>
-          ← 返回列表
-        </button>
         <span style={{ color: "var(--text-muted)" }}>
           {fileName}　{nodes.length} 个节点，已选 {picked.length} 个节点
           {exposed.size > 0 ? `，已暴露 ${exposed.size} 个字段` : ""}。
@@ -741,14 +737,15 @@ function NodeEditor({
 
       {err && <p style={{ color: "#d23b3b" }}>{err}</p>}
 
-      {/* 右下角固定保存按钮，不随滚动移动；左移避开 AI 客服悬浮球 */}
-      <button
-        className="btn primary template-save-fab"
-        onClick={onSave}
-        disabled={saving || !name.trim()}
-      >
-        {saving ? "保存中…" : template ? "更新模板" : "保存模板"}
-      </button>
+      <div className="template-editor-footer">
+        <button
+          className="btn primary template-save-fab"
+          onClick={onSave}
+          disabled={saving || !name.trim()}
+        >
+          {saving ? "保存中…" : template ? "更新模板" : "保存模板"}
+        </button>
+      </div>
 
       {showDescribe && (
         <DescribeModal

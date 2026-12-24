@@ -2,9 +2,53 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
+from app.services import repo_meta
 from app.services.agent_contracts import ModelConfig, RunContext
-from app.services.output_lang import output_lang_from_payload
+from app.services.llm import normalize_base_url
+from app.services.output_lang import payload_output_language
+
+
+LOCAL_VIDEO_DIRECTOR = "_local_video_director_selection"
+
+
+def _endpoint(value: str) -> tuple[str, str, int, str] | None:
+    try:
+        u = urlsplit(normalize_base_url(value.strip()))
+        if u.scheme not in ("http", "https") or not u.hostname or u.username is not None or u.query or u.fragment:
+            return None
+        return u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80), u.path
+    except ValueError:
+        return None
+
+
+def _chat_config(payload: Mapping[str, Any]) -> ModelConfig:
+    base = str(payload.get("base_url") or "").strip()
+    key = str(payload.get("api_key") or "")
+    model = str(payload.get("model") or "").strip()
+    if (key.strip() or not model or not (endpoint := _endpoint(base))
+            or payload.get("chat_proxy_url") or payload.get("proxy")):
+        return ModelConfig(base, key, model)
+    settings = repo_meta.load_user_state().get("settings")
+    cards = settings.get("chatModels") if isinstance(settings, dict) else None
+    if isinstance(cards, list):
+        # 不以当前活跃卡取代请求卡，也不为同地址同模型的不同账号猜一把密钥。
+        matches = {
+            str(card.get("apiKey") or "").strip()
+            for card in cards if isinstance(card, dict)
+            and str(card.get("modelName") or "").strip() == model
+            and _endpoint(str(card.get("baseUrl") or "")) == endpoint
+        }
+        if len(matches) == 1:
+            key = next(iter(matches))
+    if not key.strip():
+        # 本地插件网关（FreePool 等）的自动建卡按设计把 apiKey 留空，
+        # 由核心在调用时代取网关口令（2026-12-16）。只认已声明的插件网关。
+        from app.plugin_gateway_keys import resolve_chat_gateway_key
+
+        key = resolve_chat_gateway_key(base) or key
+    return ModelConfig(base, key, model)
 
 
 def from_payload(payload: Mapping[str, Any]) -> RunContext:
@@ -28,17 +72,14 @@ def from_payload(payload: Mapping[str, Any]) -> RunContext:
         if str(name).strip()
     ]
     mask = payload.get("image_mask")
+    output_lang, language_fallback_reason = payload_output_language(payload)
 
     return RunContext(
         thread_id=thread_id,
         message=str(payload.get("message") or ""),
         images=list(payload.get("images") or []),
         image_mask=dict(mask) if isinstance(mask, Mapping) else None,
-        chat=ModelConfig(
-            str(payload.get("base_url") or ""),
-            str(payload.get("api_key") or ""),
-            str(payload.get("model") or ""),
-        ),
+        chat=_chat_config(payload),
         generation=ModelConfig(
             str(payload.get("gen_base_url") or ""),
             str(payload.get("gen_api_key") or ""),
@@ -142,7 +183,8 @@ def from_payload(payload: Mapping[str, Any]) -> RunContext:
         video_template_id=str(payload.get("video_template_id") or ""),
         video_duration_hint=max(0, int(payload.get("video_duration_hint") or 0)),
         # 生成输出语言（属主 output_lang.py）：wire 具体值优先，空/非法回退 user_state。
-        output_lang=output_lang_from_payload(dict(payload)),
+        output_lang=output_lang,
+        extras={"language_fallback_reason": language_fallback_reason},
         appearance_source=str(payload.get("appearance_source") or "worldbook"),
         illustration_viewpoint=str(payload.get("illustration_viewpoint") or ""),
         reference_form_override=str(payload.get("reference_form_override") or ""),

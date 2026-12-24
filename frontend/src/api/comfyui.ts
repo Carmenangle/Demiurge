@@ -165,20 +165,33 @@ export interface ComfyPendingItem {
   created_at: number;   // epoch 秒
   updated_at?: number;
   kind?: "image" | "video" | "audio";   // 媒体类型（旧记录可能缺失 ⇒ 按图片）
+  recovery?: ComfyPendingRecovery;
 }
 
-export function listComfyPending() {
+export interface ComfyPendingRecovery {
+  comfyuiUrl: string;
+  outputNodeIds?: string[];
+  target?: { messageId: string; slotId: string };
+  baseSlotRef?: { messageId: string; slotId: string };
+  prompt?: string;
+  runId?: string;
+  regeneration?: RegenerationSnapshot;
+}
+
+export function listComfyPending(threadId?: string) {
   // 轮询类接口必须带超时：后端挂起时否则 await 永不返回，面板轮询链会静默断掉。
-  return apiGet<{ items: ComfyPendingItem[] }>("/comfyui/pending", 8_000);
+  const query = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
+  return apiGet<{ items: ComfyPendingItem[] }>(`/comfyui/pending${query}`, 8_000);
 }
 
 export function registerComfyPending(
   promptId: string, threadId: string, createdAt: number,
   kind: "image" | "video" | "audio" = "image",
+  recovery?: ComfyPendingRecovery,
 ) {
   return apiPost<{ ok: boolean; item: ComfyPendingItem }>(
     "/comfyui/pending",
-    { prompt_id: promptId, thread_id: threadId, created_at: createdAt / 1000, kind },
+    { prompt_id: promptId, thread_id: threadId, created_at: createdAt / 1000, kind, recovery },
     8_000,
   );
 }
@@ -203,6 +216,7 @@ export interface FinalizeGenerationResponse {
   prompt_id: string;
   durable: boolean;
   complete: boolean;
+  already_finalized?: boolean;
   messages: FinalizedMessage[];
   images: { message_id: string; display_url: string; persisted: boolean; indexed: boolean; index_pending?: boolean; snapshotted: boolean; errors: string[] }[];
   target?: { message_id: string; slot_id: string; media_type: "image" | "video" | "audio"; url: string } | null;
@@ -338,10 +352,16 @@ export function submitGraph(workflow: unknown, url: string) {
   );
 }
 
-// 强行停止 ComfyUI 生图（人工打断工作流）：删排队项 + 中断执行。prompt_id 可空。
-export function interruptComfy(url: string, promptId = "") {
+// 强行停止 ComfyUI 生图（人工打断工作流）：删排队项 + 中断执行。
+// 必须带任务 ID：后端在 prompt_id 为空时会清空整个队列并中断当前执行（会误伤其他正在生成的任务），
+// 提交未确认阶段尤其禁止用无 ID 中断来「清理残留」（P6.1）。
+export function interruptComfy(url: string, promptId: string) {
+  const id = promptId.trim();
+  if (!id) {
+    return Promise.reject(new Error("中断 ComfyUI 必须提供任务 ID（禁止无任务 ID 清队列）"));
+  }
   return apiPost<{ ok: boolean; deleted: boolean; interrupted: boolean }>(
     "/comfyui/interrupt",
-    { url, prompt_id: promptId },
+    { url, prompt_id: id },
   );
 }

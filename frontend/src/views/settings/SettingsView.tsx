@@ -278,9 +278,26 @@ export function SettingsView({ settings, update, initialSection, onSectionChange
   };
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(settings);
+  const selectSection = (id: NavId) => {
+    setActive(id);
+    onSectionChange?.(id);
+  };
 
   return (
     <div className="settings-page">
+      <label className="settings-portrait-picker">
+        <span>{t("设置")}</span>
+        <select value={active} onChange={(event) => {
+          const id = event.currentTarget.value;
+          if (isNavId(id)) selectSection(id);
+        }}>
+          {NAV.map((g) => (
+            <optgroup label={t(g.group)} key={g.group}>
+              {g.items.map((it) => <option value={it.id} key={it.id}>{t(it.label)}</option>)}
+            </optgroup>
+          ))}
+        </select>
+      </label>
       <aside className="settings-nav">
         {NAV.map((g) => (
           <div className="settings-nav-group" key={g.group}>
@@ -289,7 +306,8 @@ export function SettingsView({ settings, update, initialSection, onSectionChange
               <button
                 key={it.id}
                 className={active === it.id ? "settings-nav-item active" : "settings-nav-item"}
-                onClick={() => { setActive(it.id); onSectionChange?.(it.id); }}
+                aria-current={active === it.id ? "page" : undefined}
+                onClick={() => selectSection(it.id)}
               >
                 <it.icon size={16} /> {t(it.label)}
               </button>

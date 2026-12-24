@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  moveComfyOutputToInput, submitGraph, submitWorkflow, uploadRemoteImageToInput,
+  interruptComfy, moveComfyOutputToInput, submitGraph, submitWorkflow, uploadRemoteImageToInput,
 } from "./comfyui";
 
 describe("moveComfyOutputToInput（V1.6/P5 首尾帧顺序链）", () => {
@@ -121,5 +121,32 @@ describe("ComfyUI 提交超时合同", () => {
     expect(err).toBeInstanceOf(Error);
     expect(err.message).toContain("超过 90 秒");
     expect(err.message).not.toContain("把需求拆小");
+  });
+});
+
+describe("interruptComfy 任务 ID 护栏（P6.1）", () => {
+  it.each(["", "   "])("空/空白任务 ID 拒绝发送中断请求（%j）", async (promptId) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(interruptComfy("http://comfy", promptId)).rejects.toThrow("必须提供任务 ID");
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("带任务 ID 时 POST /comfyui/interrupt 并透传 prompt_id", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true, json: async () => ({ ok: true, deleted: true, interrupted: true }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await interruptComfy("http://comfy", " pid-1 ");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain("/comfyui/interrupt");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ url: "http://comfy", prompt_id: "pid-1" });
+    vi.unstubAllGlobals();
   });
 });

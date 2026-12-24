@@ -1,11 +1,39 @@
 """llm 深模块：多消息通道 chat_messages 的 role 映射与空条目跳过。"""
 from __future__ import annotations
 
+import json
 import time
+
+import httpx
 
 import pytest
 
 from app.services import llm as _llm
+
+
+def test_ollama_structured_storyboard_uses_request_scoped_context(monkeypatch):
+    received = {}
+
+    def reply(request):
+        assert request.url.path == "/api/chat"
+        received.update(json.loads(request.content))
+        return httpx.Response(200, json={
+            "message": {"content": '{"anchors":[]}'}, "prompt_eval_count": 13, "eval_count": 7,
+        })
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(
+        transport=httpx.MockTransport(reply), **kwargs,
+    ))
+    schema = {"type": "object"}
+    usage = []
+    result = _llm.chat("http://localhost:11434/v1", "ollama", "model", "system", "user",
+                       response_format={"json_schema": {"schema": schema}}, ollama_context=8192,
+                       max_tokens=2000, on_usage=usage.append)
+    assert result == '{"anchors":[]}'
+    assert received["format"] == schema and received["think"] is False
+    assert received["options"]["num_ctx"] == 8192 and received["options"]["num_predict"] == 2000
+    assert usage[0]["total_tokens"] == 20
 
 
 class _FakeResp:
@@ -320,6 +348,25 @@ def test_is_client_rejected_4xx判死_瞬时仍可重试():
     assert not _llm.is_client_rejected(RuntimeError("connection error"))
 
 
+def test_freepool_session_header_is_scoped_to_direct_loopback(monkeypatch):
+    import langchain.chat_models
+
+    monkeypatch.setattr(langchain.chat_models, "init_chat_model", lambda model, **kw: kw)
+    token = _llm.freepool_session.set("a" * 64)
+    try:
+        build = _llm.build_model
+        assert build("http://127.0.0.1:18326", "test", "m")["default_headers"] == {
+            "X-FreePool-Session": "a" * 64,
+        }
+        assert "default_headers" not in build("https://example.com/v1", "test", "m")
+        assert "default_headers" not in build("http://127.0.0.1:8080/v1", "test", "m")
+        assert "default_headers" not in build("http://127.0.0.1:18326/v1", "test", "m",
+                                              proxy="http://127.0.0.1:8080")
+    finally:
+        _llm.freepool_session.reset(token)
+    assert "default_headers" not in _llm.build_model("http://127.0.0.1:18326/v1", "test", "m")
+
+
 def test_带代理失败时回退直连再试一次(monkeypatch):
     """2026-10-20 用户实锤「表格调用的模型不应该按照设置的机制来吗，既然能对话，表格理应能生成」：
 
@@ -572,3 +619,195 @@ def test_chat_messages_stream_未传取消探针不注入专属客户端(monkeyp
     assert out == "流式"
     assert created == []
     assert captured.get("http_client") is None
+
+
+# ── 2026-12-07：重试乘法收口 + 状态码化瞬时判定 + 流式逐次上报 ─────────────
+
+
+class _HttpLikeError(RuntimeError):
+    def __init__(self, status_code: int, text: str = ""):
+        super().__init__(text or f"Error code: {status_code}")
+        self.status_code = status_code
+
+
+def test_chat_messages_关掉SDK隐式重试(monkeypatch):
+    """SDK 默认 max_retries=2 会与本层重试相乘；两条构造（含去代理直连）都必须显式 0。"""
+    captured: list[dict] = []
+
+    class _FailThenOk:
+        def __init__(self, ok: bool):
+            self.ok = ok
+
+        def invoke(self, _payload):
+            if not self.ok:
+                raise RuntimeError("Connection error.")
+            return _FakeResp("ok")
+
+    def fake_build(*_a, **kw):
+        captured.append(kw)
+        return _FailThenOk(ok=not (kw.get("proxy") or ""))
+
+    monkeypatch.setattr(_llm, "build_model", fake_build)
+    out = _llm.chat_messages(
+        "http://x", "k", "m", [{"role": "user", "content": "hi"}],
+        proxy="http://127.0.0.1:53564", retries=1,
+    )
+    assert out == "ok"
+    assert len(captured) == 2  # 首次带代理失败 + 去代理直连成功
+    assert all(kw.get("sdk_retries") == 0 for kw in captured)
+
+
+def test_chat_messages_stream_也关掉SDK隐式重试(monkeypatch):
+    captured: dict = {}
+
+    def fake_build(*_a, **kw):
+        captured.update(kw)
+        return _FakeModel([])
+
+    monkeypatch.setattr(_llm, "build_model", fake_build)
+    _llm.chat_messages_stream(
+        "b", "k", "m", [{"role": "user", "content": "问"}], lambda _d: None,
+    )
+    assert captured.get("sdk_retries") == 0
+
+
+def test_瞬时判定按状态码():
+    """结构化优先：408/409/425/429 与 5xx 瞬时；其余 4xx 确定性。"""
+    for code in (408, 409, 425, 429, 500, 502, 503, 504):
+        assert _llm._is_transient(_HttpLikeError(code)), code
+    for code in (400, 401, 403, 404, 422):
+        assert not _llm._is_transient(_HttpLikeError(code)), code
+
+
+@pytest.mark.parametrize(("status", "pool_code"), [(502, "upstream_failed"), (429, "model_rate_limited")])
+def test_trae_4011_preserves_code_and_does_not_retry(monkeypatch, status, pool_code):
+    error = _HttpLikeError(status)
+    error.body = {"error": {
+        "type": "pool_error", "code": pool_code,
+        "message": "TRAE 上游错误（码 4011）：Your requests have exceeded the rate limit.",
+    }}
+    calls = []
+
+    class RateLimited:
+        def invoke(self, payload):
+            calls.append(payload)
+            raise error
+
+    monkeypatch.setattr(_llm, "build_model", lambda *args, **kwargs: RateLimited())
+    monkeypatch.setattr(_llm.time, "sleep", lambda *_: None)
+    with pytest.raises(RuntimeError, match="TRAE 拒绝本次对话（4011）") as raised:
+        _llm.chat_messages("b", "k", "m", [{"role": "user", "content": "问"}])
+    assert len(calls) == 1
+    assert _llm.pool_error_code(raised.value) == "model_rate_limited"
+
+
+def test_瞬时判定兼容httpx式响应与连接异常():
+    class _Resp:
+        status_code = 502
+
+    class _HttpxLike(RuntimeError):
+        response = _Resp()
+
+    assert _llm._is_transient(_HttpxLike("boom"))
+    assert _llm._is_transient(ConnectionError("refused"))
+    assert _llm._is_transient(RuntimeError("upstream_error"))
+    assert not _llm._is_transient(RuntimeError("boom"))
+
+
+class _FailStream:
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def stream(self, _payload):
+        raise self.error
+
+
+def test_chat_messages_stream_重试逐次上报_终错带摘要(monkeypatch, caplog):
+    """流式此前逐次失败完全不可见；现在 on_retry 收序号，终错带次数、细节进日志。"""
+    import logging
+    import time as _time
+
+    seen: list[int] = []
+    caplog.set_level(logging.WARNING, logger="uvicorn.error")
+    monkeypatch.setattr(_llm, "build_model", lambda *_a, **_k: _FailStream(
+        _HttpLikeError(503, "Error code: 503 - upstream")))
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+
+    with pytest.raises(_llm.StreamInterrupted) as excinfo:
+        _llm.chat_messages_stream(
+            "b", "k", "m", [{"role": "user", "content": "问"}], lambda _d: None,
+            retries=2, on_retry=lambda index, _e: seen.append(index),
+        )
+
+    assert seen == [1]  # 只有「确定还要重试」的那次上报
+    msg = str(excinfo.value)
+    assert "本层尝试 2 次" in msg
+    # 错误细节只进日志，不拼进异常文本（否则会污染 is_client_rejected 的文本兜底）
+    assert "#1" in caplog.text and "#2" in caplog.text
+    assert "#1" not in msg
+
+
+def test_stream终错摘要不污染4xx判死(monkeypatch):
+    """前一次 503、最终 400：异常文本不能带上 503 字面，否则 4xx 判死被翻成瞬时。"""
+    import time as _time
+
+    errors = iter([
+        _HttpLikeError(503, "Error code: 503 - upstream"),
+        _HttpLikeError(400, "Error code: 400 - bad request"),
+    ])
+
+    class _FailAlways:
+        def stream(self, _payload):
+            raise next(errors)
+
+    monkeypatch.setattr(_llm, "build_model", lambda *_a, **_k: _FailAlways())
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+
+    with pytest.raises(_llm.StreamInterrupted) as excinfo:
+        _llm.chat_messages_stream(
+            "b", "k", "m", [{"role": "user", "content": "问"}], lambda _d: None,
+            retries=2,
+        )
+
+    assert "503" not in str(excinfo.value)
+    assert _llm.is_client_rejected(excinfo.value)
+
+
+def test_chat_messages_stream_重试后成功不抛错(monkeypatch):
+    import time as _time
+
+    seen: list[int] = []
+    models = iter([
+        _FailStream(_HttpLikeError(503)),
+        _MetaModel([_MetaResp("成功")]),
+    ])
+    monkeypatch.setattr(_llm, "build_model", lambda *_a, **_k: next(models))
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+
+    out = _llm.chat_messages_stream(
+        "b", "k", "m", [{"role": "user", "content": "问"}], lambda _d: None,
+        retries=2, on_retry=lambda index, _e: seen.append(index),
+    )
+
+    assert out == "成功"
+    assert seen == [1]
+
+
+def test_空key的已声明本地插件网关在build_model代取口令(monkeypatch):
+    import langchain.chat_models
+
+    from app import plugin_runtime
+
+    seen: dict = {}
+    monkeypatch.setattr(langchain.chat_models, "init_chat_model",
+                        lambda model, **kw: seen.update(kw) or kw)
+    monkeypatch.setattr(plugin_runtime, "plugin_providers", lambda: [
+        {"id": "freepool", "plugin_id": "freepool", "base_url": "http://127.0.0.1:18326/v1"},
+    ])
+    monkeypatch.setattr(plugin_runtime, "gateway_api_key_for", lambda _base: "GW-KEY")
+    _llm.build_model("http://127.0.0.1:18326/v1", "", "m")
+    assert seen["api_key"] == "GW-KEY"
+    _llm.build_model("http://127.0.0.1:18326/v1", "my-key", "m")
+    assert seen["api_key"] == "my-key"
+    _llm.build_model("http://127.0.0.1:11434/v1", "", "m")
+    assert seen["api_key"] == "not-needed"

@@ -165,6 +165,7 @@ export function expandChatModelCards<T extends GroupableModel & {
     // 所以用户看到的 `dfmodel` 和前面所有修复都不冲突 —— 它压根没走到那段代码。
     if (catalog.length <= 1) {
       const only = catalog[0];
+      if (!only && !card.modelName) continue;
       const display = (only?.label || "").trim();
       out.push({
         ...card,

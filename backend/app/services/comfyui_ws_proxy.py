@@ -57,7 +57,10 @@ def _target_ws_url(comfy_url: str, client_id: str) -> str:
 
 async def relay(ws: WebSocket, *, url: str = "", client_id: str = "") -> None:
     """把一条客户端 WS 连接中继到 ComfyUI /ws；路由层保持零逻辑。"""
-    if not local_auth.verify_supplied(
+    from app.services.lan_pairing import paired
+
+    from_paired = paired(ws.scope)
+    if not from_paired and not local_auth.verify_supplied(
         ws.headers.get(local_auth.HEADER_NAME, "")
         or ws.cookies.get(local_auth.COOKIE_NAME, "")
     ):
@@ -68,14 +71,14 @@ async def relay(ws: WebSocket, *, url: str = "", client_id: str = "") -> None:
         client_host=client_host,
         origin=ws.headers.get("origin", ""),
         host_header=ws.headers.get("host", ""),
-        allow_remote=os.environ.get("LAF_ALLOW_REMOTE", "") == "1",
+        allow_remote=from_paired or os.environ.get("LAF_ALLOW_REMOTE", "") == "1",
     )
     if detail is not None:
         await ws.close(code=_CLOSE_FORBIDDEN_TARGET)
         return
-    if remote_gate.is_remote(client_host):
+    if from_paired or remote_gate.is_remote(client_host):
         detail = remote_gate.verdict(
-            _RELAY_PATH, None, token_enabled=bool(local_auth.env_token()))
+            _RELAY_PATH, None, token_enabled=from_paired or bool(local_auth.env_token()))
         if detail is not None:
             await ws.close(code=_CLOSE_FORBIDDEN_TARGET)
             return

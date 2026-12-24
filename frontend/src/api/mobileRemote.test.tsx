@@ -88,6 +88,8 @@ describe("DeviceSyncPanel · 联机同库区", () => {
     const html = renderToStaticMarkup(<DeviceSyncPanel />);
     expect(html).toContain("联机同库");
     expect(html).toContain("电脑地址");
+    expect(html).toContain("扫码连接");
+    expect(html).toContain("选二维码截图");
     expect(html).toContain("访问令牌");
     expect(html).toContain("start-lan.bat");
     expect(html).toContain("离线资源同步");

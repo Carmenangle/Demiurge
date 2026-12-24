@@ -12,6 +12,21 @@ K2_TAGS_LINE = (
 )
 
 
+def test_krea_environment_fallback_keeps_the_reveal_free_of_people():
+    scene = {"establish": True, "actors": [], "composition": "全景",
+             "image_facts": ["an iron-plank bridge inside a rocky cave", "water beneath the bridge"]}
+    prompt = profiles.deterministic_fallback("krea2", scene)
+    final, _ = profiles.complete_field_coverage("krea2", prompt, scene)
+    assert "iron-plank bridge inside a rocky cave" in final
+    assert "water beneath the bridge" in final
+    assert all(word not in final for word in ("adult", "hair", "anatomy"))
+
+
+def test_anima_frame_instruction_does_not_invent_a_medicine_crate():
+    scene = {"narrative": "她拉开木门。\n【本帧落点】不要把镜头搬到画面外；锚点：她拉开木门。"}
+    assert "wooden medicine crate" not in profiles.deterministic_fallback("anima_tags", scene)
+
+
 def _scene(rating="sfw"):
     return {
         "narrative": "高潮动作所在段落",
@@ -9915,3 +9930,139 @@ def test_T173_收口层遇到断裂替换必须回退原稿并留痕(monkeypatch
     assert out == prompt, "断裂替换必须回退到未替换原稿"
     assert ledger["__readability__"]["reverted"] is True
     assert ledger["__readability__"]["violations"]
+
+
+# ── P8 收口：角色卡中文外貌与当前服装必须进入字段账本并可机械补全 ─────────────
+
+def test_P8_角色卡外貌中文进账本并在漏写时补全():
+    scene = {
+        "viewpoint": "third_person", "actors": ["林夏"],
+        "subjects": [{"name": "林夏"}],
+        "appearance": "林夏：银灰色齐耳短发、琥珀色眼睛，左眼下方有一颗小痣，高挑纤细。",
+        "narrative": "她站在旧钟表铺里。",
+    }
+    ledger = profiles.prompt_field_ledger("masterpiece, 1girl, solo", scene)
+    expected = ledger["appearance"]["expected"]
+    for phrase in (
+        "silver-gray short hair", "amber eyes",
+        "a small mole below the left eye", "a tall slender figure",
+    ):
+        assert phrase in expected, expected
+
+    out, _ledger = profiles.complete_field_coverage(
+        "anima_tags", "masterpiece, 1girl, solo\nShe stands in the shop.", scene,
+    )
+    low = out.lower()
+    for phrase in (
+        "silver-gray short hair", "amber eyes",
+        "a small mole below the left eye", "a tall slender figure",
+    ):
+        assert phrase in low, (phrase, out)
+
+
+def test_P8_当前服装中文进账本并补全_不补卡默认服装():
+    scene = {
+        "appearance": "林夏：银灰色齐耳短发、琥珀色眼睛。",
+        "wardrobe": "",
+        "wardrobe_anchor": "林夏：深蓝色短外套、黑色长裤、棕色短靴",
+        "narrative": "她把袖口卷起。",
+        "subjects": [{"name": "林夏"}], "actors": ["林夏"],
+    }
+    expected = profiles.prompt_field_ledger(
+        "masterpiece, 1girl, solo", scene,
+    )["wardrobe"]["expected"]
+    for phrase in ("a dark blue short jacket", "black pants", "brown boots"):
+        assert phrase in expected, expected
+
+    out, _ledger = profiles.complete_field_coverage(
+        "anima_tags", "masterpiece, 1girl, solo\nShe stands in the shop.", scene,
+    )
+    low = out.lower()
+    for phrase in ("dark blue short jacket", "black pants", "brown boots"):
+        assert phrase in low, (phrase, out)
+
+    facts = profiles._concrete_scene_facts(scene)
+    assert "a dark blue short jacket" in facts
+    assert "black pants" in facts
+    assert "brown boots" in facts
+    fallback_head = profiles.deterministic_fallback("anima_tags", scene).splitlines()[0]
+    assert "dark blue short jacket" in fallback_head.lower()
+    assert "black pants" in fallback_head.lower()
+    assert "brown boots" in fallback_head.lower()
+
+
+def test_P8_世界书场景地点映射进账本并补全():
+    scene = {
+        "appearance": "林夏：银灰色齐耳短发、琥珀色眼睛。",
+        "wardrobe": "", "wardrobe_anchor": "林夏：深蓝色短外套、黑色长裤、棕色短靴",
+        "locale": "旧钟表铺", "narrative": "她站在柜台前。",
+        "subjects": [{"name": "林夏"}], "actors": ["林夏"],
+    }
+    ledger = profiles.prompt_field_ledger("masterpiece, 1girl, solo", scene)
+    assert "an old clock shop" in ledger["location"]["expected"]
+    out, _ = profiles.complete_field_coverage(
+        "anima_tags", "masterpiece, 1girl, solo\nShe stands in the shop.", scene,
+    )
+    assert "an old clock shop" in out.lower()
+    assert "an old clock shop" in profiles._concrete_scene_facts(scene)
+
+
+def test_P8_首镜重复两行清理且构图账本覆盖():
+    scene = {
+        "profile": "anima_tags",
+        "narrative": "林夏从柜台前迈步",
+        "appearance": "林夏：林夏，银灰色齐耳短发，琥珀色眼睛，高挑纤细，左眼下方有一颗小痣。",
+        "wardrobe": "深蓝色短外套、黑色长裤、棕色短靴",
+        "wardrobe_anchor": "林夏：深蓝色短外套、黑色长裤、棕色短靴",
+        "locale": "旧钟表铺", "actors": ["林夏"], "rating": "sfw",
+        "composition": "中景", "camera_position": "柜台侧后方",
+        "viewpoint": "third_person", "subject_genders": {"林夏": "女"},
+    }
+    tags = (
+        "silver-gray short hair, amber eyes, tall slender figure with a small mole below left eye, "
+        "wearing deep blue short blazer, black pants, brown boots, "
+        "medium shot from the counter's rear-left perspective, ambient lighting"
+    )
+    raw = (
+        "masterpiece, best quality, score_7, score_9, anime coloring, " + tags
+        + "\n" + tags + "."
+    )
+
+    prompt = profiles.normalize_inline("anima_tags", raw, scene)
+    tags_line, prose = prompt.splitlines()
+
+    assert "silver-gray short hair" in tags_line
+    assert "silver-gray short hair" not in prose
+    assert "wearing deep blue short blazer" not in prose
+    assert "medium shot from the counter's rear-left perspective" in tags_line
+    assert not profiles._errors("anima_tags", prompt, scene)
+    ledger = profiles.prompt_field_ledger(prompt, scene)
+    assert ledger["composition"]["required"] is True
+    assert ledger["composition"]["covered"] is True
+
+
+def test_P8_兜底不逐项复述身份服装也不产动作噪声():
+    scene = {
+        "profile": "anima_tags",
+        "narrative": "metal lamp switch\nyellow brass shade rotating half a circle",
+        "appearance": "林夏：林夏，银灰色齐耳短发，琥珀色眼睛，高挑纤细，左眼下方有一颗小痣。",
+        "wardrobe": "深蓝色短外套、黑色长裤、棕色短靴",
+        "wardrobe_anchor": "林夏：深蓝色短外套、黑色长裤、棕色短靴",
+        "locale": "旧钟表铺", "actors": ["林夏"], "rating": "sfw",
+        "composition": "中近景", "viewpoint": "third_person",
+        "image_facts": ["metal lamp switch", "yellow brass shade rotating half a circle"],
+    }
+
+    prompt = profiles.deterministic_fallback("anima_tags", scene)
+    tags_line, prose = prompt.splitlines()
+
+    assert "dark blue short jacket" in tags_line
+    assert "metal lamp switch" in tags_line
+    assert "yellow brass shade rotating half a circle" in tags_line
+    assert "dark blue short jacket" not in prose
+    assert "silver-gray short hair" not in prose
+    assert "is depicted with" not in prose
+    assert "In this instant" not in prompt
+    ledger = profiles.prompt_field_ledger(prompt, scene)
+    assert ledger["action"]["covered"] is True
+    assert ledger["composition"]["covered"] is True

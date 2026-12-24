@@ -8,7 +8,7 @@ import { chatBody, sseEmbed, type Chat, type Embed } from "./wire";
 import type { FileAttachmentMeta } from "./attachments";
 
 // 生成输出语言解析（follow→界面语言→zh）：编码层唯一口径，调用方传 genLang/uiLang 原值。
-function resolveOutputLangWire(genLang?: GenLang, uiLang?: UiLang): "" | "zh" | "en" | "ja" | "ko" {
+export function resolveOutputLangWire(genLang?: GenLang, uiLang?: UiLang): UiLang {
   const gen = normalizeGenLang(genLang);
   if (gen !== "follow") return gen;
   return normalizeUiLang(uiLang);
@@ -130,7 +130,33 @@ export interface AgentInvocation {
   reactionPrompt?: string;
 }
 
-export function agentInvocationBody(request: AgentInvocation): AgentInvocationWire {
+export interface ReadOnlyAgentInvocation {
+  readOnlyDelegate: true;
+  threadId: string;
+  agentId: string;
+  message: string;
+  chat: Chat;
+  outputLang?: GenLang;
+  uiLang?: UiLang;
+}
+
+export function agentInvocationBody(request: AgentInvocation | ReadOnlyAgentInvocation): AgentInvocationWire {
+  if ("readOnlyDelegate" in request) {
+    return {
+      thread_id: request.threadId,
+      agent_id: request.agentId,
+      message: request.message,
+      forced_route: "delegate",
+      workspace_mode: "story",
+      images: [],
+      history: [],
+      stream_output: true,
+      ...chatBody(request.chat),
+      chat_proxy_url: request.chat.proxyUrl || "",
+      provider_profile: request.chat.providerProfile || "openai_compatible",
+      output_lang: resolveOutputLangWire(request.outputLang, request.uiLang),
+    };
+  }
   return {
     thread_id: request.threadId,
     workspace_mode: workspaceModeForWire(request.workMode),

@@ -14,6 +14,7 @@ from pathlib import Path
 MAX_FILE_BYTES = 50 * 1024 * 1024
 FORBIDDEN_PREFIXES = (
     "backend/data/",
+    "crashdiag/",
     "userdata/",
     "docs/memory/",
     "docs/handoffs/",

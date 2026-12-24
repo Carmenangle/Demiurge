@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from app.services import capability_handlers, capability_registry, capability_sandbox, fabric_loop
+from app.services import capability_handlers, capability_registry, capability_sandbox, fabric_loop, template_store
 
 
 def _fake_chat(decisions):
@@ -98,12 +98,15 @@ def test_已在面内工具不重复解锁(monkeypatch):
 
 
 def test_解锁不等于免批(monkeypatch, tmp_path):
+    # 名称解析现在发生在审批前；固定模板目录，避免真实目录中多个名称都含旧占位符 "t"。
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", tmp_path / "templates")
+    template = template_store.save_template({"name": "回归专用模板"})
     _stub_load_doc(monkeypatch, {"content": "x", "skill": "s",
                                  "tools": ["workflow.submit_batch"]})
     chat = _fake_chat([
         {"tool": "knowledge.load_doc", "params": {"name": "s"}},
         {"tool": "workflow.submit_batch",
-         "params": {"template_id": "t", "variants": [{}], "url": "http://127.0.0.1:8188"}},
+         "params": {"template_id": template["id"], "variants": [{}], "url": "http://127.0.0.1:8188"}},
     ])
     outcome = fabric_loop.run_loop(
         intent="批量生图", configured_models={"chat", "image"},

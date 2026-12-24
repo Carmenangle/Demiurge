@@ -58,6 +58,10 @@ export interface IllustrationSceneSpec {
   composition?: string;
   /** 第 134 刀起后端逐镜下发的能力合同（text2img/img2img/inpaint/reference）；前端据此选模板 */
   image_mode?: "text2img" | "img2img" | "inpaint" | "reference";
+  /** 中段定格仅作为参考图，不绑定到工作流的首帧。 */
+  reference_frame_only?: boolean;
+  /** 场景图和角色状态图直接作为视频参考。 */
+  scene_linked?: boolean;
 }
 
 export interface AudioDialogueLine {

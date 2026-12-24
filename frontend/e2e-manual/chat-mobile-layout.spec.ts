@@ -56,20 +56,19 @@ test.describe("chat mobile layout @390x844", () => {
     );
     expect(overflowing).toEqual([]);
 
-    // ④ 「对话设置」浮层：完整落在视口内，且不盖住自己的触发钮（盖住就打不开也关不掉）
-    //    触发钮在 .head-tools 里，而 2026-10-27「对话页纵向空间回收」起 head-tools 默认
-    //    display:none（点「···」才展开）⇒ 不先开抽屉就是 0×0，click 直接超时。
+    // ④ 诊断用独立面板，关闭按钮留在视口内。
     await page.locator(".chat-view-head .head-tools-toggle").click();
     await page.waitForSelector(".chat-view-head .head-tools.open", { timeout: 5_000 });
     await page.locator(".chat-view-head .nci-toggle").click();
-    await page.waitForSelector(".nci-body", { state: "visible", timeout: 5_000 });
-    const nci = await box(".nci-body");
-    const toggle = await box(".chat-view-head .nci-toggle");
+    const dialog = page.getByRole("dialog", { name: "剧情一致性诊断" });
+    await expect(dialog).toBeVisible();
+    const nci = await dialog.boundingBox();
     expect(nci!.x).toBeGreaterThanOrEqual(0);
     expect(nci!.x + nci!.width).toBeLessThanOrEqual(VIEWPORT.width);
-    expect(nci!.y).toBeGreaterThanOrEqual(toggle!.y + toggle!.height);
+    expect(nci!.y).toBeGreaterThanOrEqual(0);
+    expect(nci!.y + nci!.height).toBeLessThanOrEqual(VIEWPORT.height);
     await page.screenshot({ path: "../_tmp/e2e-chat-mobile-layout/nci-open.png" }).catch(() => {});
-    await page.evaluate(() => document.querySelector<HTMLElement>(".chat-view-head .nci-toggle")?.click());
+    await dialog.getByRole("button", { name: "关闭" }).click();
 
     // ⑤ 输入卡里的模型切换浮层同样不得越界（它是 .chat-actions 内的绝对定位子层）
     await page.evaluate(() => document.querySelectorAll<HTMLElement>(".chat-actions .model-switch-btn")[1]?.click());

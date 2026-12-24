@@ -207,6 +207,7 @@ def answer_node(state: AgentState) -> dict:
             from app.services import chat_room as _chat_room
             _members = _chat_room.resolve_members(ctx, mode="chat")
             _speaker = _members[0] if _members else ""
+            system += _chat_room.interaction_context(ctx, _speaker)
             _reminder = _chat_room.media_action_reminder(ctx, _speaker, query=text)
             if _reminder:
                 system += "\n\n" + _reminder

@@ -201,6 +201,7 @@ ENV_INJECTED_OPS: dict[str, tuple[str, ...]] = {
     "workspace.export_to_library": ("base", "repo_id"),
     "media.collect_comfy_outputs": ("output_dir", "repo_id"),
     "project.run_shell": ("cwd",),
+    "plan.instantiate_recipe": ("output_dir", "repo_id"),
     "narrative.read_chronicle": ("base", "repo_id"),
     "web.search_materials": ("search_proxy",),
     "web.save_material": ("output_dir",),
@@ -269,6 +270,7 @@ def inject_env_params(params: dict, operation: str, *,
 # 型能力必须在这里显式登记，否则会被误判成越域写——登记表只有一份消费方，
 # 不写「写着陆」表是为了避免造出只被测试引用的装饰字段。
 READ_PATH_PARAMS: dict[str, tuple[str, ...]] = {
+    "workflow.submit_batch": ("source_dir", "prompt_path"),
     # 从外部导入一张 ST/通用卡：path 是源文件，落点由配置真源（角色卡源库）决定。
     "character.import_source": ("path",),
     # 机械转写：读外部 ST 卡/世界书，写落在环境注入的 base（作品域）。
@@ -328,6 +330,10 @@ FABRIC_TOOLING_OPS: frozenset[str] = frozenset({
     "project.run_shell",
 })
 
+FABRIC_WORKSPACE_FILE_OPS: frozenset[str] = frozenset({
+    "file.list_dir", "file.read_text", "file.write_text", "file.edit",
+})
+
 # 联网检索通道（2026-09-10 用户定案「混合路线」的链路①+②）：同样是**按需叠加**——
 # 交付任务多数只在本地资料（世界书/卡/纪要）上作业，默认不给联网面，避免跑偏与白烧；
 # 用户明确要「联网/搜索/找参考图」时才把检索与受控下载放进能力面。
@@ -346,8 +352,12 @@ FABRIC_WEB_OPS: frozenset[str] = frozenset({
 register(Capability(
     operation="workflow.list_templates",
     category=CATEGORY_COMFYUI,
-    description="列出全部工作流模板（只读，产出键 templates=模板列表，不提交任何任务）。",
-    params_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    description="按名称或用途查已登记模板（如 query=LanPaint，大小写不敏感）；"
+                "返回轻量 templates 和 next_offset，不含完整图。唯一匹配直接使用，多匹配按可读名称区分。",
+    params_schema={"type": "object", "properties": {
+        "query": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    }, "additionalProperties": False},
     needs_model=None,
     side_effect_level=SIDE_EFFECT_READONLY,
     channel=CHANNEL_SYNC,
@@ -357,11 +367,12 @@ register(Capability(
 register(Capability(
     operation="workflow.read_exposed_fields",
     category=CATEGORY_COMFYUI,
-    description="读取单个模板的 exposed 字段定义（字段名/控件/默认值/绑定），"
-                "是编排注入变体值前必查的只读步骤；模板不存在会报错而不是返回空。",
+    description="按模板名称或 ID 分页读取 exposed 字段（字段名/控件/默认值/绑定），"
+                "按 next_offset 续页；提交前必查，不让用户提供内部 ID。",
     params_schema={
         "type": "object",
-        "properties": {"template_id": {"type": "string"}},
+        "properties": {"template_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
+                       "limit": {"type": "integer", "minimum": 1, "maximum": 40}},
         "required": ["template_id"],
         "additionalProperties": False,
     },
@@ -492,6 +503,7 @@ register(Capability(
             "names": {"type": "array", "items": {"type": "string"}},
             "prompts": {"type": "array", "items": {"type": "string"}},
             "timeout_seconds": {"type": "integer"},
+            "poll_once": {"type": "boolean", "description": "只查询当前状态并采集已完成项，不等待排队任务"},
         },
         "required": ["comfyui_url", "output_dir", "repo_id"],
         "additionalProperties": False,
@@ -503,19 +515,37 @@ register(Capability(
 ))
 
 register(Capability(
+    operation="workflow.inspect_numbered_repaint",
+    category=CATEGORY_COMFYUI,
+    description="只读检查重绘素材目录的 *_src.png / *_mask.png 与 Markdown 编号提示词；"
+                "原图和蒙版分目录时传含「待处理图」「蒙版图」的共同上级。"
+                "不上传、不入队，只返回数量、尺寸示例和缺项。目录与文档路径须来自用户或当前项目。",
+    params_schema={"type": "object", "properties": {"source_dir": {"type": "string"},
+                                                    "prompt_path": {"type": "string"}},
+                   "required": ["source_dir", "prompt_path"], "additionalProperties": False},
+    needs_model=None,
+    side_effect_level=SIDE_EFFECT_READONLY,
+    channel=CHANNEL_SYNC,
+    handler="app.services.capability_handlers:inspect_numbered_repaint",
+))
+
+register(Capability(
     operation="workflow.submit_batch",
     category=CATEGORY_COMFYUI,
-    description="对同一模板按变体值列表批量提交 ComfyUI 队列（每个变体一次任务，"
-                "单条失败隔离不中断整批；烧 GPU，受每计划配额约束）。",
+    description="按模板名称或 ID 对多个变体批量提交 ComfyUI 队列（每个变体一次任务，"
+                "单条失败隔离；烧 GPU）。按编号重绘时 variants 传空数组，给 source_dir 和 prompt_path；"
+                "用模板输入角色匹配原图、蒙版、辅助图和提示词，不需要节点号。",
     params_schema={
         "type": "object",
         "properties": {
             "template_id": {"type": "string"},
-            "variants": {"type": "array", "items": {"type": "object"}, "minItems": 1},
+            "variants": {"type": "array", "items": {"type": "object"}},
             "prompt": {"type": "string"},
             "url": {"type": "string"},
             "client_id": {"type": "string"},
             "lora_name": {"type": "string"},
+            "source_dir": {"type": "string"},
+            "prompt_path": {"type": "string"},
         },
         "required": ["template_id", "variants", "url"],
         "additionalProperties": False,

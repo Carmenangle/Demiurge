@@ -1,4 +1,5 @@
 import type { ComfyMachine, Settings } from "../stores/settings";
+import type { WorkMode } from "./viewRouting";
 
 /** 地址簿条目 0 的固定 id：它就是 `settings.comfyuiUrl` 本身，不进 `comfyExtra`。 */
 export const DEFAULT_MACHINE_ID = "default";
@@ -42,6 +43,19 @@ export function listMachines(settings: Pick<Settings, "comfyuiUrl" | "comfyExtra
     out.push({ id, name: (typeof raw.name === "string" ? raw.name.trim() : "") || url, url });
   }
   return out;
+}
+
+/** 无剧情卡的作品和画布也能创作，不要求用户能切换旧的工作模式。 */
+export function canChooseCreativeComfyMachine(mode: WorkMode, hasStoryCard: boolean, canvas: boolean): boolean {
+  return mode !== "story" || !hasStoryCard || canvas;
+}
+
+/** 创作栏的临时执行机台，与剧情的模态路由和画布编辑地址独立。 */
+export function resolveCreativeComfyMachine(
+  settings: Pick<Settings, "comfyuiUrl" | "comfyExtra">, selectedId?: string,
+): ComfyMachineEntry {
+  const machines = listMachines(settings);
+  return machines.find((machine) => machine.id === selectedId) ?? machines[0];
 }
 
 /** 地址簿里的额外机台地址（去空、按 URL 归一后去重）。 */

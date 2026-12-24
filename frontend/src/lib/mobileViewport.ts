@@ -5,16 +5,30 @@ export function watchMobileKeyboard(): () => void {
   const viewport = window.visualViewport;
   if (!viewport) return () => {};
   const root = document.documentElement;
+  let width = window.innerWidth;
+  let fullHeight = window.innerHeight;
   const sync = () => {
-    const occluded = window.innerHeight - viewport.height;
-    root.toggleAttribute("data-kb-open", occluded > 120);
+    if (width !== window.innerWidth) {
+      width = window.innerWidth;
+      fullHeight = window.innerHeight;
+    }
+    const editing = document.activeElement?.matches("textarea, input, [contenteditable='true']");
+    // Some WebViews resize both viewports, so keep the last unobstructed layout height.
+    if (!editing || window.innerHeight > fullHeight) fullHeight = window.innerHeight;
+    root.toggleAttribute("data-kb-open", !!editing && viewport.scale === 1 && fullHeight - viewport.height > 120);
   };
   viewport.addEventListener("resize", sync);
   viewport.addEventListener("scroll", sync);
+  window.addEventListener("resize", sync);
+  document.addEventListener("focusin", sync);
+  document.addEventListener("focusout", sync);
   sync();
   return () => {
     viewport.removeEventListener("resize", sync);
     viewport.removeEventListener("scroll", sync);
+    window.removeEventListener("resize", sync);
+    document.removeEventListener("focusin", sync);
+    document.removeEventListener("focusout", sync);
     root.removeAttribute("data-kb-open");
   };
 }

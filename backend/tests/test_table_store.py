@@ -458,6 +458,30 @@ def test_parse_maintenance_payload_对象ops非法仍取状态字段():
     assert ops == [] and snapshot == "[好感] 谢若冰=1"
 
 
+def test_parse_maintenance_payload_修复首个ops对象多余闭括号():
+    raw = (
+        '{"ops":[{"op":"update","table":"全局数据表","row":0,"values":'
+        '{"世界状态":"暖黄灯光照亮店内，尘埃在斜射光中浮沉如星屑"}}},'
+        '{"op":"update","table":"主角信息表","row":0,"values":'
+        '{"当前状态":"整理店面","所在地点":"旧钟表铺","在场状态":"深蓝色短外套、黑色长裤、棕色短靴"}}],'
+        '"state_deltas":[],"status_snapshot":""}'
+    )
+    ops, deltas, snapshot = tu.parse_maintenance_payload(raw)
+    assert len(ops) == 2
+    assert ops[0]["table"] == "全局数据表"
+    assert ops[0]["values"]["世界状态"] == "暖黄灯光照亮店内，尘埃在斜射光中浮沉如星屑"
+    assert ops[1]["values"]["当前状态"] == "整理店面"
+    assert deltas == [] and snapshot == ""
+
+
+def test_parse_maintenance_payload_截断与坏括号仍返回None():
+    assert tu.parse_maintenance_payload(
+        '{"ops": [{"op": "update", "table": "T", "row": 0, "values": {"X": "Y"'
+    ) == (None, [], "")
+    assert tu.parse_maintenance_payload('{"ops": ]}') == (None, [], "")
+    assert tu.parse_maintenance_payload('{"ops": [}') == (None, [], "")
+
+
 # ── 维护提示词：抽取模式扩展（旧协议文案逐字不变）──
 
 def test_独立维护提示词无抽取时不含状态协议且无表返回空():

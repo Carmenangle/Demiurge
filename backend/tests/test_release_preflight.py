@@ -76,6 +76,28 @@ def test_private_directories_are_ignored():
         assert result.returncode == 0, path
 
 
+def test_root_crash_diagnostics_are_ignored_and_blocked_if_tracked(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    ignore = ROOT / ".gitignore"
+    (tmp_path / ".gitignore").write_text(ignore.read_text(encoding="utf-8"), encoding="utf-8")
+    diagnostic = Path("crashdiag", "report.txt")
+    nested = Path("examples", diagnostic)
+    for path in (diagnostic, nested):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True)
+        target.write_text("测试诊断", encoding="utf-8")
+
+    candidates = preflight.candidate_paths(tmp_path)
+    assert tmp_path / diagnostic not in candidates
+    assert tmp_path / nested in candidates
+
+    subprocess.run(["git", "add", "--force", "--", diagnostic], cwd=tmp_path, check=True)
+    errors = preflight.validate(tmp_path)
+    assert [error for error in errors if "crashdiag/" in error] == [
+        "禁止上传的本机数据: crashdiag/report.txt"
+    ]
+
+
 def test_release_preflight_detects_missing_css_asset(tmp_path):
     css = tmp_path / "styles.css"
     public = tmp_path / "public"

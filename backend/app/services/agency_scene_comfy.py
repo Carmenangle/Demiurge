@@ -13,7 +13,7 @@ from app.services.output_lang import output_lang_from_state
 import logging
 from typing import Any
 
-from app.services import character_state_card, llm as _llm, prompt_clean, run_trace
+from app.services import character_state_card, llm as _llm, prompt_clean, run_trace, video_director_model
 from app.services.agency_illustration_actors import (
     _anchor_batch_count,
     _filter_illustration_appearance,
@@ -22,6 +22,7 @@ from app.services.agency_illustration_actors import (
     _protagonist_gender,
     _resolve_illustration_request_actors,
     _resolve_prev_tail_desc,
+    _status_snapshot_value,
     _subject_gender_map,
 )
 from app.services.agent_context_assembly import _apply_regex, _illustration_appearance, _profile_llm_fallback
@@ -30,6 +31,81 @@ from app.services.agent_support import _proxy_kw
 from app.services.agency_scene_state import _wb_illustration_reason
 
 _LOG = logging.getLogger("uvicorn.error")
+
+
+def _assembled_director_report(requests: list[dict], *, reference_pending: bool) -> dict[str, Any]:
+    """统计编译输入中的显式拍和提交载荷中的图地址。几何/图像内容另验。"""
+    shots: list[dict[str, Any]] = []
+    explicit_beat_count = 0
+    reference_image_count = 0
+    for request in requests:
+        video = request.get("video_request")
+        if not video:
+            continue
+        beats = (request.get("scene_spec") or {}).get("shot_video_beats") or []
+        beat_count = sum(isinstance(beat, dict) for beat in beats)
+        image_count = len(video["submit"]["images"])
+        explicit_beat_count += beat_count
+        reference_image_count += image_count
+        shots.append({
+            "shot_index": request.get("shot_index"),
+            "subjects": list(request.get("shot_characters") or []),
+            "explicit_beat_count": beat_count,
+            "reference_image_count": image_count,
+            "reference_status": "bound" if image_count else "pending" if reference_pending else "missing",
+        })
+    return {
+        "explicit_beat_count": explicit_beat_count,
+        "reference_image_count": reference_image_count,
+        "shots": shots,
+    }
+
+
+def _emit_director_audit(
+    ctx: CtxLike, plan: object, anchors: list[dict], story_text: str, requests: list[dict],
+    *, reference_pending: bool, directed: video_director_model.DirectorResult | None = None,
+) -> None:
+    """在请求已组装后执行只读审计，计量或投影失败也照常返回请求。"""
+    try:
+        from app.services import video_director_plan
+
+        specs = [
+            {**request.get("scene_spec", {}), "director_cast": request.get("shot_characters", [])}
+            for request in requests
+        ] if directed is None else []
+        projected = directed.plan if directed else video_director_plan.from_shot_plan(
+            plan, anchors=anchors, scene_specs=specs,
+        )
+        report = video_director_plan.video_director_audit(
+            projected, story_text=story_text,
+        )
+        if report:
+            report["assembled"] = _assembled_director_report(requests, reference_pending=reference_pending)
+    except Exception as exc:  # noqa: BLE001 审计异常只记录类型，隔离于生成
+        report = {"status": "error", "error_type": type(exc).__name__,
+                  "sequence_id": getattr(plan, "sequence_id", "")}
+    if report:
+        run_trace.emit(ctx, "illustration.video_director_audit", **report)
+
+
+def _compile_storyboard_video(
+    ctx: CtxLike, *, mode: str, spec: dict, video_config: dict, caps: dict | None,
+    pending_frame: bool, directed: video_director_model.DirectorResult, shot_index: int,
+) -> dict:
+    from app.services import video_prompt
+
+    shot = directed.plan.shots[shot_index]
+    kling = directed.video_profile == video_director_model.KLING_PROFILE
+    execution = video_director_model.execution_spec(spec, shot)
+    if kling:
+        reason = video_prompt.kling_profile_fallback(execution, has_first_frame=pending_frame)
+        run_trace.emit(ctx, "illustration.video_director_profile", shot_index=shot.shot_index,
+                       profile=directed.video_profile, status="fallback" if reason else "ok", reason=reason)
+        kling = not reason
+    return video_prompt.build_video_request(
+        mode=mode, spec=execution, video_config=video_config, caps=caps, pending_frame=pending_frame,
+        skeleton=_video_skeleton_for(ctx, "climax"), lang=_output_lang(ctx), kling_profile=kling,
+    )
 
 
 def _resolve_prompt_template(ctx: CtxLike) -> tuple[str, dict | None, bool]:
@@ -112,7 +188,26 @@ def _video_caps_for(ctx: CtxLike) -> dict | None:
         return None
     if not isinstance(record, dict):
         return None
-    return template_store.video_template_caps(record)
+    caps = template_store.video_template_caps(record)
+    bindings = {field.get("binding") for field in (record.get("exposed") or []) if isinstance(field, dict)}
+    caps["supports_mid_reference"] = bool(
+        bindings & {"reference_image", "reference_image_files", "reference_image_1"}
+        and not bindings & {"base_image", "first_frame_image"}
+    )
+    if "reference_image_files" in bindings:
+        caps["scene_reference_slots"] = 99
+    else:
+        generic_slots = sum(
+            field.get("binding") == "reference_image"
+            for field in (record.get("exposed") or []) if isinstance(field, dict)
+        )
+        contiguous_slots = generic_slots
+        while f"reference_image_{contiguous_slots + 1}" in bindings:
+            contiguous_slots += 1
+        caps["scene_reference_slots"] = contiguous_slots
+    if "last_frame_image" in bindings:
+        caps["scene_reference_slots"] = 0
+    return caps
 
 
 # 生成输出语言（2026-11-29）：非 zh 时提取产物的视觉描述改用目标语言。
@@ -516,6 +611,8 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
                            subjects_override: list | None = None,
                            pose_facts_override: dict | None = None,
                            image_facts_override: list | None = None,
+                           viewpoint_override: str = "",
+                           protagonist_identity: tuple[str, str] | None = None,
                            expand_to_scene: bool = True) -> dict:
     """comfy 路径②：提示词落定 + 锚点定位 + 高潮重定向 + 终选角色与外貌。
 
@@ -545,14 +642,15 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     # `user_name` 常空 ⇒ 第 42 刀数据层保护集体空转）。算一次，下游 filter_anchor_subjects
     # 与 6 处消费点共用同一 `scene_spec["narrator"]`。
     _base = str(ctx.get("output_dir") or "").strip()
-    protagonist_name, protagonist_source = "", ""
-    try:
-        from app.services import worldbook_store as _wbs
-        protagonist_name, protagonist_source = _wbs.repo_protagonist_name(
-            _base, repo_id, str(ctx.get("user_name") or ""),
-        )
-    except Exception:  # noqa: BLE001 — 姓名解析失败不得打断出图链
-        protagonist_name, protagonist_source = "", ""
+    protagonist_name, protagonist_source = protagonist_identity or ("", "")
+    if protagonist_identity is None:
+        try:
+            from app.services import worldbook_store as _wbs
+            protagonist_name, protagonist_source = _wbs.repo_protagonist_name(
+                _base, repo_id, str(ctx.get("user_name") or ""),
+            )
+        except Exception:  # noqa: BLE001 — 姓名解析失败不得打断出图链
+            protagonist_name, protagonist_source = "", ""
 
     request_prompt = prompt_override.strip()
     prompt_source = "extracted"
@@ -607,7 +705,7 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
         image_facts_value = scene_illustration._normalize_image_facts(image_facts_override)
         _vp_anchor = scene_illustration.frame_viewpoint_detail(
             fallback_anchor, known=known,
-            override=str(ctx.get("illustration_viewpoint") or ""),
+            override=viewpoint_override or str(ctx.get("illustration_viewpoint") or ""),
         )
         anchor_subjects = scene_illustration.filter_anchor_subjects(
             judge_subjects, fallback_anchor, known,
@@ -779,7 +877,7 @@ def _wb_comfy_scene_target(ctx: CtxLike, repo_id: str, plan, clean: str, sig: di
     # 自动/第一人称/第三人称），自动判定拿不到信号时默认第一人称；冲突留痕写进 detail 供审计。
     viewpoint_detail = scene_illustration.frame_viewpoint_detail(
         requested_anchor, scene_narrative,
-        override=str(ctx.get("illustration_viewpoint") or ""),
+        override=viewpoint_override or str(ctx.get("illustration_viewpoint") or ""),
     )
     # 主人公（叙事者化身）性别：只对主人公、只作**画面事实**注入（不机械拼 1girl/1boy）；
     # 姓名取用户人设名（＝世界书「角色卡·<主角名>」条目所绑的主角名），性别先查世界书条目
@@ -1199,6 +1297,15 @@ def _wb_comfy_profile(ctx: CtxLike, plan, scene_spec: dict, plan_retargeted: boo
         scene_spec["negative_prompt"] = profile_negative
     return scene_spec
 
+def _video_config(ctx: CtxLike, aspect_ratio: str) -> dict:
+    return {
+        "base_url": str(ctx.get("vid_base") or ""),
+        "model": str(ctx.get("vid_model") or ""),
+        "size": aspect_ratio,
+        "proxy": str(ctx.get("vid_proxy") or ""),
+    }
+
+
 def _wb_comfy_illustrate_env(ctx: CtxLike, plan, sig: dict, target: dict,
                              scene_spec: dict, *, motion: int) -> dict:
     """comfy 路径⑤：组装 illustrate_req 外壳（含视频配置与 anchor 兜底开关）。
@@ -1222,12 +1329,7 @@ def _wb_comfy_illustrate_env(ctx: CtxLike, plan, sig: dict, target: dict,
          # size=本锚点画面的画幅比例（2026-10-31 用户定案「图片的宽高要和视频的宽高一致」）：
          # 此前硬编码 1280x720，竖图（9:16）楼层的视频提示词逐字写着 16:9，
          # 模型按横画幅构图 → 首帧与成片的宽高对不上（真机实锤 da0f9576 的 [元信息]）。
-         "video_config": {
-             "base_url": str(ctx.get("vid_base") or ""),
-             "model": str(ctx.get("vid_model") or ""),
-             "size": str(scene_spec.get("aspect_ratio") or ""),
-             "proxy": str(ctx.get("vid_proxy") or ""),
-         },
+         "video_config": _video_config(ctx, str(scene_spec.get("aspect_ratio") or "")),
          "allow_anchor_fallback": (
              bool(sig["visible_story"]) and (
                  sig["local_scene_fallback"] or sig["missing_plan_fallback"]
@@ -1753,6 +1855,166 @@ def _shot_audit_warnings(plan, anchors: list) -> list[str]:
     return warnings
 
 
+def _build_scene_linked_requests(
+    ctx: CtxLike, repo_id: str, plan, clean: str, anchors: list[dict],
+    main_actors: list[str], shot_sequence, *, caps: dict | None, motion: int, narrator: str,
+    anchor_warnings: list[str],
+) -> list[dict]:
+    """场景图和角色状态图直接送视频。分镜编排仍由 shot_plan 提供。"""
+    from pathlib import Path
+
+    from app.services import scene_card, scene_illustration, scene_wardrobe, shot_plan, shot_references, video_prompt
+
+    channels = scene_illustration.shot_channels(ctx.get("template_disabled_slots"))
+    cloud_video = channels.get("video_channel") == "cloud"
+    channel_warnings = _slot_channel_warnings(ctx, channels)
+    cloud_image = {
+        "base_url": str(ctx.get("gen_base") or "").strip(),
+        "api_key": str(ctx.get("gen_key") or ""),
+        "model": str(ctx.get("gen_model") or "").strip(),
+        "proxy": str(ctx.get("gen_proxy") or ""),
+        "size": str(ctx.get("size") or "1024x1024"),
+        "quality": str(ctx.get("image_quality") or "high"),
+    } if channels.get("image_channel") == "cloud" else None
+    warnings = [*anchor_warnings, *shot_sequence.warnings, *channel_warnings]
+    if channels:
+        run_trace.emit(ctx, "illustration.slot_channel", shot_index=0, channels=channels,
+                       warning="；".join(channel_warnings))
+    slots = 99 if cloud_video or caps is None else int(caps.get("scene_reference_slots", caps.get("reference_slots", 0)))
+    usable_template = cloud_video or caps is None or (bool(slots) and caps.get("supports_mid_reference") is not False)
+    scene_refs: dict = {}
+    character_refs: dict = {}
+    clips = []
+    for anchor, shot in zip(anchors, shot_sequence.items):
+        start = max(0, (shot.start_offset or 0) - len(shot.start_anchor))
+        narrative = clean[start:shot.scope_end_offset].strip() or shot.start_anchor
+        cast = shot_plan.shot_cast_names(
+            [], anchor.get("subjects") or [], [], main_actors, anchor_text=narrative, beats=shot.video_beats,
+        )
+        beats = [dict(beat) for beat in shot.video_beats] or [{
+            "duration_s": shot.duration_s, "video_action": narrative, "source": narrative,
+            "framing": shot.framing, "camera_motion": shot.camera_motion or shot.transition_desc,
+            "viewpoint": "observer",
+        }]
+        clips.append(scene_wardrobe.Clip(shot.scene_key, narrative, cast, beats))
+    wardrobe_by_scene = scene_wardrobe.plan(clips, narrator=narrator)
+    if usable_template:
+        def compose_scene(system: str, user: str) -> str:
+            return _llm.chat(
+                str(ctx.get("chat_base") or ""), str(ctx.get("chat_key") or ""), str(ctx.get("chat_model") or ""),
+                system, user, temperature=0.1, timeout=45.0, retries=1, max_tokens=1800, **_proxy_kw(ctx),
+                on_usage=lambda stats: run_trace.emit(ctx, "model.usage", agent="scene_reference",
+                                                      model=str(ctx.get("chat_model") or ""), usage=stats),
+            )
+
+        kind, record, _template_missing = _resolve_prompt_template(ctx)
+        scene_refs, character_refs, reference_warnings = shot_references.prepare_shot_references(
+            ctx, repo_id, shot_sequence, prompt_profile=kind,
+            prompt_overrides=_template_overrides(kind, record), direct_video=True,
+            generate_scene_text=compose_scene if ctx.get("chat_base") and ctx.get("chat_model") else None,
+            wardrobe_by_scene=wardrobe_by_scene, cloud_image=cloud_image,
+        )
+        warnings.extend(reference_warnings)
+    else:
+        warnings.append("场景联动需要具备图片1参考槽的视频模板")
+    aspect_ratio = str((plan or {}).get("aspect_ratio") or scene_illustration.infer_aspect_ratio(clean, main_actors))
+    config = _video_config(ctx, aspect_ratio)
+    requests: list[dict] = []
+    for anchor, shot, clip in zip(anchors, shot_sequence.items, clips):
+        narrative, cast = clip.text, clip.cast
+        scene = scene_refs.get(shot.scene_key, {})
+        scene_image = str(scene.get("image_path") or "") if scene.get("status") != "failed" else ""
+        if scene_image and not Path(scene_image).is_file():
+            scene_image = ""
+        materials = {name: character_refs.get(f"{shot.scene_key}:{name}", {}) for name in cast}
+        available = {
+            name: path for name, material in materials.items()
+            if material.get("status") != "failed"
+            and (path := str(material.get("image_path") or "")) and Path(path).is_file()
+        }
+        refs, _missing_paths = shot_plan.bind_character_images(cast, available)
+        refs = [ref for ref in refs if scene_image and ref["image_index"] <= slots]
+        missing = [name for name in cast if not any(ref["name"] == name for ref in refs)]
+        sheets = [
+            {**sheet, "image_index": ref["image_index"]}
+            for ref in refs
+            if (sheet := materials[ref["name"]].get("wardrobe_sheet")) and sheet.get("is_sheet")
+        ]
+        card = (shot_sequence.scene_cards or {}).get(shot.scene_key, {})
+        layout = scene.get("layout")
+        spec = {
+            "scene_linked": True, "narrative": narrative, "actors": cast, "narrator": narrator,
+            "viewpoint": "third_person", "locale": shot.locale or str(anchor.get("locale") or ""),
+            "aspect_ratio": aspect_ratio, "rating": str(ctx.get("image_rating") or "sfw"),
+            "shot_duration_s": shot.duration_s, "shot_framing": shot.framing,
+            "shot_camera": shot.transition_desc, "shot_video_beats": clip.beats,
+            "shot_sound_cue": shot.sound_cue, "scene_reference_image": scene_image,
+            "role_ref_bindings": refs, "role_ref_downgraded": missing, "wardrobe_sheets": sheets,
+            "scene_facts": card,
+            "scene_layout": layout if isinstance(layout, list) else scene_card.spatial_layout(
+                card, include_positions=False,
+            ),
+        }
+        video = video_prompt.build_video_request(
+            mode=shot.video_mode, spec=spec, video_config=config, caps=caps,
+            skeleton=_video_skeleton_for(ctx, "climax"), lang=_output_lang(ctx),
+        )
+        original_prompt = video["submit"]["prompt"]
+        run_trace.emit(
+            ctx, "illustration.reference_material", shot_index=shot.shot_index,
+            scene_key=shot.scene_key, refs_wired=bool(scene_image),
+            scene_status=scene.get("status") if scene_image else "failed",
+            roles=[{"name": ref["name"], "image_index": ref["image_index"]} for ref in refs],
+            missing_character_refs=missing,
+        )
+        requests.append({
+            "prompt": original_prompt, "motion": motion, "actors": cast,
+            "anchor": shot.start_anchor, "scene_spec": spec, "video_config": config,
+            "video_mode": "shots", "video_request": video, **channels,
+            "shot_sequence_id": shot_sequence.sequence_id, "shot_index": shot.shot_index,
+            "shot_total": shot_sequence.total_shots, "shot_type": shot.shot_type,
+            "shot_duration_s": shot.duration_s, "shot_scene_key": shot.scene_key, "shot_locale": spec["locale"],
+            "shot_reference_form": "cloud",
+            "shot_reference_form_source": scene_illustration.reference_form_source(
+                str(ctx.get("reference_form_override") or ""),
+            ),
+            "shot_scene_reference": {
+                "kind": "scene", "name": shot.scene_key, "image_path": scene_image,
+                "status": str(scene.get("status") or "failed") if scene_image else "failed",
+            },
+            "shot_character_refs": refs, "shot_missing_character_refs": missing,
+            "shot_characters": cast,
+        })
+    directed = video_director_model.direct_storyboard(
+        ctx, shot_sequence, anchors, clean, lang=_output_lang(ctx), registered_names=main_actors,
+        scene_specs=[{
+            **request["scene_spec"],
+            "director_cast": request["shot_characters"],
+        } for request in requests],
+    )
+    if directed:
+        for index, request in enumerate(requests):
+            request["video_request"] = _compile_storyboard_video(
+                ctx, mode=request["video_request"]["mode"], spec=request["scene_spec"],
+                video_config=config, caps=caps, pending_frame=False, directed=directed, shot_index=index,
+            )
+    for warning in warnings:
+        run_trace.emit(ctx, "illustration.shot_plan", status="warning", warning=warning)
+    run_trace.emit(
+        ctx, "illustration.reference_material_summary", form="cloud",
+        scene_refs={key: str(value.get("status") or "failed") for key, value in scene_refs.items()},
+        character_refs={key: str(value.get("status") or "failed") for key, value in character_refs.items()},
+    )
+    run_trace.emit(ctx, "illustration.shot_plan", status="ok", reference_form="cloud",
+                   sequence_id=shot_sequence.sequence_id, total_shots=shot_sequence.total_shots,
+                   total_duration_s=shot_sequence.total_duration_s, warnings=warnings,
+                   shots=[{"shot_index": shot.shot_index, "shot_type": shot.shot_type,
+                           "framing": shot.framing, "duration_s": shot.duration_s,
+                           "anchor": shot.start_anchor[:80]} for shot in shot_sequence.items])
+    _emit_director_audit(ctx, shot_sequence, anchors, clean, requests, reference_pending=False, directed=directed)
+    return requests
+
+
 def build_shot_requests(
     ctx: CtxLike, repo_id: str, plan, clean: str, sig: dict, pool: dict,
     *, primary_motion: int, user_text: str,
@@ -1764,17 +2026,53 @@ def build_shot_requests(
     - move 仍消费下一锚点前的正文并保留运镜语义，但不再产出尾帧或跨镜视频请求。
     返回按**正文序**排列的请求列表；第一条作为主请求，其余进 `extra_requests`。
     """
-    from app.services import scene_illustration, shot_plan, video_prompt as _vp_mod
+    from app.services import image_prompt_extract, roleplay_agency, scene_card, scene_illustration, shot_plan, story_history
+    from app.services import video_prompt as _vp_mod
     from app.services import pose_facts as _pose_facts
 
+    story_text = (
+        str(sig.get("visible_story") or "").strip()
+        or image_prompt_extract.visible_narrative_text(clean)
+        or clean
+    )
+    reference_form_override = str(ctx.get("reference_form_override") or "")
+    disabled_slots = ctx.get("template_disabled_slots")
+    reference_form = scene_illustration.reference_form(reference_form_override, disabled_slots)
+    video_channel = scene_illustration.shot_channels(disabled_slots).get("video_channel", "")
+    caps = _video_caps_for(ctx)
+    scene_linked = reference_form == "cloud"
+    if scene_linked and video_channel == "cloud":
+        caps = None
+    first_frame_only = bool(not scene_linked and caps and caps.get("supports_mid_reference") is False
+                            and video_channel != "cloud")
+    continuity_locale = None
+    if reference_form == "cloud":
+        previous_reply = next((
+            str(message.get("content") or "")
+            for message in reversed(ctx.get("history") or [])
+            if message.get("role") == "assistant" and message.get("content")
+        ), "")
+        continuity_locale = scene_card.resolve_scene_locale(
+            _status_snapshot_value(roleplay_agency.extract_status_snapshot(previous_reply), "所在"),
+            story_history.prose_only(previous_reply), "",
+        )
     anchors = list(ctx.get("illustration_anchor_intents") or [])
     if not anchors and str(sig.get("visible_story") or "").strip():
         # 生产 shots 分支在 `_wb_comfy_scene_target`（判据唯一生产调用点）之前就 return，
         # 不自己取一次锚点就恒空 ⇒ 全局模式永不出镜。不套单图那三个启发式闸：与全文覆盖正交。
-        _illustration_anchor_intent(ctx, clean, sig)
+        if first_frame_only:
+            sig = {**sig, "storyboard_first_frame_only": True}
+        _illustration_anchor_intent(ctx, story_text, sig)
         anchors = list(ctx.get("illustration_anchor_intents") or [])
     if not anchors:
         return []
+    if scene_linked:
+        anchors = [
+            {**anchor, "image_timing": "scene", "image_source": "", "image_facts": [], "pose_facts": {}}
+            for anchor in anchors
+        ]
+    if continuity_locale is None and any(scene_illustration.storyboard_reference_plan(anchor) for anchor in anchors):
+        continuity_locale = ""
     main_actors = [str(name).strip() for name in (pool.get("known") or []) if str(name).strip()]
     # T177：判据的中性指代必须在这里就归一（**本函数所有下游消费点都从 `anchors` 取**：
     # `shot_cast_names` 的 anchor_subjects、角色底图绑定、`subjects_override`、外貌条目查找）。
@@ -1792,12 +2090,25 @@ def build_shot_requests(
     # 第二次 build_shot_plan 内部再跑 prepare 时已干净（幂等），故这里接住首轮警告。
     anchor_warnings: list[str] = []
     anchors = shot_plan.prepare_storyboard_anchors(
-        anchors, clean, main_actors, max_shot_seconds=merge_seconds,
-        warnings=anchor_warnings,
+        anchors, story_text, main_actors, max_shot_seconds=merge_seconds,
+        warnings=anchor_warnings, continuity_locale=continuity_locale,
     )
+    from app.services import worldbook_store
+
+    protagonist_identity = worldbook_store.repo_protagonist_name(
+        str(ctx.get("output_dir") or ""), repo_id, str(ctx.get("user_name") or ""),
+    ) if any(scene_illustration.storyboard_reference_plan(anchor) for anchor in anchors) else None
+    anchors = [shot_plan.resolve_storyboard_viewpoint(
+        anchor, story_text, narrator=protagonist_identity[0] if protagonist_identity else "",
+        preference=str(ctx.get("illustration_viewpoint") or ""),
+    ) for anchor in anchors]
+    first_frame_fallbacks = {
+        index for index, anchor in enumerate(anchors) if first_frame_only and anchor.get("image_timing") == "at"
+    }
+    for index in first_frame_fallbacks:
+        anchors[index] = {**anchors[index], "image_timing": "first", "image_source": ""}
     sequence_id = f"shotseq-{repo_id}-{ctx.get('turn_id') or ctx.get('turn') or ''}"
     total_s = int(ctx.get("video_duration_hint") or 0)
-    caps = _video_caps_for(ctx)
     caps_duration = int((caps or {}).get("duration") or 0)
     # `[在场]` 原文是服装锚点的唯一真源：全自动生产不逐镜手写，统一从状态块派生。
     present = str(sig.get("present") or "")
@@ -1806,35 +2117,20 @@ def build_shot_requests(
     # narrative/protected。直接用 raw beats 的秒数会在夹值后漂移（cut 8s→6s 时
     # 第 2 段起点 4s→3s），导致提示词写第 4 秒、视频元信息写第 3 秒。
     pre_plan = shot_plan.build_shot_plan(
-        anchors, clean, sequence_id=f"{sequence_id}-pre",
+        anchors, story_text, sequence_id=sequence_id if scene_linked else f"{sequence_id}-pre",
         total_s=total_s, caps_duration=caps_duration, main_actors=main_actors,
         present=present,
         # 合并只在上面 `prepare_storyboard_anchors` 做一次；这里再传会链式二次合并
         # （把已经独立的相邻镜又吞掉，2026-11-20 堕落 51→39→36 实测）。
-        max_shot_seconds=0,
+        max_shot_seconds=0, continuity_locale=continuity_locale,
     )
-    reference_form_override = str(ctx.get("reference_form_override") or "")
-    disabled_slots = ctx.get("template_disabled_slots")
-    reference_form = scene_illustration.reference_form(reference_form_override, disabled_slots)
-    reference_form_source = scene_illustration.reference_form_source(reference_form_override)
-    video_channel = scene_illustration.shot_channels(disabled_slots).get("video_channel", "")
-    if reference_form == "cloud":
-        # 云端 API 按 images 数组收图；本地工作流的 reference_slots 不是它的上限。
-        caps = {**caps, "reference_slots": 99} if caps else caps
-    scene_refs: dict[str, dict] = {}
-    character_refs: dict[str, dict] = {}
-    reference_warnings: list[str] = []
-    if reference_form == "cloud":
-        from app.services import shot_references
-
-        kind, record, _missing = _resolve_prompt_template(ctx)
-        scene_refs, character_refs, reference_warnings = shot_references.prepare_shot_references(
-            ctx, repo_id, pre_plan, prompt_profile=kind,
-            prompt_overrides=_template_overrides(kind, record),
+    if scene_linked:
+        return _build_scene_linked_requests(
+            ctx, repo_id, plan, story_text, anchors, main_actors, pre_plan,
+            caps=caps, motion=primary_motion, narrator=protagonist_identity[0] if protagonist_identity else "",
+            anchor_warnings=anchor_warnings,
         )
-    if reference_warnings:
-        pre_plan.warnings.extend(reference_warnings)
-    focus_seconds = [item.image_time_s for item in pre_plan.items]
+    reference_form_source = scene_illustration.reference_form_source(reference_form_override)
     # 第 159 刀（T3）：体检 blocker 在**建完计划、进入逐镜编译前**算好，最后并进 `sp.warnings`
     # （与既有的 move 降级/覆盖缺口共用同一条告警通道，不新增 trace 事件）。
     # ⚠ pre_plan 与 anchors 同序同长（`prepare_storyboard_anchors` 幂等，已实测 11/11 逐项等值）。
@@ -1846,27 +2142,54 @@ def build_shot_requests(
     camera_warnings: list[str] = []
 
     compiled: list[dict] = []
+    director_anchors: list[dict] = []
     for index, anchor in enumerate(anchors):
         _shot_diag: dict = {}
+        plan_item = pre_plan.items[index] if index < len(pre_plan.items) else None
+        beat = shot_plan.image_beat(plan_item) if plan_item is not None else None
+        reference_view = str((beat or {}).get("viewpoint") or "")
+        at_requested = anchor.get("image_timing") == "at" or index in first_frame_fallbacks
+        mid_reference = bool(at_requested and plan_item and plan_item.image_time_s > 0)
+        fell_back = at_requested and not mid_reference
+        if fell_back:
+            anchor = {**anchor, "image_timing": "first", "image_source": "", "image_facts": [],
+                      "pose_facts": {}, "framing": str((beat or {}).get("framing") or "")}
+            anchor.pop("subjects", None)
+            run_trace.emit(ctx, "illustration.shot_reference_timing", shot_index=index, status="fallback",
+                           reason="first_frame_only_template" if first_frame_only else "invalid_image_source")
+        image_anchor = str((plan_item.image_source if mid_reference and plan_item else None) or anchor.get("anchor") or "")
+        image_sig = {**sig, "character_encounter": False} if at_requested else sig
+        explicit_frame_viewpoint = ""
+        if scene_illustration.storyboard_reference_plan(anchor):
+            explicit_frame_viewpoint = "first_person" if reference_view == "pov" else "third_person"
         # subjects 为空即环境图片帧；锚点 shot_type 仍按原值传给视频与分镜。
         environment_frame = (
             scene_illustration.normalize_shot_type(anchor.get("shot_type")) == "establish"
             or ("subjects" in anchor and not anchor.get("subjects"))
         )
         target = _wb_comfy_scene_target(
-            ctx, repo_id, plan, clean, sig, pool,
+            ctx, repo_id, plan, story_text, image_sig, pool,
             prompt_override="", motion=primary_motion, user_text=user_text,
-            anchor_override=str(anchor.get("anchor") or ""),
+            anchor_override=image_anchor,
             subjects_override=anchor.get("subjects"),
             pose_facts_override=anchor.get("pose_facts"),
             # 第 150 刀（审计 §48）：判据直出的英文可见事实随锚点下传——
             # 与高潮点单图共用同一个 scene_spec 写入口（`_wb_comfy_scene_spec`）。
             image_facts_override=anchor.get("image_facts"),
+            protagonist_identity=protagonist_identity,
+            **({"viewpoint_override": explicit_frame_viewpoint} if explicit_frame_viewpoint else {}),
             # 分镜每镜按自己的锚点段落取材；不能再回扫到场景起点（镜3 重合）。
             expand_to_scene=False,
         )
-        final_anchor = str(target.get("requested_anchor") or anchor.get("anchor") or "").strip()
-        scene_spec = _wb_comfy_scene_spec(ctx, repo_id, plan, clean, sig, pool, target)
+        final_anchor = str(
+            anchor.get("anchor") if at_requested else target.get("requested_anchor") or anchor.get("anchor") or ""
+        ).strip()
+        scene_spec = _wb_comfy_scene_spec(ctx, repo_id, plan, story_text, image_sig, pool, target)
+        if explicit_frame_viewpoint:
+            scene_spec["viewpoint"] = explicit_frame_viewpoint
+            scene_spec["initial_frame"] = not mid_reference
+        if mid_reference:
+            scene_spec["reference_frame_only"] = True
         # 第 162 刀（T4）：本场**结构化空间事实**（地标/光/在场角色集）的只读引用。
         # 这是 T5（场景图 → 简易场景）的唯一前置管道：现在只把管道跑通，**不进提示词**
         # （`_scene_for_facts` / `_scene_for_model` 会显式丢弃本键；`scene_anchor` 字符串
@@ -1874,12 +2197,10 @@ def build_shot_requests(
         scene_facts = (pre_plan.scene_cards or {}).get(str(anchor.get("scene_key") or ""))
         if scene_facts:
             scene_spec["scene_facts"] = scene_facts
+        if continuity_locale is not None:
+            scene_spec["locale"] = str(anchor.get("scene_locale") or "")
         # 图片锁在视频第 N 秒：那一拍的景别才是本帧的构图（锚点句的 framing 是整镜的）。
         # 与 `shot_image_time_s` 共用 pre_plan 的夹值后结果，避免两处各算一遍漂移。
-        plan_item = pre_plan.items[index] if index < len(pre_plan.items) else None
-        beat = shot_plan.image_beat(plan_item) if plan_item is not None else None
-        # 只在「该拍与整镜核心景别不同」时才覆盖构图（同一景别的措辞细化不覆盖，
-        # 否则会把「两人交叠姿势」「人物占画面三分之二」这类姿态/占比词塞进构图槽）。
         beat_framing = shot_plan.image_beat_framing(plan_item) if plan_item is not None else ""
         # T171：取材窗口进数据层（图片与视频节拍同源同界的唯一计算口），并自检同一性。
         if plan_item is not None:
@@ -1892,8 +2213,8 @@ def build_shot_requests(
         #   实测约 50%，据此删拍会丢内容（比"看得出问题"更坏）。根因在判据侧：beats 随
         #   锚点列表一次性生成，判据看到的是整段而非本镜窗口 —— 代码无法可靠判定归属。
         if plan_item is not None:
-            beat_scope = shot_plan.beat_scope_report(clean, plan_item)
-            source_scope = shot_plan.beat_source_report(clean, plan_item)
+            beat_scope = shot_plan.beat_scope_report(story_text, plan_item)
+            source_scope = shot_plan.beat_source_report(story_text, plan_item)
             run_trace.emit(
                 ctx, "illustration.beat_scope", shot_index=index, beats=beat_scope,
                 source_scope=source_scope,
@@ -1903,7 +2224,7 @@ def build_shot_requests(
         # 模型只能自己猜机位（-13-2 成图变成第三人称侧视）。把该拍的 camera_position 原样下传，
         # 由 Profile 的 POV 条款锁定「从这只眼睛看出去」，而不是另选一个好看的角度。
         beat_camera = str((beat or {}).get("camera_position") or "").strip()
-        if beat_camera and not environment_frame:
+        if beat_camera and (not environment_frame or explicit_frame_viewpoint == "first_person"):
             # T173：机位 ⊆ 视角。第一人称下机位必须能由叙事者眼位推导；矛盾值**拒写**
             # （宁缺勿猜——留空比写一个自相矛盾的机位好），并把原因并进告警通道。
             camera_conflict = scene_illustration.first_person_camera_conflict(
@@ -1918,13 +2239,15 @@ def build_shot_requests(
         # **不再叠加**（两套中文判据同时进 prompt 正是本次要消灭的「三个属主」）。
         anchor_pose = _pose_facts.normalize(anchor.get("pose_facts"))
         pose_contract = ""
-        if (not environment_frame and not anchor_pose
+        if (not at_requested and not environment_frame and not anchor_pose
                 and str(sig.get("image_rating") or "").strip().lower() == "nsfw"):
             pose_contract = shot_plan.presenting_pose_contract(
                 f"{anchor.get('anchor') or ''} {anchor.get('subject_motion') or ''}",
             )
         if environment_frame:
             scene_spec = _environment_scene_spec(scene_spec, anchor)
+            if mid_reference and beat_framing:
+                scene_spec["composition"] = beat_framing
             # T177：空镜的图片视角必须与视频同源，否则第一秒机位跳变。
             # 作品级 `viewpoint` 恒为 first_person（人在场时的口径），但空镜里没有叙事者眼位，
             # 图片却照样写 `first person view at eye level`，而视频按判据的 observer 走
@@ -1935,7 +2258,7 @@ def build_shot_requests(
             _beat_vp = str(
                 ((beat or {}).get("viewpoint") if isinstance(beat, dict) else "") or ""
             ).strip().lower()
-            if _beat_vp in ("observer", "third_person", "third-person", "第三人称", "旁观", "客观"):
+            if not explicit_frame_viewpoint and _beat_vp in ("observer", "third_person", "third-person", "第三人称", "旁观", "客观"):
                 scene_spec["viewpoint"] = "observer"
         else:
             # 景别/机位由判据的覆盖式分镜给出：图片构图与视频机位都以它为准。
@@ -1961,10 +2284,13 @@ def build_shot_requests(
         )
         if wardrobe_anchor:
             scene_spec["wardrobe_anchor"] = wardrobe_anchor
-            # 第 111 刀（用户定案）：服装以当前状态为准，卡服装只作补充 ⇒ 状态在场时
-            # 剔除卡外貌里的服装分句，模型不再同时看到两套衣服（状态婚纱＋卡黑丝袜）。
+        # 当前状态服装优先于角色卡默认服装。`wardrobe_anchor` 只在 `[在场]` 括号
+        # 带衣着时才有值，状态表/数据表回落的衣着也必须触发同一互斥清洗，否则
+        # `<status>状态栏</status>` 这类占位输出会让卡内默认服装漏进最终提示词。
+        current_wardrobe = wardrobe_anchor or str(sig.get("wardrobe") or "").strip()
+        if current_wardrobe:
             scene_spec["appearance"] = character_state_card.strip_card_wardrobe_when_state_present(
-                str(scene_spec.get("appearance") or ""), wardrobe_anchor,
+                str(scene_spec.get("appearance") or ""), current_wardrobe,
             )
         if scene_anchor or wardrobe_anchor:
             run_trace.emit(
@@ -1979,7 +2305,7 @@ def build_shot_requests(
         # 定位本镜是哪一刻（同段多镜不撞图，也不砍段落上下文）。秒数用 pre_plan 的
         # **夹值后**结果，与后面 shot_image_time_s 同源（见上方 pre_plan 注释）。
         focus_second = (
-            focus_seconds[index] if index < len(focus_seconds)
+            plan_item.image_time_s if plan_item is not None
             else shot_plan.image_position_for_anchor(anchor)[0]
         )
         # 第 146 刀（2026-11-22 用户定案「追根溯源，不做单例特别优化」）：分镜 narrative
@@ -2000,7 +2326,7 @@ def build_shot_requests(
                         break
                 carry_pose = carry_pose[:120]
         scene_spec["narrative"] = shot_plan.with_frame_focus(
-            str(scene_spec.get("narrative") or ""), final_anchor, focus_second,
+            str(scene_spec.get("narrative") or ""), image_anchor if at_requested else final_anchor, focus_second,
             carry=carry_pose, pose_contract=pose_contract,
         )
         # 该拍的景别同步进图片输入：图片就在那一秒，构图必须与视频 ④ 同一拍一致
@@ -2021,7 +2347,7 @@ def build_shot_requests(
             # 它的「本帧落点」必须与 narrative 用同一个秒数；漏传 second 会写「首帧」，
             # 把第 N 秒的图又按首帧画（用户 2026-11-10 实锤的同一条问题）。
             scene_spec["protected_narrative"] = shot_plan.with_frame_focus(
-                protected, final_anchor, focus_second, carry=carry_pose,
+                protected, image_anchor if at_requested else final_anchor, focus_second, carry=carry_pose,
                 pose_contract=pose_contract,
             )
             if beat_note:
@@ -2033,6 +2359,9 @@ def build_shot_requests(
         # 才写入；提前跑会让字段账本把它们当 required 把下半身补回成稿（真机 -13-5
         # `waist-up` 稿仍 `depicted with stockings`）。
         # ⚠ 固定顺序：refresh_entry_appearance → 筛分 → 逐镜编写 → Profile 编译。
+        isolated_reference = shot_plan.apply_storyboard_reference_frame(
+            scene_spec, anchor, fallback_evidence=image_anchor if at_requested else "",
+        )
         _shot_base = str(ctx.get("chat_base") or "")
         from app.services import scene_illustration
         _shot_local = scene_illustration.is_local_chat_base(_shot_base)
@@ -2120,7 +2449,9 @@ def build_shot_requests(
                     ctx, "illustration.shot_profile_llm", shot_index=index,
                     status="error", error=f"{type(exc).__name__}: {exc}"[:200],
                 )
-        scene_spec = _wb_comfy_profile(ctx, plan, scene_spec, target["plan_retargeted"])
+        scene_spec = _wb_comfy_profile(
+            ctx, None if isolated_reference else plan, scene_spec, target["plan_retargeted"],
+        )
         request = _wb_comfy_illustrate_env(
             ctx, plan, sig, target, scene_spec, motion=target["motion"])
         if not request:
@@ -2134,6 +2465,12 @@ def build_shot_requests(
         limbs = _narrator_limbs_for_spec(scene_spec, str(request.get("prompt") or ""))
         if limbs:
             scene_spec["narrator_limbs"] = limbs
+        # 视频审计保留本镜判据账本。图片回退或重定向不修改原始角色与段号。
+        director_anchors.append({
+            "anchor": final_anchor,
+            "paragraphs": anchors[index].get("paragraphs"),
+            "subjects": anchors[index].get("subjects"),
+        })
         compiled.append({
             "request": request,
             "scene_spec": scene_spec,
@@ -2146,6 +2483,8 @@ def build_shot_requests(
             "subject_motion": str(anchor.get("subject_motion") or "").strip()[:80],
             "sound_cue": str(anchor.get("sound_cue") or "").strip()[:40],
             "image_timing": str(anchor.get("image_timing") or "start").strip()[:8] or "start",
+            "image_source": str(anchor.get("image_source") or ""),
+            "clip_end": str(anchor.get("clip_end") or ""),
             "video_beats": anchor.get("video_beats") or [],
             # 图片所在拍的景别（`image_beat` 选拍结果）：可观测「图片构图跟拍」是否生效。
             # 环境镜走 `_environment_scene_spec`（构图＝环境）⇒ 不算生效，记空。
@@ -2153,6 +2492,8 @@ def build_shot_requests(
             "original_index": anchor.get("original_index", index),
             "anchor": final_anchor,
             "scene_key": str(anchor.get("scene_key") or ""),
+            "locale": str(anchor.get("scene_locale") or ""),
+            "anchor_offset": anchor.get("anchor_offset"),
             "image_diagnostics": dict(_shot_diag),
         })
     if not compiled:
@@ -2167,15 +2508,20 @@ def build_shot_requests(
         "subject_motion": item["subject_motion"],
         "sound_cue": item["sound_cue"],
         "image_timing": item["image_timing"],
+        "image_source": item["image_source"],
+        "clip_end": item["clip_end"],
         "video_beats": item["video_beats"],
         "original_index": item["original_index"],
         "scene_key": item["scene_key"],
     } for item in compiled]
+    if continuity_locale is not None:
+        for anchor_dict, item in zip(anchor_dicts, compiled):
+            anchor_dict.update(locale=item["locale"], anchor_offset=item["anchor_offset"])
     sp = shot_plan.build_shot_plan(
-        anchor_dicts, clean, sequence_id=sequence_id,
+        anchor_dicts, story_text, sequence_id=sequence_id,
         total_s=total_s, caps_duration=caps_duration, main_actors=main_actors,
         # 同上：合并已在 `prepare_storyboard_anchors` 落过一次。
-        max_shot_seconds=0,
+        max_shot_seconds=0, continuity_locale=continuity_locale,
     )
     requests = [item["request"] for item in compiled]
     # 第 167 刀（C）：首轮 prepare 丢的槽（定位失败/幽灵重复）并进同一告警通道。
@@ -2247,37 +2593,7 @@ def build_shot_requests(
             actual_actors, anchor_subjects, frame_subjects, main_actors,
             anchor_text=str(current_anchor.get("anchor") or ""), beats=shot.video_beats,
         )
-        # 视频参考恒为图片1=本镜分镜图、图片2+=出场角色身份底图；场景图与当前状态图只供图片阶段。
-        video_character_refs: list[dict]
-        missing_character_refs: list[str]
-        if reference_form == "local":
-            video_character_refs, missing_character_refs = [], []
-        else:
-            from pathlib import Path
-
-            raw_images = ctx.get("character_base_images")
-            configured_images = raw_images if isinstance(raw_images, dict) else {}
-            available_images = {
-                str(name): str(source)
-                for name, source in configured_images.items()
-                if str(source or "").strip() and Path(str(source)).is_file()
-            }
-            video_character_refs, missing_character_refs = shot_plan.bind_character_images(
-                shot_characters, available_images,
-            )
-        # T15（2026-11-24）：声明侧唯一判据——参考图**真的会**被前端提交吗？
-        # 只回答接线与否（不改 `reference_form` 本身）；原因随 trace 落盘，不许静默降级。
-        role_refs = [
-            str(ref.get("name") or "").strip()
-            for ref in video_character_refs if ref.get("has_base_image")
-        ]
-        refs_wired, refs_wired_reason = scene_illustration.reference_wiring(
-            reference_form,
-            video_mode="shots",
-            reference_slots=int((caps or {}).get("reference_slots") or 0),
-            role_refs=role_refs,
-            video_channel=video_channel,
-        )
+        refs_wired, refs_wired_reason = False, "form_local_img1_only"
         if index == 0:
             # 可见性（用户 2026-11-20：「我怎么知道什么时候用的是 ComfyUI、什么时候是云端 key」）：
             # 每轮第一条就报一次生效形态与来源，别让用户在成片阶段才猜出来。
@@ -2289,56 +2605,20 @@ def build_shot_requests(
                 refs_wired=refs_wired, refs_wired_reason=refs_wired_reason,
                 cast=len(shot_characters),
             )
-        bound_names = {str(ref.get("name") or "") for ref in video_character_refs}
         request["shot_reference_form"] = reference_form
         # 来源：manual＝用户在「参考形态」里选的；auto＝按槽级通道判（全开＝纯 ComfyUI）。
         request["shot_reference_form_source"] = reference_form_source
         request["shot_characters"] = shot_characters
         request["shot_prompt_actors"] = actual_actors
-        request["shot_character_refs"] = video_character_refs
-        request["shot_missing_character_refs"] = missing_character_refs
-        request["shot_unbound_characters"] = [
-            name for name in shot_characters if name not in bound_names
-        ]
+        request["shot_character_refs"] = []
+        request["shot_missing_character_refs"] = []
+        request["shot_unbound_characters"] = shot_characters
+        request["shot_scene_reference"] = {}
+        request["shot_image_references"] = []
+        request["shot_character_references"] = []
         spec = dict(compiled[index]["scene_spec"])
-        scene_key = str(shot.scene_key or current_anchor.get("scene_key") or "")
-        scene_result = scene_refs.get(scene_key, {})
-        scene_material = {
-            "kind": "scene", "name": scene_key,
-            "status": str(scene_result.get("status") or "failed"),
-            "image_path": str(scene_result.get("image_path") or ""),
-        } if reference_form == "cloud" else {}
-        image_materials: list[dict] = []
-        if scene_material.get("image_path"):
-            image_materials.append({"kind": "scene", "name": scene_key,
-                                    "status": scene_material.get("status", "generated"),
-                                    "image_path": scene_material["image_path"]})
-        for name in shot_characters:
-            material = character_refs.get(f"{scene_key}:{name}", {})
-            if material.get("image_path"):
-                image_materials.append({"kind": "character", "name": name,
-                                        "status": material.get("status", "generated"),
-                                        "image_path": material["image_path"]})
-        material_failed = reference_form == "cloud" and (
-            not scene_material.get("image_path")
-            or any(not character_refs.get(f"{scene_key}:{name}", {}).get("image_path")
-                   for name in shot_characters)
-        )
-        image_mode = "text2img"
-        if reference_form == "cloud" and image_materials and not material_failed:
-            from app.services import shot_references
-
-            if shot_references.supports_img2img(ctx, repo_id):
-                image_mode = "img2img"
-            else:
-                sp.warnings.append(f"镜 {index} 图片模板不支持 img2img，参考物料不提交")
-        request["shot_scene_reference"] = scene_material
-        request["shot_image_references"] = image_materials
-        request["shot_character_references"] = [
-            material for material in image_materials if material["kind"] == "character"
-        ]
-        spec["image_mode"] = image_mode
-        compiled[index]["scene_spec"]["image_mode"] = image_mode
+        spec["image_mode"] = "text2img"
+        compiled[index]["scene_spec"]["image_mode"] = "text2img"
         shot_diag = compiled[index].get("image_diagnostics") or {}
         image_diagnostics = {
             "strategy": str(shot_diag.get("strategy") or "unknown"),
@@ -2349,18 +2629,10 @@ def build_shot_requests(
         }
         run_trace.emit(
             ctx, "illustration.reference_material", shot_index=index,
-            image_mode=image_mode, scene_key=scene_key, material_failed=material_failed,
-            materials=image_materials, image_diagnostics=image_diagnostics,
+            image_mode="text2img", scene_key=shot.scene_key, material_failed=False,
+            materials=[], image_diagnostics=image_diagnostics,
             refs_wired=refs_wired, refs_wired_reason=refs_wired_reason,
         )
-        if index == 0:
-            run_trace.emit(
-                ctx, "illustration.reference_material_summary", form=reference_form,
-                scene_refs={key: str(value.get("status") or "failed")
-                            for key, value in scene_refs.items()},
-                character_refs={key: str(value.get("status") or "failed")
-                                for key, value in character_refs.items()},
-            )
         # 动作归属守卫（2026-11-11 用户实锤）：`手腕被拽`/`手探出画面` 这类没有
         # 施动者或身体部位归属的拍，直接报给调用方；NSFW 器官/性状态必须点名。
         beat_text = "\n".join(
@@ -2380,10 +2652,6 @@ def build_shot_requests(
                 ctx, "illustration.shot_ownership",
                 shot_index=shot.shot_index, errors=ownership_errors,
             )
-        # 声明 ↔ 实图同源：只声明本镜确有底图、且视频模板能接收的角色参考。
-        if refs_wired:
-            spec["role_refs"] = role_refs
-            spec["role_ref_bindings"] = video_character_refs
         request["scene_spec"] = spec
         spec["shot_duration_s"] = shot.duration_s
         spec["shot_framing"] = shot.framing
@@ -2408,18 +2676,9 @@ def build_shot_requests(
         if shot.shot_type == "establish":
             # 环境空镜：有机位运动 ⇒ 一条连续路径；纯固定 ⇒ 固定机位（主体只有环境/群演）。
             spec["shot_camera"] = shot.transition_desc
-            request["video_request"] = _vp_mod.build_video_request(
-                mode=("shot_establish_move" if shot.transition_desc else "shot_establish"),
-                spec=spec, video_config=request.get("video_config") or {},
-                pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
-                lang=_output_lang(ctx),
-            )
+            mode = "shot_establish_move" if shot.transition_desc else "shot_establish"
         elif shot.shot_type == "cut":
-            request["video_request"] = _vp_mod.build_video_request(
-                mode="shot_cut", spec=spec, video_config=request.get("video_config") or {},
-                pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
-                lang=_output_lang(ctx),
-            )
+            mode = "shot_cut"
         elif shot.shot_type in ("move", "move_single"):
             spec["shot_camera"] = shot.transition_desc
             spec["shot_narrative"] = str(current_anchor.get("anchor") or "")
@@ -2427,14 +2686,31 @@ def build_shot_requests(
                 window = ""
                 if shot.start_offset is not None and shot.end_offset is not None:
                     start = max(0, shot.start_offset - len(shot.start_anchor))
-                    window = clean[start:shot.end_offset].strip()
+                    window = story_text[start:shot.end_offset].strip()
                 spec["shot_narrative"] = window or shot.transition_desc
-            request["video_request"] = _vp_mod.build_video_request(
-                mode="shot_move_single", spec=spec,
-                video_config=request.get("video_config") or {},
-                pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
-                lang=_output_lang(ctx),
-            )
+            mode = "shot_move_single"
+        else:
+            continue
+        request["video_request"] = _vp_mod.build_video_request(
+            mode=mode, spec=spec,
+            video_config=request.get("video_config") or {},
+            pending_frame=True, skeleton=_video_skeleton_for(ctx, "climax"), caps=caps,
+            lang=_output_lang(ctx),
+        )
+    directed = video_director_model.direct_storyboard(
+        ctx, sp, director_anchors, story_text, lang=_output_lang(ctx), registered_names=main_actors,
+        scene_specs=[{
+            **request.get("scene_spec", {}), "director_cast": request.get("shot_characters", []),
+        } for request in requests],
+    )
+    if directed:
+        for index, request in enumerate(requests):
+            if request.get("video_request"):
+                request["video_request"] = _compile_storyboard_video(
+                    ctx, mode=request["video_request"]["mode"], spec=request["scene_spec"],
+                    video_config=request.get("video_config") or {}, caps=caps, pending_frame=True,
+                    directed=directed, shot_index=index,
+                )
     for warning in sp.warnings:
         run_trace.emit(ctx, "illustration.shot_plan", status="warning", warning=warning)
     # 全文覆盖残余缺口（第 113 刀）：判据补段后仍未覆盖的段必须显式告警，不静默跳段。
@@ -2455,4 +2731,5 @@ def build_shot_requests(
             for item in sp.items
         ],
     )
+    _emit_director_audit(ctx, sp, director_anchors, story_text, requests, reference_pending=True, directed=directed)
     return requests

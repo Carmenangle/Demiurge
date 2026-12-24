@@ -561,6 +561,8 @@ def list_templates() -> list[dict]:
 
 
 def get_template(template_id: str) -> dict | None:
+    if not template_id or any(c in template_id for c in ("/", "\\", ":")):
+        return None
     p = _path(template_id)
     if not p.exists():
         return None

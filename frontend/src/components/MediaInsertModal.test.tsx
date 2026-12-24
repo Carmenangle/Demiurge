@@ -417,8 +417,8 @@ describe("MediaInsertModal 生图时点标签（2026-11-08：首尾帧 → 全�
 
     const start = html.indexOf("生图时点");
     const group = html.slice(start, html.indexOf("生图提示词模式", start));
-    expect(group).toContain("全局模式");
-    expect(group).toContain("按剧情分镜拆成多支视频");
+    expect(group).toContain("全局模式·分镜序列");
+    expect(group).toContain("按剧情划分视频段");
     expect(group).toContain("分镜序列");
     expect(group).not.toContain("首尾帧模式");
   });
@@ -453,10 +453,9 @@ describe("MediaInsertModal 槽级通道开关的可达性（第 134 刀）", () 
     expect(html).toContain("关闭＝用设置里的云端视频模型");
   });
 
-  it("云端分镜视频写明图片1=本镜分镜图、图片2+=角色身份底图", () => {
+  it("云端视频标明单图直出和场景联动的两种输入", () => {
     const html = render({ ...shots, slotTemplates: { video: false } });
-    expect(html).toContain("云端视频图片1=本镜分镜图，图片2+=出场角色身份底图");
-    expect(html).toContain("不生成独立尾帧");
+    expect(html).toContain("单图直出使用分镜图，场景联动使用房间图与角色状态图");
     expect(html).not.toContain("需要严格首尾帧请用 ComfyUI 本地工作流");
   });
 
@@ -465,8 +464,8 @@ describe("MediaInsertModal 槽级通道开关的可达性（第 134 刀）", () 
     expect(slotInput(html, "img2img")).not.toContain("disabled");
     expect(slotInput(html, "reference")).not.toContain("disabled");
     expect(slotInput(html, "inpaint")).toContain("disabled");
-    expect(html).toContain("场景图进入 base_image");
-    expect(html).toContain("场景图在前、角色状态图在后");
+    expect(html).toContain("场景联动用图生图模板制作角色状态参考图");
+    expect(html).toContain("新场景联动在视频工作流中绑定参考图");
     expect(html).not.toContain("全局分镜恒文生图");
   });
 
@@ -493,36 +492,35 @@ describe("MediaInsertModal 槽级通道开关的可达性（第 134 刀）", () 
 
   // 第 135 刀：auto 的真源换成**槽级通道**（全开＝纯 ComfyUI）。旧文案「按对话模型有没有
   // 云端 key 判」已废——用云端 LLM 写剧情是常态，按 key 判等于恒云端，用户照旧说明配置会得到相反结果。
-  it("参考形态自动档按槽级开关判，不再提「云端 key」", () => {
+  it("场景联动的自动档按槽级开关判，不再提「云端 key」", () => {
     const html = render(shots);
-    const start = html.indexOf("参考形态");
+    const start = html.indexOf("场景联动");
     const block = html.slice(start, html.indexOf("生图提示词模式", start));
-    expect(block).toContain("开关全开判为「纯 ComfyUI」");
-    expect(block).toContain("关了任一个（该槽改走云端模型）判为「云端」");
+    expect(block).toContain("开关全开判为「单图直出」");
+    expect(block).toContain("关了任一个（该槽改走云端模型）判为「场景联动」");
     expect(block).not.toContain("配了云端 key");
     expect(block).not.toContain("有没有云端 key");
   });
 
-  it("分镜序列 + 云端档：图片阶段与视频阶段分别声明实际参考合同", () => {
+  it("场景联动把房间和角色图直接绑定到视频", () => {
     const html = render({ ...shots, referenceForm: "cloud" });
-    const start = html.indexOf("参考形态");
+    const start = html.indexOf("场景联动");
     const block = html.slice(start, html.indexOf("生图提示词模式", start));
-    expect(block).toContain("场景图+角色状态图进入 img2img/reference");
-    expect(block).toContain("图片1=本镜分镜图、图片2+=出场角色身份底图");
-    expect(block).toContain("物料失败时图片阶段如实回落文生图");
-    expect(block).not.toContain("尚未接线");
-    expect(block).not.toContain("图片2=场景");
+    expect(block).toContain("场景图和角色状态图直接生成视频");
+    expect(block).toContain("图片1是房间布局，图片2起是角色和服装");
+    expect(block).toContain("多套服装横向拼接，按从左往右编号");
+    expect(block).toContain("场景图缺失时");
   });
 
   it("分镜序列：写明首尾帧已搁置且旧实现只兼容老作品", () => {
     const html = render(shots);
-    expect(html).toContain("首尾帧已搁置");
-    expect(html).toContain("旧实现仅用于兼容老作品");
+    expect(html).toContain("单图直出可选开场或中段的一拍作为分镜图");
+    expect(html).toContain("整楼首尾帧仅用于兼容老作品");
   });
 
   it("整楼首尾帧长片：保留旧图片1/2与图片3+合同", () => {
     const html = render({ firstlast: true, shotSequence: false, referenceForm: "cloud" });
-    const start = html.indexOf("参考形态");
+    const start = html.indexOf("场景联动");
     const block = html.slice(start, html.indexOf("生图提示词模式", start));
     expect(block).toContain("图片1/2=首尾帧、图片3+=出场角色对应状态底图");
     expect(block).not.toContain("尚未接线");

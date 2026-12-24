@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from app.services import capability_registry, plan_validator, structured_output
+from app.services import capability_registry, fabric_delivery, plan_validator, structured_output
 from app.services.structured_contracts import GenerationPlan
 
 _LOG = logging.getLogger("uvicorn.error")
@@ -26,7 +26,7 @@ _EXPLICIT = (
     "做个执行计划", "自动完成", "帮我安排", "批处理",
 )
 # 规模词：批量/全部/... 或 ≥2 的数量词（一张/一个不算——那可能只是单次生成）
-_SCALE_RE = re.compile(r"批量|分批|逐批|全部|所有|每个|每张|每条|每款|各套|各个|各张|各条|各款|一批|[2-9\d二三四五六七八九十百千]+\s*(张|个|条|款)")
+_SCALE_RE = re.compile(r"批量|分批|逐批|全部|所有|每个|每张|每条|每款|各套|各个|各张|各条|各款|一批|这批|那批|[2-9\d二三四五六七八九十百千]+\s*(张|个|条|款)")
 # 资产/生成动作：与规模词共现才算委派（剧情内单次创作不抢）
 _ACTION_RE = re.compile(
     r"出\s*[0-9一二两三四五六七八九十百千]*\s*张|出图|生图|生成图片|生成视频|提交|导入|整理|建仓|"
@@ -42,6 +42,8 @@ def is_delegation_intent(text: str) -> bool:
     source = (text or "").strip()
     if not source or _QUESTION_RE.search(source):
         return False
+    if plan_validator.requires_repaint(source):
+        return True
     # 「生图提示词」是提示词的定语不是生成动作（2026-09-11 实锤：讨论型请求被
     # 「生图」二字拽进机械计划，撞死在 submit/collect 校验上）。单一属主在
     # plan_validator.strip_prompt_compounds，此处复用同一剥法。
@@ -86,6 +88,11 @@ _CARD_DELIVERY_RE = re.compile(
     r"|(把|将)[^。！!？?\n]{0,12}(内嵌世界书|世界书)[^。！!？?\n]{0,8}(独立|外拆|拆分|迁移)")
 
 
+def is_workspace_file_intent(text: str) -> bool:
+    """当前工作区的明确文件交付，用注册的文件工具进入自由循环。"""
+    return fabric_delivery.contract(text or "") == "workspace_file"
+
+
 def is_doc_delegation_intent(text: str) -> bool:
     """文档交付强命令判定：明确要求产出文档即委派智能编造。
 
@@ -96,7 +103,9 @@ def is_doc_delegation_intent(text: str) -> bool:
     source = (text or "").strip()
     if not source or _QUESTION_RE.search(source):
         return False
-    return bool(_DOC_DELIVERY_RE.search(source) or _CARD_DELIVERY_RE.search(source))
+    delivery = fabric_delivery.contract(source)
+    return bool(_DOC_DELIVERY_RE.search(source) or _CARD_DELIVERY_RE.search(source)
+                or (delivery and delivery != "workspace_file"))
 
 
 # 设计讨论型（2026-09-11 实锤）：「参考文档跟我讨论各服装的生图提示词」既不是委派

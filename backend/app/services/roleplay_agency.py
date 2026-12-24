@@ -23,8 +23,10 @@ from app.services import (
     agency,
     builtin_agents,
     character_state,
+    narrative_world_state,
     narrative_memory,
     narrative_store,
+    prompt_clean,
     scene_illustration,
 )
 from app.services.scene_illustration import Renderer, SceneRequest
@@ -173,7 +175,12 @@ def extract_status_snapshot(reply: str) -> str:
     think 内的预写草稿不参与提取（先剥 think，防草稿顶替真身）。
     """
     matches = _STATUS_TAG_RE.findall(strip_think(reply or ""))
-    return matches[-1].strip() if matches else ""
+    if not matches:
+        return ""
+    snapshot = matches[-1].strip()
+    # `<status>状态栏</status>` 是协议示例的字面回显，不是状态真源。
+    # 只丢弃整块占位，正常状态文本仍按原样保存并展示。
+    return "" if prompt_clean.is_protocol_placeholder(snapshot, "status") else snapshot
 
 
 def ensure_status_snapshot(reply: str, previous_snapshot: str) -> str:
@@ -234,6 +241,8 @@ class AgencyDeps:
     events_enabled: bool = True
     event_names: tuple[str, ...] = ()
     event_sources: tuple[str, ...] = ()
+    # 回合级导演裁决。None 保留旧调用面的兼容行为。
+    story_director_decision: narrative_world_state.StoryDirectorDecision | None = None
     # ③ 条目维护 Agent（curator）：默认每轮启用；剧情后 LLM 抽新知识 → index_fn 写库（只增不改）。
     curator_system: str = builtin_agents.CURATOR_SYSTEM
     curator_temperature: float = builtin_agents.CURATOR_TEMPERATURE
@@ -377,16 +386,25 @@ def _event_catalog_text(deps: AgencyDeps) -> str:
 
     清单为空 ⇒ 返回空串：世界 Agent 只做 NPC 行动与用户行动裁定，不伪造事件来源。
     """
-    if not deps.event_names and not deps.event_sources:
+    if not deps.events_enabled:
         return ""
+    director = deps.story_director_decision
+    names = deps.event_names
+    sources = deps.event_sources
+    if director is not None:
+        if not director.incident_budget:
+            return ""
+        sources = tuple(row.source for row in director.selected_incidents)
+        blocked = dict(director.blocked_actors)
+        names = tuple(name for name in names if name not in blocked)
     parts = []
-    if deps.event_names:
+    if names:
         parts.append("【可登门角色清单（who 只能从中选，不得自创）】\n"
-                     + "\n".join(f"- {name}" for name in deps.event_names))
-    if deps.event_sources:
+                     + "\n".join(f"- {name}" for name in names))
+    if sources:
         parts.append("【可用事件锚点（source 必须逐字引用条目名或编号）】\n"
-                     + "\n".join(f"- {source}" for source in deps.event_sources))
-    return "\n\n" + "\n\n".join(parts)
+                     + "\n".join(f"- {source}" for source in sources))
+    return "\n\n" + "\n\n".join(parts) if parts else ""
 
 
 def _name_hit(name: str, names: tuple[str, ...]) -> bool:
@@ -398,24 +416,24 @@ def _name_hit(name: str, names: tuple[str, ...]) -> bool:
         candidate = (item or "").strip()
         if not candidate:
             continue
-        if (len(probe) >= 2 and probe in candidate) or (len(candidate) >= 2 and candidate in probe):
+        if probe == candidate or (len(probe) >= 2 and probe in candidate) or (len(candidate) >= 2 and candidate in probe):
             return True
     return False
 
 
 def _event_source_hit(source: str, sources: tuple[str, ...]) -> bool:
-    """事件来源命中：source 包含某条目名，或包含该条目名里的编号（如 E3）。"""
+    """接受条目名、条目标题简写或完整编号。"""
     probe = (source or "").strip()
     if not probe:
         return False
     for entry in sources:
         if not entry:
             continue
-        if entry in probe:
+        if entry == probe or (len(probe) > 2 and entry.startswith(probe + "·")):
             return True
-        for token in re.findall(r"[A-Za-z]+\d+|\d+", entry):
-            if len(token) >= 2 and token in probe:
-                return True
+        number = re.match(r"^[A-Za-z]+\d+", entry)
+        if number and number.group().casefold() == probe.casefold():
+            return True
     return False
 
 
@@ -428,6 +446,8 @@ def consult_world(
     affinity 是兼容旧单角色状态的好感度快照；多角色优先用 deps.affinities。失败/空提案/门控关返回 []。
     2026-10-21：提案分 npc / event / user_action 三类；event 的 who/source 必须命中当前
     世界书来源清单（机械校验，防凭空造人），events_enabled=False 或清单为空时事件降级关闭。
+    有回合级 StoryDirectorDecision 时，先按同一合同批量过滤并扣除行动/事件额度，
+    再进入旧裁判。旧调用未提供 decision 时保留历史行为。
     """
     if not core.strip() or not scene.strip():
         _trace(deps, "agent.skipped", agent="world", reason="missing_context")
@@ -442,9 +462,22 @@ def consult_world(
         return []
     try:
         state = f"\n\n【当前动态状态】\n{deps.state_context}" if deps.state_context.strip() else ""
+        director = deps.story_director_decision
+        director_text = ""
+        if director is not None:
+            npc_candidates = ("未记录在场清单，依据当前场景与角色 core 判断"
+                              if director.allow_unlisted_actors else
+                              json.dumps(list(director.eligible_actors), ensure_ascii=False))
+            director_text = (
+                "\n\n【Story Director 本轮准入】\n"
+                f"可行动角色：{npc_candidates}\n"
+                f"行动额度：{director.action_budget}；事件额度：{director.incident_budget}\n"
+                f"阻断角色：{json.dumps(list(director.blocked_actors), ensure_ascii=False)}\n"
+                "用户行动裁定独立于 NPC 与事件额度。"
+            )
         user = (f"【在场角色 core】\n{core}{state}\n\n【当前场景】\n{scene}\n\n"
                 f"【角色好感度】{json.dumps(gate_affinities, ensure_ascii=False)}"
-                f"{_event_catalog_text(deps)}")
+                f"{_event_catalog_text(deps)}{director_text}")
         _trace(deps, "agent.started", agent="world")
         _trace(deps, "model.request", agent="world", model=chat_model,
                messages=[{"role": "system", "content": deps.world_system},
@@ -460,8 +493,60 @@ def consult_world(
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         _trace(deps, "agent.error", agent="world", error=str(exc))
         return []
+    raw_items = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    director = deps.story_director_decision
+    if director is not None:
+        candidates: list[dict[str, Any]] = []
+        for index, item in enumerate(raw_items):
+            candidate = dict(item)
+            raw_event = item.get("event")
+            event_fields = raw_event if isinstance(raw_event, dict) else {}
+            kind = str(item.get("kind") or "npc").strip().lower()
+            if kind == "event":
+                for key in ("who", "source", "incident_id", "timing", "stakes", "cooldown_key"):
+                    if not candidate.get(key) and event_fields.get(key):
+                        candidate[key] = event_fields[key]
+                source = candidate.get("source")
+                who_value = candidate.get("who")
+                actor_value = candidate.get("actor")
+                who = who_value.strip() if isinstance(who_value, str) else ""
+                actor = actor_value.strip() if isinstance(actor_value, str) else ""
+                who = who or actor
+                canonical = [entry for entry in deps.event_sources
+                             if isinstance(source, str) and _event_source_hit(source, (entry,))]
+                if (not deps.events_enabled or len(canonical) != 1
+                        or (actor and actor != who)
+                        or (bool(who) or bool(deps.event_names)) and who not in deps.event_names):
+                    _trace(deps, "world.rejected", index=index, kind="event", reason="event_not_allowed")
+                    candidate["source"] = None
+                else:
+                    candidate["source"] = canonical[0]
+                    candidate["actor"] = candidate["who"] = who
+            candidates.append(candidate)
+        batch = narrative_world_state.validate_world_proposals(
+            candidates, decision=director, allowed_event_sources=deps.event_sources,
+        )
+        for index, reason in batch.rejected:
+            _trace(deps, "world.rejected", index=index, reason=f"story_director:{reason}")
+        director_verdicts = []
+        for accepted in batch.accepted:
+            prop = agency.Proposal(
+                actor=accepted.actor or "世界", intent=accepted.intent, difficulty=accepted.difficulty,
+                min_affinity=accepted.min_affinity if accepted.kind == "npc" else 0.0,
+                basis=accepted.basis, goal=accepted.goal, kind=accepted.kind, who=accepted.who,
+                source=accepted.source, timing=accepted.timing, stakes=accepted.stakes,
+            )
+            actor_affinity = deps.affinities.get(prop.actor, fallback_affinity) if prop.kind == "npc" else 0.0
+            director_verdicts.append(agency.judge(prop, actor_affinity, rng=deps.rng))
+        _trace(deps, "world.proposal", accepted=len(batch.accepted), rejected=len(batch.rejected),
+               action_budget_remaining=batch.action_budget_remaining,
+               incident_budget_remaining=batch.incident_budget_remaining)
+        _trace(deps, "agent.completed", agent="world", proposal_count=len(director_verdicts),
+               verdicts=[vars(v) for v in director_verdicts])
+        return director_verdicts
+
     verdicts: list[agency.Verdict] = []
-    for item in data if isinstance(data, list) else []:
+    for item in raw_items:
         if not isinstance(item, dict):
             continue
         kind = str(item.get("kind") or "npc").strip().lower()

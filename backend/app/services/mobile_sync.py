@@ -101,6 +101,7 @@ def _download(cfg: dict, dest: Path) -> None:
     with httpx.Client(
         timeout=httpx.Timeout(120.0, connect=8.0), trust_env=False,
         follow_redirects=False,
+        verify=mobile_remote.tls_verify(cfg.get("tls_cert", "")),
     ) as client:
         with client.stream("GET", url, headers=headers) as resp:
             if resp.status_code != 200:

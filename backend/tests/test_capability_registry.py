@@ -90,8 +90,10 @@ def test_submit_batch单条失败隔离(monkeypatch):
     from app.services.workflow_submission import WorkflowSubmissionError
 
     calls: list[dict] = []
+    monkeypatch.setattr("app.services.template_store.list_templates", lambda: [])
 
-    def fake(template_id, values, prompt, url, client_id="", loras=None, lora_mode="single"):
+    def fake(template_id, values, prompt, url, client_id="", loras=None, lora_mode="single", *,
+             batch=None, cancel_event=None):
         calls.append(values)
         if values.get("seed") == 2:
             raise WorkflowSubmissionError(400, "ComfyUI 未运行，请先启动")

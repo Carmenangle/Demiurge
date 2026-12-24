@@ -554,6 +554,7 @@ def finalize_workflow_batch(
                     subfolder=str(video.get("subfolder", "")),
                     type=str(video.get("type", "output")),
                     url=comfyui_url,
+                    subdir=image_store.MEDIA_DIRS["video"],
                     idempotency_key=key,
                 )
                 shown = view_urls.local_view(path)

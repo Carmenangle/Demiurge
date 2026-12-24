@@ -63,6 +63,57 @@ def store(tmp_path, monkeypatch):
     capability_sandbox._reset_for_tests()
 
 
+def test_整批批准交给后台_一次提交并自动采集(store, monkeypatch):
+    from app.services import agent_fabric, fabric_checkpoint, fabric_loop, template_store
+
+    root = store["path"].parent
+    source, doc, out = root / "source", root / "prompts.md", root / "works"
+    source.mkdir()
+    doc.write_text("test", encoding="utf-8")
+    out.mkdir()
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", root / "templates")
+    template = template_store.save_template({"name": "录屏重绘模板"})
+    params = {"source_dir": str(source), "prompt_path": str(doc), "template_id": template["id"],
+              "url": "http://127.0.0.1:18188", "variants": []}
+    action_hash = fabric_loop.action_fingerprint("workflow.submit_batch", params)
+    pending = {"id": "fabric:chat", "thread_id": "chat", "status": "awaiting_approval",
+               "pending_tool": "workflow.submit_batch", "pending_params": params,
+               "pending_action_hash": action_hash}
+    monkeypatch.setattr(fabric_checkpoint, "pending", lambda **_: [pending])
+    monkeypatch.setattr(fabric_checkpoint, "delete", lambda _id: None)
+    monkeypatch.setattr(fabric_loop, "run_loop", lambda **_: pytest.fail("批准后不应重新调用模型"))
+    calls = []
+
+    def submit(**kw):
+        calls.append(("submit", kw))
+        return {"submitted": 1, "failed": 1, "results": [
+            {"ok": True, "prompt_id": "fake-receipt"}, {"ok": False, "detail": "缺提示词"}]}
+
+    def collect(**kw):
+        calls.append(("collect", kw))
+        assert kw["submit_result"]["results"][0]["prompt_id"] == "fake-receipt"
+        return {"collected": 1, "results": [{"ok": True, "prompt_id": "fake-receipt", "file": "fake.png"}]}
+
+    monkeypatch.setattr(capability_handlers, "submit_batch", submit)
+    monkeypatch.setattr(capability_handlers, "collect_comfy_outputs", collect)
+    with pytest.raises(ValueError, match="参数已变化"):
+        plan_tasks.enqueue_approved_repaint(
+            {**params, "prompt_path": str(root / "another.md")}, action_hash=action_hash,
+            output_dir=str(out), repo_id="chat")
+    response = agent_fabric._fabric_approval_word("批准", {"thread_id": "chat"}, str(out), [])
+    assert response and "不需要再批准" in response["result_text"] and not calls
+    task = plan_tasks._claim_next()
+    with pytest.raises(ValueError, match="一次性批准"):
+        plan_tasks.approve_task(task["id"])
+    plan_tasks._run_task(task, threading.Event())
+    assert [name for name, _ in calls] == ["submit", "collect"]
+    assert calls[0][1]["source_dir"] == str(source) and calls[1][1]["repo_id"] == "chat"
+    assert plan_tasks.get_task(task["id"])["status"] == "partial"
+    again = agent_fabric._fabric_approval_word("批准", {"thread_id": "chat"}, str(out), [])
+    assert again and "未重复提交" in again["result_text"]
+    assert plan_tasks._claim_next() is None
+
+
 def _plan(steps, *, intent="测试计划", max_gpu=8):
     from app.services.plan_tasks import _step_level
     return GenerationPlan(
@@ -389,23 +440,109 @@ def test_取消queued任务(store, fake_capabilities):
     assert plan_tasks.get_task(task_id)["status"] == "cancelled"
 
 
+def test_计划取消沿持久回执撤回已入队任务_即使采集已失败(store, monkeypatch):
+    from app.services import comfyui_client, template_store
+
+    root = store["path"].parent
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", root / "templates")
+    tid = template_store.save_template({"name": "重绘模板"})["id"]
+    params = {"source_dir": str(root / "source"), "prompt_path": str(root / "p.md"), "template_id": tid,
+              "url": "http://localhost:18188", "variants": []}
+    task_id = plan_tasks.enqueue_approved_repaint(
+        params, action_hash=plan_tasks._repaint_hash(params), output_dir=str(root), repo_id="test")["task_id"]
+    with plan_tasks.get_connection() as db:
+        db.execute("update plan_tasks set status='partial' where id=?", (task_id,))
+        db.execute("update plan_task_steps set status='done', outputs_json=? where task_id=? and step_id='submit'",
+                   (json.dumps({"results": [{"ok": True, "prompt_id": "owned"}]}), task_id))
+    called = []
+    monkeypatch.setattr(comfyui_client, "cancel_plan_prompts", lambda url, **kw: called.append((url, kw)) or True)
+    assert plan_tasks.cancel_task(task_id)
+    assert called == [(params["url"], {"prompt_ids": {"owned"}, "client_ids": set()})]
+    assert plan_tasks.get_task(task_id)["status"] == "cancelled"
+
+
+def test_批量提交中途取消不继续提交后续变体(monkeypatch):
+    from app.services import workflow_repaint_inputs
+
+    event = threading.Event()
+    monkeypatch.setattr(capability_handlers, "resolve_template_id", lambda name: name)
+    api = {key: {"inputs": {"field": ""}} for key in ("a", "b", "c", "d")}
+    bindings = [{"node_id": key, "field": "field", "binding": binding}
+                for key, binding in zip(api, ("base_image", "mask_image", "auxiliary_image", "prompt"))]
+    monkeypatch.setattr(capability_handlers.BatchTemplateSubmission, "get",
+                        lambda *_: ({"exposed": bindings}, api, "http://localhost"))
+    monkeypatch.setattr(workflow_repaint_inputs, "collect",
+                        lambda *_: ([{"name": "one", "size": (1, 1)}, {"name": "two", "size": (1, 1)}], []))
+    monkeypatch.setattr(workflow_repaint_inputs, "materialize",
+                        lambda *_: {f["binding"]: "test" for f in bindings})
+    calls = []
+
+    def submit(*args, **kw):
+        calls.append(args)
+        event.set()  # 已发的请求稍后返回；仍应保留这一条回执供撤回。
+        return {"prompt_id": "accepted"}
+
+    monkeypatch.setattr(capability_handlers, "submit_template", submit)
+    result = capability_handlers.submit_batch("t", [], source_dir="s", prompt_path="p", cancel_event=event)
+    assert len(calls) == 1
+    assert result["results"] == [{"name": "one", "prompt_id": "accepted", "ok": True}]
+
+
+def test_后台取消在途提交_回执返回后再撤回且不采集(store, monkeypatch):
+    from app.services import comfyui_client, template_store
+
+    root = store["path"].parent
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", root / "templates")
+    tid = template_store.save_template({"name": "重绘模板"})["id"]
+    url = "http://localhost:18188"
+    params = {"source_dir": str(root / "source"), "prompt_path": str(root / "p.md"),
+              "template_id": tid, "url": url, "variants": []}
+    task_id = plan_tasks.enqueue_approved_repaint(
+        params, action_hash=plan_tasks._repaint_hash(params), output_dir=str(root), repo_id="test")["task_id"]
+    claims = iter([plan_tasks._claim_next()])
+    monkeypatch.setattr(plan_tasks, "_claim_next", lambda: next(claims))
+    cleanup = []
+    monkeypatch.setattr(comfyui_client, "cancel_plan_prompts",
+                        lambda base, **kw: cleanup.append((base, kw)) or True)
+
+    def submit(**kw):
+        assert not kw["cancel_event"].is_set()
+        assert not plan_tasks.cancel_task(task_id), "在途时不能声称已确认停止"
+        assert kw["cancel_event"].is_set()
+        return {"submitted": 1, "failed": 0, "results": [{"ok": True, "prompt_id": "late"}]}
+
+    monkeypatch.setattr(capability_handlers, "submit_batch", submit)
+    monkeypatch.setattr(capability_handlers, "collect_comfy_outputs",
+                        lambda **_: pytest.fail("取消后不得采集"))
+    with pytest.raises(StopIteration):  # 只驱动 worker 一轮
+        plan_tasks._worker_loop()
+    assert len(cleanup) == 2
+    assert cleanup[0] == (url, {"prompt_ids": set(),
+                               "client_ids": {plan_tasks._comfy_plan_client_id(task_id, "submit")}})
+    assert cleanup[1][1]["prompt_ids"] == {"late"}
+    assert plan_tasks.get_task(task_id)["status"] == "cancelled"
+    assert not plan_tasks.get_task(task_id)["error"]
+
+
 # ── P4 配方与进度 ────────────────────────────────────────────────────────────
 
-def test_配方固化与实例化(store, fake_capabilities):
-    plan = _plan([PlanStep(id="s1", operation="test.echo", params={"a": "1"})])
+def test_配方固化与实例化(store):
+    plan = _plan([PlanStep(id="s1", operation="worldbook.check_density",
+                           params={"min_role_chars": 1800})])
     task_id = _submit_and_run(store, plan)
     _wait_done(store, task_id)
 
-    recipe = plan_tasks.save_recipe(task_id, name="回显配方")
-    assert recipe["name"] == "回显配方"
+    recipe = plan_tasks.save_recipe(task_id, name="密度检查配方")
+    assert recipe["name"] == "密度检查配方"
     assert recipe["id"] in plan_tasks.list_recipes()
 
     inst = plan_tasks.instantiate_recipe(
         recipe["id"], output_dir=str(store["path"].parent),
-        param_overrides={"s1": {"a": "覆盖值"}})
+        repo_id="current", param_overrides={"s1": {"min_role_chars": 1900}})
     assert inst["deduped"] is False   # 参数不同 → hash 不同 → 允许重投
     task = plan_tasks.get_task(inst["task_id"])
-    assert task["steps"][0]["params"]["a"] == "覆盖值"
+    assert task["steps"][0]["params"]["min_role_chars"] == 1900
+    assert task["steps"][0]["params"]["repo_id"] == "current"
 
 
 def test_list_tasks聚合终态任务_未终态全显示(store):
@@ -594,16 +731,100 @@ def test_含真引用的轨迹仍不固化(store):
                     "ok": True}])
 
 
-def test_草稿配方不能直接重放_保留后可(store):
+def test_草稿配方不能直接重放_机械配方保留后可(store):
     root = str(store["path"].parent)
     recipe = plan_tasks.solidify_steps(
-        intent="固化重放链路", steps=_fabric_steps(root), output_dir=root)
+        intent="固化重放链路", steps=[{"tool": "character.embed_worldbook", "ok": True}],
+        output_dir=root)
     with pytest.raises(ValueError, match="草稿"):
         plan_tasks.instantiate_recipe(recipe["id"], output_dir=root, repo_id="work")
     plan_tasks.keep_recipe(recipe["id"])
     submitted = plan_tasks.instantiate_recipe(recipe["id"], output_dir=root, repo_id="work")
     task = plan_tasks.get_task(submitted["task_id"])
     assert task is not None and task["intent"].startswith("[配方:固化重放链路]")
+
+
+@pytest.mark.parametrize(("tool", "params"), [
+    ("doc.create_repo", {"rel_path": "merged.md", "content": "过时正文"}),
+    ("doc.create_repo", {"rel_path": "merged.md", "content": "旧" * 250}),
+    ("character.upsert_repo", {"card": {"name": "旧卡", "description": "旧" * 250}}),
+    ("worldbook.upsert_repo", {"entries": [{"comment": "旧世界", "content": "旧", "keys": ["旧"]}]}),
+])
+def test_各重放入口都不执行带旧素材的配方(store, monkeypatch, tool, params):
+    from fastapi import HTTPException
+    from app.routers import plans as router
+    from app.services import agent_fabric, repo_meta
+
+    root = str(store["path"].parent)
+    recipe = plan_tasks.solidify_steps(
+        intent="整理作品内容", output_dir=root,
+        steps=[{"tool": tool, "params": params, "ok": True}])
+    recipe = plan_tasks.keep_recipe(recipe["id"])
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: root)
+    monkeypatch.setattr(agent_fabric.run_trace, "emit", lambda *a, **kw: None)
+    assert agent_fabric._recipe_hard_replay(recipe, 1.0, {"repo_id": "new"}, root, []) is None
+    with pytest.raises(ValueError, match="仅.*骨架"):
+        capability_handlers.instantiate_recipe(recipe["id"], output_dir=root, repo_id="new")
+    with pytest.raises(HTTPException, match="仅.*骨架") as exc:
+        router.instantiate_recipe(recipe["id"], router.RecipeInstantiateRequest(
+            output_dir=root, repo_id="new", param_overrides={"s1": {"content": "换个正文"}}))
+    assert exc.value.status_code == 400
+    assert not plan_tasks.list_tasks(output_dir=root)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"s1": {"entries": [{"comment": "旧条目"}]}},
+    {"s1": {"min_role_chars": "不是数字"}},
+    {"another-step": {"limit": 12}},
+])
+def test_重放覆盖参数不能新增素材或未知步骤(store, overrides):
+    root = str(store["path"].parent)
+    recipe = plan_tasks.solidify_steps(
+        intent="当前作品世界书验收", output_dir=root,
+        steps=[{"tool": "worldbook.check_density", "ok": True},
+               {"tool": "character.embed_worldbook", "ok": True}])
+    plan_tasks.keep_recipe(recipe["id"])
+    with pytest.raises(ValueError, match="覆盖|骨架"):
+        plan_tasks.instantiate_recipe(recipe["id"], output_dir=root, repo_id="current", param_overrides=overrides)
+    assert not plan_tasks.list_tasks(output_dir=root)
+
+
+def test_重放没有当前作品时不能借用原作品(store):
+    root = str(store["path"].parent)
+    plan = _plan([PlanStep(id="s1", operation="worldbook.check_density")])
+    tid = _submit_and_run(store, plan)
+    recipe = plan_tasks.save_recipe(tid)
+    with pytest.raises(ValueError, match="当前作品"):
+        plan_tasks.instantiate_recipe(recipe["id"], output_dir=root)
+
+
+def test_已登记的机械重放批准后确实写当前作品而非旧作品(store, monkeypatch):
+    from app.services import character_store, worldbook_store
+
+    root = str(store["path"].parent)
+    monkeypatch.setattr(plan_tasks, "_agent_access_mode", lambda: capability_sandbox.ACCESS_APPROVAL)
+    for repo, name, content in [("old", "旧作角色", "旧世界"), ("current", "新作角色", "新世界")]:
+        capability_handlers.upsert_repo_character(root, {"name": name})
+        character_store.write_work_marker(root, name, repo)
+        book = worldbook_store.repo_snapshot_path(root, repo)
+        book.parent.mkdir(parents=True, exist_ok=True)
+        worldbook_store.save_repo_snapshot(root, repo, {"entries": [{"comment": "开头", "content": content}]})
+    recipe = plan_tasks.solidify_steps(
+        intent="把世界书内嵌进当前作品角色卡", output_dir=root,
+        steps=[{"tool": "character.embed_worldbook", "params": {"repo_id": "old"}, "ok": True}])
+    plan_tasks.keep_recipe(recipe["id"])
+    result = plan_tasks.instantiate_recipe(recipe["id"], output_dir=root, repo_id="current")
+    tid = result["task_id"]
+    plan_tasks._run_task(plan_tasks._claim_next(), threading.Event())
+    assert plan_tasks.get_task(tid)["status"] == "awaiting_approval"
+    plan_tasks.approve_task(tid)
+    plan_tasks._run_task(plan_tasks._claim_next(), threading.Event())
+    assert plan_tasks.get_task(tid)["status"] == "done"
+    old = character_store.card_dir(root, "旧作角色") / character_store.CARD_FILE
+    current = character_store.card_dir(root, "新作角色") / character_store.CARD_FILE
+    assert "新世界" in current.read_text(encoding="utf-8")
+    assert "旧世界" not in current.read_text(encoding="utf-8")
+    assert "新世界" not in old.read_text(encoding="utf-8")
 
 
 def test_配方keep与delete(store):
@@ -619,17 +840,18 @@ def test_配方keep与delete(store):
         plan_tasks.delete_recipe(recipe["id"])
 
 
-def test_重放计划内instantiate_recipe的output_dir由环境归一(store):
+def test_重放计划内instantiate_recipe的作品与目录由环境归一(store):
     root = str(store["path"].parent)
     recipe = plan_tasks.solidify_steps(
         intent="嵌套重放", steps=_fabric_steps(root), output_dir=root)
     plan_tasks.keep_recipe(recipe["id"])
     plan = _plan([PlanStep(id="s1", operation="plan.instantiate_recipe",
-                           params={"recipe_id": recipe["id"]})], intent="编排里重放配方")
-    out = plan_tasks.submit_task(plan, output_dir=root)
+                           params={"recipe_id": recipe["id"], "repo_id": "old"})], intent="编排里重放配方")
+    out = plan_tasks.submit_task(plan, output_dir=root, repo_id="current")
     task = plan_tasks.get_task(out["task_id"])
     params = task["steps"][0]["params"]
     assert params["output_dir"] == root and params["recipe_id"] == recipe["id"]
+    assert params["repo_id"] == "current"
 
 
 def test_migrate_mechanical的base与repo_id由环境归一(store):
@@ -729,6 +951,7 @@ def test_配方列表带出重放分类(monkeypatch):
     """展示层标注：hard=可整条重放 / skeleton=仅骨架复用。分类属主仍是 recipe_match，
     路由只附加不写回存储（写回会让分类随旧存储漂移）。"""
     from app.routers import plans as plans_router
+    from app.services import agent_fabric
 
     progress: dict = {}
 
@@ -745,15 +968,20 @@ def test_配方列表带出重放分类(monkeypatch):
     monkeypatch.setattr(plan_tasks, "task_progress_store", _FakeProgress)
     root = "D:/tmp/固化分类"
     hard = plan_tasks.solidify_steps(
-        intent="短参数流程", output_dir=root,
-        steps=[{"tool": "doc.create_repo",
-                "params": {"rel_path": "a.md", "content": "# 短内容"}, "ok": True}])
+        intent="内嵌当前世界书", output_dir=root,
+        steps=[{"tool": "character.embed_worldbook", "ok": True}])
     skeleton = plan_tasks.solidify_steps(
-        intent="长内容流程", output_dir=root,
+        intent="旧素材专属意图", name="短内容流程", output_dir=root,
         steps=[{"tool": "doc.create_repo",
-                "params": {"rel_path": "b.md", "content": "x" * 300}, "ok": True}])
+                "params": {"rel_path": "b.md", "content": "# 短内容"}, "ok": True}])
     out = plans_router.list_recipes()
     assert out[hard["id"]]["replay_safety"] == "hard"
     assert out[skeleton["id"]]["replay_safety"] == "skeleton"
     assert "replay_safety" not in progress[hard["id"]]
     assert "replay_safety" not in progress[skeleton["id"]]
+    plan_tasks.keep_recipe(hard["id"])
+    plan_tasks.keep_recipe(skeleton["id"])
+    catalog = agent_fabric._recipe_catalog_text()
+    assert f"可整条重放 id={hard['id']}" in catalog
+    assert "doc.create_repo） 仅骨架复用" in catalog
+    assert skeleton["id"] not in catalog and "旧素材专属意图" not in catalog and "# 短内容" not in catalog

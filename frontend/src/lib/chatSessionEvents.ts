@@ -212,6 +212,7 @@ function insertSlotAtOffset(
 }
 
 export interface ShotSlotMeta {
+  kind?: "video";
   shotSequenceId?: string;
   shotIndex?: number;
   shotTotal?: number;
@@ -886,6 +887,7 @@ export function reduceChatStreamEvent(
               shotTotal: event.shotTotal,
               shotType: event.shotType,
               imageKey: event.imageKey,
+              ...(event.sceneSpec?.scene_linked === true ? { kind: "video" as const } : {}),
             } : undefined,
           )
         : message);

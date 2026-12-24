@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 from app.services import agency_illustration_actors as aa
 from app.services import scene_illustration as si
@@ -68,13 +69,202 @@ def test_shots模式_序言编号正文与长超时(monkeypatch):
     assert anchor == "她推开仓库的木门。"
     assert len(captured) == 1  # 全覆盖 ⇒ 不补段。
     assert captured[0]["system"].startswith(si.STORYBOARD_GENERATION_PREAMBLE)
-    assert si.ANCHOR_INTENT_CONTRACT in captured[0]["system"]
+    assert si.STORYBOARD_CLIP_CONTRACT in captured[0]["system"]
     assert "剧情正文（按自然段编号）：" in captured[0]["user"]
     assert "[段 0]\n她推开仓库的木门。" in captured[0]["user"]
     assert captured[0]["timeout"] == 300.0
     coverage_events = [data for event, data in trace if event == "illustration.coverage"]
     assert coverage_events and coverage_events[-1]["status"] == "ok"
     assert coverage_events[-1]["gaps"] == []
+
+
+def test_ollama_storyboard_revises_missing_start_facts_once(monkeypatch):
+    _rubric_on(monkeypatch)
+    trace = _trace(monkeypatch)
+    opening, closing = "她走到门边。", "门板抵住铜盆。"
+    calls = []
+
+    def fake_chat(_base, _key, _model, _system, user, **kwargs):
+        calls.append(user)
+        assert kwargs["response_format"]["json_schema"]["name"] == "storyboard_clips"
+        return json.dumps({"anchors": [{
+            "anchor": opening, "clip_end": closing, "image_timing": "first", "paragraphs": [0],
+            "image_facts": ["a copper basin by the door"] if len(calls) == 2 else [],
+            "video_beats": [{"source": closing, "video_action": "门板碰到铜盆并停住"}],
+        }]}, ensure_ascii=False)
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama")
+    aa._illustration_anchor_intent(ctx, opening + closing, {"present": []})
+    assert len(calls) == 2 and "英文画面事实" in calls[1]
+    assert ctx["illustration_anchor_intents"][0]["image_facts"] == ["a copper basin by the door"]
+    assert any(event == "illustration.clip_boundaries" and data["status"] == "revised"
+               for event, data in trace)
+
+
+def test_storyboard_repairs_middle_reference_using_existing_beats(monkeypatch):
+    _rubric_on(monkeypatch)
+    _trace(monkeypatch)
+    opening, reveal, ending = "她推开门。", "三封信摊在桌上。", "她拿起一封信。"
+    calls = []
+
+    def fake_chat(_base, _key, _model, _system, user, **kwargs):
+        calls.append(user)
+        return json.dumps({"anchors": [{
+            "anchor": opening, "clip_end": ending, "paragraphs": [0],
+            "image_timing": "at", "image_source": reveal if len(calls) == 2 else opening,
+            "image_facts": ["three letters on the table"], "result_facts": ["a letter held up"],
+            "video_beats": [{"source": opening}, {"source": reveal, "cut": True}, {"source": ending}],
+        }]}, ensure_ascii=False)
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama")
+    aa._illustration_anchor_intent(ctx, opening + reveal + ending, {"present": []})
+    assert len(calls) == 2
+    assert f'"source": "{reveal}"' in calls[1]
+    assert ctx["illustration_anchor_intents"][0]["image_source"] == reveal
+
+
+def test_scene_linked_judge_maps_all_spaces_before_planning_each_visit(monkeypatch):
+    _rubric_on(monkeypatch)
+    trace = _trace(monkeypatch)
+    opening, bridge, hall, closing = (
+        "林岚穿着蓝外套站在岩门外。", "她进门踏上窄长的石桥。",
+        "桥后的石厅摆着石床和炉灶。", "她回到岩门外。",
+    )
+    text = opening + bridge + hall + closing
+    locations = ["岩门外", "岩门内石桥", "桥后石厅", "岩门外"]
+    calls = []
+
+    def fake_chat(_base, _key, _model, system, user, **kwargs):
+        schema = kwargs["response_format"]["json_schema"]
+        calls.append(schema["name"])
+        if schema["name"] in ("story_places", "review_story_places"):
+            assert all(source in user for source in (opening, bridge, hall, closing))
+            return json.dumps({"places": [{"locale": name, "kind": kind, "landmarks": landmarks}
+                                           for name, kind, landmarks in zip(
+                                               locations[:3], ("outdoor", "cave", "cave"),
+                                               ("rocky ledge", "a stone bridge inside the cave", "stone bed and hearth"),
+                                               strict=True)]},
+                              ensure_ascii=False)
+        if schema["name"] == "story_spaces":
+            assert all(source in user for source in (opening, bridge, hall, closing))
+            return json.dumps({"spaces": [{"start": index, "place": place}
+                                           for index, place in enumerate((0, 1, 2, 0))]}, ensure_ascii=False)
+        index = len(calls) - 5
+        source = (opening, bridge, hall, closing)[index]
+        other = {opening, bridge, hall, closing} - {source}
+        assert source in user and all(line not in user for line in other)
+        assert schema["name"] == "scene_space_beats"
+        return json.dumps({"beats": [{"start": index, "video_action": source, "subjects": ["林岚"],
+                                      "wardrobe": [{"actor": "林岚", "outfit": "蓝外套", "evidence": opening}]
+                                      if index == 0 else []}]}, ensure_ascii=False)
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama",
+               reference_form_override="cloud")
+    aa._illustration_anchor_intent(ctx, text, {"present": ["林岚"]})
+    assert calls == ["story_places", "review_story_places", "story_spaces", "story_spaces", *(["scene_space_beats"] * 4)]
+    anchors = ctx["illustration_anchor_intents"]
+    assert [item["locale"] for item in anchors] == locations
+    assert [item["image_timing"] for item in anchors] == ["scene"] * 4
+    assert anchors[0]["video_beats"][0]["wardrobe"][0]["outfit"] == "蓝外套"
+    assert any(event == "illustration.scene_spaces" and row["status"] == "planned" for event, row in trace)
+    from app.services import shot_plan
+
+    plan = shot_plan.build_shot_plan(anchors, text, main_actors=["林岚"], continuity_locale="", max_shot_seconds=15)
+    cards = list(plan.scene_cards.values())
+    assert [card["location_identity"] for card in cards] == locations
+    assert "石床" in cards[2]["window"] and "石床" not in cards[1]["window"]
+    assert cards[0]["space_type"] == "outdoor setting"
+    assert cards[1]["space_type"] == "natural rock cave"
+    assert cards[2]["space_brief"] == "stone bed and hearth"
+    assert all(item.scope_end_offset == anchor["scene_source_span"][1]
+               for item, anchor in zip(plan.items, anchors, strict=True))
+
+
+def test_scene_linked_does_not_schedule_storyboards_when_route_omits_a_known_space(monkeypatch):
+    _rubric_on(monkeypatch)
+    trace = _trace(monkeypatch)
+    calls = []
+
+    def fake_chat(*_args, **kwargs):
+        task = kwargs["response_format"]["json_schema"]["name"]
+        calls.append(task)
+        if task in ("story_places", "review_story_places"):
+            return '{"places":[{"locale":"码头","landmarks":"木栈桥"},{"locale":"船舱","landmarks":"桌子"}]}'
+        assert task == "story_spaces"
+        return '{"spaces":[{"start":0,"place":0}]}'
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama",
+               reference_form_override="cloud")
+    result = aa._illustration_anchor_intent(ctx, "她站在码头。她进入船舱，桌子紧贴墙边。", {"present": []})
+    assert result == ("", {}) and not ctx.get("illustration_anchor_intents")
+    assert calls == ["story_places", "review_story_places", "story_spaces", "story_spaces"]
+    assert any(event == "illustration.scene_spaces" and "船舱" in row.get("error_message", "")
+               for event, row in trace)
+
+
+def test_structured_truncation_recovers_prefix_and_repairs_tail_inside_a_claimed_paragraph(monkeypatch):
+    _rubric_on(monkeypatch)
+    trace = _trace(monkeypatch)
+    start, end = "雨燕抓住窗沿。", "门内的人拉起帘子。"
+
+    def clip(source, focus):
+        return {"anchor": source, "clip_end": source, "paragraphs": [0], "image_timing": "first",
+                "image_facts": ["a window"],
+                "video_beats": [{"source": source, "camera_position": "窗侧朝窗沿",
+                                 "video_action": source, "focus": focus}]}
+
+    class LengthFinishReasonError(Exception):
+        completion = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content='{"anchors":[' + json.dumps(clip(start, "爪扣住窗沿"), ensure_ascii=False) + ',{"anchor":',
+        ))])
+
+    def fake_chat(*_args, **_kwargs):
+        user = _args[-1]
+        if "只补以下原文" in user:
+            assert start not in user and end in user
+            return json.dumps({"anchors": [clip(end, "帘后入画的人")]}, ensure_ascii=False)
+        raise RuntimeError("wrapped") from LengthFinishReasonError()
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama",
+               reference_form_override="local")
+    aa._illustration_anchor_intent(ctx, start + end, {"present": []})
+    assert [item["anchor"] for item in ctx["illustration_anchor_intents"]] == [start, end]
+    assert any(e == "illustration.presentation" and d["uncovered_chars"] == 0 for e, d in trace)
+
+
+def test_storyboard_reviews_compiled_handoff_with_actual_draft(monkeypatch):
+    _rubric_on(monkeypatch)
+    trace = _trace(monkeypatch)
+    opening, closing = "她举起杯子。", "杯子落地裂成两片。"
+    text = opening + closing
+    calls = []
+
+    def fake_chat(_base, _key, _model, system, user, **kwargs):
+        calls.append(system)
+        if len(calls) == 1:
+            return json.dumps({"anchors": [{
+                "anchor": opening, "clip_end": closing, "image_timing": "first", "paragraphs": [0],
+                "image_facts": ["broken cup on the floor"], "result_facts": ["two ceramic pieces"],
+                "video_beats": [{"source": text, "video_action": "她举杯后松手"}],
+            }]}, ensure_ascii=False)
+        assert system == si.STORYBOARD_HANDOFF_SYSTEM
+        assert kwargs["response_format"]["json_schema"]["name"] == "storyboard_handoff_review"
+        assert json.loads(user)[0]["draft_image_facts"] == ["broken cup on the floor"]
+        return json.dumps({"clips": [{"index": 0, "image_facts": ["an intact cup in her hand"],
+                                    "beats": [{"index": 0, "source": text, "video_action": "杯子落地裂成两片"}]}]},
+                          ensure_ascii=False)
+
+    monkeypatch.setattr(aa._llm, "chat", fake_chat)
+    ctx = _ctx(video_mode="shots", chat_base="http://localhost/v1", chat_key="ollama")
+    aa._illustration_anchor_intent(ctx, text, {"present": []})
+    assert len(calls) == 2
+    assert ctx["illustration_anchor_intents"][0]["image_facts"] == ["an intact cup in her hand"]
+    assert any(event == "illustration.storyboard_handoff" and data["changed"] == 1 for event, data in trace)
 
 
 def test_shots模式_缺口自动补段且补段同system同超时(monkeypatch):

@@ -28,6 +28,8 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Callable
 
 from app.services import comfyui_client, scene_reference, template_store, workflow_submission
 
@@ -73,7 +75,7 @@ def _cached_meta(dest: Path) -> dict:
 
 
 def _write_cache(dest: Path, *, name: str, template_id: str, prompt: str,
-                 base_image: str, state_hash: str) -> None:
+                 base_image: str, state_hash: str, channel: str = "comfy") -> None:
     dest.with_suffix(".json").write_text(
         json.dumps(
             {
@@ -82,6 +84,7 @@ def _write_cache(dest: Path, *, name: str, template_id: str, prompt: str,
                 "prompt": prompt,
                 "base_image": base_image,
                 "state_hash": state_hash,
+                "channel": channel,
             },
             ensure_ascii=False, indent=2,
         ),
@@ -93,7 +96,8 @@ def generate_character_reference(
     card: dict, *, prompt: str, template_id: str, url: str, out_dir: Path,
     force: bool = False, negative: str = _DEFAULT_NEGATIVE,
     style_loras: list[dict] | None = None, timeout_s: int = 600, poll_s: int = 3,
-    filename: str = "",
+    filename: str = "", renderer: Callable[[str, str], bytes] | None = None,
+    channel: str = "comfy",
 ) -> CharacterReferenceResult:
     """生成（或复用）一张角色当前状态参考图。
 
@@ -124,11 +128,39 @@ def generate_character_reference(
     dest = Path(out_dir) / (filename.strip() or character_reference_filename(name))
     if dest.exists() and not force:
         meta = _cached_meta(dest)
-        if meta.get("prompt") == prompt and meta.get("state_hash") == digest:
+        if (meta.get("prompt") == prompt and meta.get("state_hash") == digest
+                and str(meta.get("channel") or "comfy") == channel):
             return CharacterReferenceResult(
                 name=name, scene_key=scene_key, status="skipped",
                 image_path=str(dest), prompt=prompt, state_hash=digest, card=card,
             )
+    if renderer is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staged: Path | None = None
+        try:
+            payload = renderer(prompt, base_image)
+            if not payload:
+                raise OSError("角色参考图为空")
+            with NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.stem}-", delete=False) as file:
+                file.write(payload)
+                staged = Path(file.name)
+            staged.replace(dest)
+        except Exception as exc:  # noqa: BLE001 [EXC-保留] 单角色失败不能拖垮整组
+            return CharacterReferenceResult(
+                name=name, scene_key=scene_key, status="failed", prompt=prompt,
+                error=f"云端角色参考图生成失败：{exc}"[:300], card=card, state_hash=digest,
+            )
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        _write_cache(
+            dest, name=name, template_id=template_id, prompt=prompt,
+            base_image=base_image, state_hash=digest, channel=channel,
+        )
+        return CharacterReferenceResult(
+            name=name, scene_key=scene_key, status="generated",
+            image_path=str(dest), prompt=prompt, state_hash=digest, card=card,
+        )
 
     template = template_store.get_template(template_id)
     if template is None:
@@ -271,8 +303,10 @@ def generate_character_references(
 def generate_wardrobe_image(
     card: dict, *, character: str, key: str, source_text: str,
     template_id: str, url: str, out_dir: Path, force: bool = False,
+    outfit_identity: str = "",
     negative: str = _DEFAULT_NEGATIVE, style_loras: list[dict] | None = None,
     timeout_s: int = 600, poll_s: int = 3,
+    renderer: Callable[[str, str], bytes] | None = None, channel: str = "comfy",
 ) -> CharacterReferenceResult:
     """按「服装**完整态**」生成一张角色底图（从定妆底图图生图派生）。
 
@@ -287,7 +321,7 @@ def generate_wardrobe_image(
     from app.services import wardrobe_catalog
 
     prompt = wardrobe_catalog.wardrobe_image_prompt(character, key, source_text)
-    outfit_key = wardrobe_catalog.wardrobe_key(source_text or key) or str(key or "").strip()
+    outfit_key = outfit_identity or wardrobe_catalog.wardrobe_key(source_text or key) or str(key or "").strip()
     if not prompt or not outfit_key:
         return CharacterReferenceResult(
             name=str(character or ""), scene_key="", status="failed",
@@ -296,10 +330,12 @@ def generate_wardrobe_image(
     # 缓存键**只按归并键**（不含原始文本）：`白色婚纱，项圈藏在头纱下` 与 `白色婚纱，半褪到腰`
     # 必须命中同一张图 —— 这就是「同套衣服只生成一次」。要重出请显式 `force=True`。
     digest = hashlib.sha1(outfit_key.encode("utf-8")).hexdigest()[:16]
+    extra = {"renderer": renderer, "channel": channel} if renderer is not None or channel != "comfy" else {}
     return generate_character_reference(
         {**card, "name": character, "state_hash": digest},
         prompt=prompt, template_id=template_id, url=url,
         out_dir=Path(out_dir) / "wardrobe", force=force, negative=negative,
         style_loras=style_loras, timeout_s=timeout_s, poll_s=poll_s,
-        filename=character_reference_filename(f"{character}_{outfit_key}"),
+        filename=character_reference_filename(f"{character}_{digest if outfit_identity else outfit_key}"),
+        **extra,
     )

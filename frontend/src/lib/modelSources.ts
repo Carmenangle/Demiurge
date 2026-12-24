@@ -8,6 +8,11 @@ import type { ProxyMode } from "./modelProxy";
 
 export const LOCAL_CHAT_PLACEHOLDER = "本地模型（待导入）";
 
+export function videoDirectorCards(cards: ChatModel[]) {
+  return cards.filter((card) => card.id?.trim() && card.enabled !== false &&
+    cards.filter((other) => other.id === card.id).length === 1);
+}
+
 export function newChatModel(source: ChatModelSource): ChatModel {
   const base: ChatModel = {
     id: crypto.randomUUID(),

@@ -109,18 +109,20 @@ function button(label: string) {
     .find((b) => (b.textContent ?? "").includes(label)) as HTMLButtonElement | undefined;
 }
 
-// 地址簿按模态三个 checkbox 组；machineText 用「默认」或机台名收窄。
-function routeCheckbox(label: string, machineText: string): HTMLInputElement | undefined {
-  const group = container?.querySelector(`[aria-label="${label}机台"]`);
-  const labels = Array.from(group?.querySelectorAll("label") ?? []);
-  const hit = labels.find((item) => (item.textContent ?? "").includes(machineText));
-  return hit?.querySelector("input[type='checkbox']") as HTMLInputElement | undefined;
+function routeSelect(label: string): HTMLSelectElement {
+  return container!.querySelector<HTMLSelectElement>(`select[aria-label="${label}机台"]`)!;
 }
 
-function routeCheckboxes(): HTMLInputElement[] {
-  return Array.from(
-    container?.querySelectorAll("[aria-label$='机台'] input[type='checkbox']") ?? [],
-  ) as HTMLInputElement[];
+function routeSelects(): HTMLSelectElement[] {
+  return Array.from(container!.querySelectorAll<HTMLSelectElement>(".comfy-route-selectors select"));
+}
+
+function chooseRoute(label: string, id: string) {
+  const select = routeSelect(label);
+  act(() => {
+    select.value = id;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
 }
 
 function deleteButtons() {
@@ -145,33 +147,47 @@ afterEach(() => {
 });
 
 describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
-  it("额外机台进多选池；按模态写回数组，全部取消后删键回默认", async () => {
+  it("60 台机也只展示三个单选控件；写入单 id，跟随默认时删键", async () => {
     await mount({
-      comfyExtra: [{ id: "m2", name: "云 A100", url: "https://cloud.example.com:8188" }],
+      comfyExtra: Array.from({ length: 60 }, (_, i) => ({
+        id: `m${i+2}`, name: `云 ${i+1}`, url: `https://cloud-${i+1}.example.com:8188`,
+      })),
       comfyRoute: { video: "m2" },
     });
-    expect(routeCheckbox("视频", "云 A100")?.checked).toBe(true);
-    expect(routeCheckbox("视频", "默认")?.checked).toBe(false);
-    expect(routeCheckbox("图片", "默认")?.checked).toBe(true);
-
-    act(() => { routeCheckbox("图片", "云 A100")!.click(); });
-    expect(current.comfyRoute?.image).toEqual(["default", "m2"]);
-
-    act(() => { routeCheckbox("图片", "默认")!.click(); });
-    expect(current.comfyRoute?.image).toEqual(["m2"]);
-
-    act(() => { routeCheckbox("图片", "云 A100")!.click(); });
+    expect(routeSelects()).toHaveLength(3);
+    expect(routeSelects().every((s) => !s.multiple && s.options.length === 61)).toBe(true);
+    expect(routeSelect("视频").value).toBe("m2");
+    expect(routeSelect("图片").value).toBe("default");
+    chooseRoute("图片", "m61");
+    expect(current.comfyRoute).toEqual({ video: "m2", image: "m61" });
+    chooseRoute("配音", "m3");
+    expect(current.comfyRoute?.audio).toBe("m3");
+    chooseRoute("图片", "default");
     expect("image" in (current.comfyRoute || {})).toBe(false);
+    expect(text()).toContain("剧情外的创作");
+    expect(text()).toContain("「执行机台」可切换手动工作流的执行地址");
   });
 
-  it("路由指向已删机台 ⇒ 多选池回落到「默认」（与实际解析一致，不留死引用）", async () => {
+  it("旧多机路由不在打开面板时迁移，用户选定单机才替换", async () => {
+    await mount({
+      comfyExtra: [{ id: "m2", name: "云", url: "https://cloud.example.com:8188" }],
+      comfyRoute: { image: ["default", "m2"], video: ["m2"] },
+    });
+    expect(routeSelect("图片").selectedOptions[0].text).toBe("沿用原多机配置（2 台）");
+    expect(routeSelect("图片").selectedOptions[0].disabled).toBe(true);
+    expect(routeSelect("视频").value).toBe("m2");
+    expect(current.comfyRoute?.image).toEqual(["default", "m2"]);
+    chooseRoute("图片", "m2");
+    expect(current.comfyRoute).toEqual({ image: "m2", video: ["m2"] });
+    expect(routeSelect("图片").options).toHaveLength(2);
+  });
+
+  it("路由指向已删机台 ⇒ 显示跟随默认", async () => {
     await mount({
       comfyExtra: [],
       comfyRoute: { video: "gone" },
     });
-    expect(routeCheckbox("图片", "默认")?.checked).toBe(true);
-    expect(routeCheckbox("视频", "默认")?.checked).toBe(true);
-    expect(routeCheckbox("配音", "默认")?.checked).toBe(true);
+    expect(routeSelects().map((s) => s.value)).toEqual(["default", "default", "default"]);
   });
 
   it("新增机台落成空条目；改名/改地址写回草稿", async () => {
@@ -198,12 +214,12 @@ describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
         { id: "m2", name: "云", url: "https://cloud.example.com:8188" },
         { id: "m3", name: "备用", url: "http://192.168.1.9:8188" },
       ],
-      comfyRoute: { video: "m2", image: "m3" },
+      comfyRoute: { video: "m2", image: "m3", audio: ["m2", "m3"] },
     });
     expect(deleteButtons()).toHaveLength(2);
     act(() => { deleteButtons()[0].click(); });
     expect(current.comfyExtra!.map((m) => m.id)).toEqual(["m3"]);
-    expect(current.comfyRoute).toEqual({ image: ["m3"] });
+    expect(current.comfyRoute).toEqual({ image: "m3", audio: "m3" });
   });
 
   it("探测额外机台：走 /comfyui/probe 问队列，连上后给出运行/排队结论", async () => {
@@ -242,7 +258,7 @@ describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
     expect(text()).toContain("真源在电脑");
     expect(button("新增机台")!.disabled).toBe(true);
     expect(deleteButtons()[0].disabled).toBe(true);
-    expect(routeCheckboxes().every((s) => s.disabled)).toBe(true);
+    expect(routeSelects().every((s) => s.disabled)).toBe(true);
   });
 
   it("未联机 ⇒ 地址簿可编辑", async () => {
@@ -251,7 +267,7 @@ describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
     });
     expect(button("新增机台")!.disabled).toBe(false);
     expect(deleteButtons()[0].disabled).toBe(false);
-    expect(routeCheckboxes().some((s) => s.disabled)).toBe(false);
+    expect(routeSelects().some((s) => s.disabled)).toBe(false);
   });
 
   // 真机 0.30.14-beta 实测：开机头几秒（电脑掉线时窗口更长）地址簿先按可编辑渲染，
@@ -259,7 +275,7 @@ describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
   it("联机状态还没读到时先按只读渲染（且不说「真源在电脑」）", async () => {
     await mount({}, { remote: "pending" });
     expect(button("新增机台")!.disabled).toBe(true);
-    expect(routeCheckboxes().every((s) => s.disabled)).toBe(true);
+    expect(routeSelects().every((s) => s.disabled)).toBe(true);
     expect(text()).not.toContain("真源在电脑");
   });
 
@@ -271,7 +287,7 @@ describe("PathsPanel · ComfyUI 地址簿（D 段）", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
       await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
       expect(button("新增机台")!.disabled).toBe(false);
-      expect(routeCheckboxes().some((s) => s.disabled)).toBe(false);
+      expect(routeSelects().some((s) => s.disabled)).toBe(false);
     } finally {
       vi.useRealTimers();
     }

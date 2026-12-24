@@ -373,6 +373,26 @@ def test_自动拉起失败时给出可读原因(env, monkeypatch):
     assert "找不到解释器" in result["reason"]
 
 
+@pytest.mark.parametrize("path", ["/admin/refresh-credentials", "/admin/claim-quota", "/admin/account-claim"])
+def test_额度或续期响应超时不重发(path, monkeypatch):
+    import requests
+
+    calls = []
+    monkeypatch.setattr(rt, "plugin_providers", lambda: [{
+        "id": "pool", "base_url": "http://127.0.0.1:12345/v1", "ready_url": "",
+    }])
+
+    def timeout(*args, **kwargs):
+        calls.append(1)
+        raise requests.ReadTimeout()
+
+    monkeypatch.setattr(requests.Session, "post", timeout)
+    monkeypatch.setattr(host, "ensure_running", lambda _: {"ok": True})
+    result = host._post_admin("pool", path, {})
+    assert calls == [1]
+    assert result["ok"] is False and "未确认" in result["reason"]
+
+
 def test_插件返回错误时不触发重启(env, monkeypatch):
     """反向保证：插件**已经在响应**（哪怕回 500）时不许重启。
 
@@ -509,3 +529,94 @@ def test_每一轮启动代号都递增(env):
         assert host.status("gen")["state"] == "stopped"
 
     assert seen == sorted(seen) and len(set(seen)) == 3, f"代号必须每轮递增，实际 {seen}"
+
+
+# ── 进程内宿主（Android 专用）：只对随包出厂插件放行 ────────────────────────
+#
+# 背景：APK 里只有 libpython3.13.so、没有可执行的 python CLI，`subprocess.Popen`
+# 在手机上没有可执行文件可指。于是 Android 上改在核心进程里起网关——但红线
+# （外部插件代码不在核心进程内执行）只对**随包出厂**的插件开例外。
+# 这两条用例就是那个例外的正反面。
+
+_INPROC_SERVE = '''
+import threading
+
+
+class _Server:
+    def __init__(self):
+        self._stop = threading.Event()
+        self.stopped = False
+        self.closed = False
+
+    def serve_forever(self):
+        self._stop.wait(5)
+
+    def shutdown(self):
+        self.stopped = True
+        self._stop.set()
+
+    def server_close(self):
+        self.closed = True
+
+
+BUILT = []
+
+
+def build_server(*, host="127.0.0.1", port=18326, admin_key="", state=""):
+    server = _Server()
+    BUILT.append({"host": host, "port": port, "state": state, "server": server})
+    return server
+'''
+
+
+def _write_inproc_plugin(base: Path, plugin_id: str, *, port: int = 18326) -> None:
+    _write_plugin(base, plugin_id, {
+        "id": plugin_id, "base_url": f"http://127.0.0.1:{port}/v1", "auth": "user_state",
+        "models_ref": "x:y", "command": "serve.py", "args": ["--port", str(port)],
+        "ready_url": f"http://127.0.0.1:{port}/ready",
+    }, [f"provider:{plugin_id}"])
+    (base / "plugins" / plugin_id / "serve.py").write_text(_INPROC_SERVE, encoding="utf-8")
+
+
+def test_android上出厂插件走进程内宿主(env, monkeypatch):
+    _write_inproc_plugin(env, "freepool")
+    monkeypatch.setattr(host, "_is_android", lambda: True)
+    monkeypatch.setattr(rt, "is_bundled", lambda plugin_id: plugin_id == "freepool")
+    rt.load_all()
+
+    result = host.ensure_running("freepool")
+
+    assert result["ok"] is True, result
+    assert result["inproc"] is True
+    assert result["port"] == 18326
+    assert host.status("freepool")["state"] == "running"
+
+    stopped = host.stop("freepool")
+
+    assert stopped["stopped"] is True and stopped["inproc"] is True
+    assert host.status("freepool")["state"] == "stopped"
+
+
+def test_android上非出厂插件不走进程内(env, monkeypatch):
+    _write_inproc_plugin(env, "thirdparty")
+    monkeypatch.setattr(host, "_is_android", lambda: True)
+    monkeypatch.setattr(rt, "is_bundled", lambda plugin_id: False)
+    rt.load_all()
+
+    result = host.ensure_running("thirdparty")
+
+    assert result["ok"] is False
+    assert "不放行" in result["reason"]
+
+
+def test_桌面端不会走进程内分支(env, monkeypatch):
+    """桌面回归：`_is_android()` 为假时行为逐字不变（仍然找可执行文件去 Popen）。"""
+    _write_inproc_plugin(env, "freepool")
+    monkeypatch.setattr(rt, "is_bundled", lambda plugin_id: True)
+    rt.load_all()
+
+    assert host._is_android() is False
+    result = host.ensure_running("freepool")
+
+    # 桌面用 sys.executable 起 serve.py；这个假 serve.py 没有 main()，进程会立刻退出
+    assert "inproc" not in result

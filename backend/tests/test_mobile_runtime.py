@@ -26,6 +26,11 @@ def launcher():
     return module
 
 
+def test_mobile_selftest_exercises_chat_openai(launcher, tmp_path: Path):
+    launcher._info["data_dir"] = str(tmp_path)
+    assert launcher._selftest()["chat_model"]["detail"] == {"provider": "ChatOpenAI"}
+
+
 class _FakeServer:
     def __init__(self) -> None:
         self.should_exit = False
@@ -84,6 +89,16 @@ def test_空闲时暂停优雅停服务线程(launcher, monkeypatch: pytest.Monk
     assert launcher.pause_if_idle() == {"paused": True, "running": 0}
     assert server.should_exit is True
     assert launcher._info["phase"] == "paused"
+
+
+def test_正在外部授权时不暂停后端(launcher, monkeypatch: pytest.MonkeyPatch):
+    from app import plugin_gateway_host
+
+    server = _install_fake_server(launcher)
+    monkeypatch.setattr(launcher, "running_generation_count", lambda: 0)
+    monkeypatch.setattr(plugin_gateway_host, "has_pending_inproc_login", lambda: True)
+    assert launcher.pause_if_idle() == {"paused": False, "reason": "plugin-login"}
+    assert server.should_exit is False
 
 
 def test_resume在服务还活着时是空操作(launcher):

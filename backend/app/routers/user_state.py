@@ -21,7 +21,8 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
 from app.config import DATA_DIR
-from app.services import mobile_local_models, remote_gate, repo_meta, upload_guard
+from app.services import mobile_local_models, remote_gate, remote_user_settings, repo_meta, upload_guard
+from app.services.lan_pairing import paired
 from app.services.secret_fields import keep_stored_secrets
 
 router = APIRouter()
@@ -55,6 +56,13 @@ class UserState(BaseModel):
 
 
 @router.get("")
+def read_user_state(request: Request) -> UserState:
+    state = get_state()
+    if _remote_settings_request(request):
+        state.settings = remote_user_settings.read_settings(state.settings)
+    return state
+
+
 def get_state() -> UserState:
     """读用户存档。缺失/损坏返回空（前端据此回退 localStorage）；读取经读侧属主 repo_meta。"""
     data = repo_meta.load_user_state()
@@ -66,7 +74,15 @@ def get_state() -> UserState:
 
 
 @router.post("")
-def set_state(state: UserState) -> dict[str, bool]:
+def write_user_state(state: UserState, request: Request) -> dict[str, bool]:
+    return set_state(state, remote=_remote_settings_request(request))
+
+
+def _remote_settings_request(request: Request) -> bool:
+    return paired(request.scope) or remote_gate.is_remote(request.client.host if request.client else "")
+
+
+def set_state(state: UserState, *, remote: bool = False) -> dict[str, bool]:
     """保存用户存档，**按档分写**：作品索引 → `repos.json`（产物档），设置与选择记忆 → `user_state.json`（设置档）。
 
     为什么拆（2026-11-02 P1）：勾选「删除用户数据」删的是设置档，而仓库索引原本住在同一份文件
@@ -91,9 +107,12 @@ def set_state(state: UserState) -> dict[str, bool]:
         settings = existing.get("settings")
     elif isinstance(settings, dict):
         stored = existing.get("settings")
-        settings = mobile_local_models.preserve_stored_models(settings, stored)
-        if isinstance(stored, dict):
-            settings = keep_stored_secrets(settings, stored)
+        if remote:
+            settings = remote_user_settings.merge_settings(settings, stored)
+        else:
+            settings = mobile_local_models.preserve_stored_models(settings, stored)
+            if isinstance(stored, dict):
+                settings = keep_stored_secrets(settings, stored)
 
     saved = True
     if "repos" in state.model_fields_set:

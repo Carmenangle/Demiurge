@@ -4,16 +4,21 @@
 把生成跑在后台线程里并统一收尾。RunAlreadyActive/is_running/cancel 重导出，
 对外 API 不变。"""
 import logging
+import hmac
 import queue
+import secrets
 import threading
 import time
 from typing import Iterator
 
-from app.services import agent_graph, chat_snapshot, generation_store, run_trace, thread_admission
+from app.services import agent_delegation, agent_graph, chat_snapshot, generation_store, run_trace, thread_admission
 from app.services.agent_contracts import AgentEvent, RunContext
+from app.services.agent_delegation_orchestrator import AGENT_ID as ORCHESTRATOR_AGENT_ID
+from app.services.llm import freepool_session
 from app.services.thread_admission import RunAlreadyActive  # noqa: F401  重导出，保调用方不变
 
 _LOG = logging.getLogger("uvicorn.error")
+_SESSION_KEY = secrets.token_bytes(32)
 
 # 流式期间半成品落盘节流：刷新/换设备后能看到未完成正文（2026-08-31 用户实锤刷新丢正文）。
 PARTIAL_PERSIST_INTERVAL_SECONDS = 2.0
@@ -29,7 +34,11 @@ def cancel(thread_id: str) -> bool:
 
 
 def run_multi_stream(context: RunContext) -> "queue.Queue":
-    """启动 supervisor 多 Agent；同一 thread 只允许一个活动运行。"""
+    """启动对话或只读委派；同一 thread 只允许一个活动运行。"""
+    delegated = context.forced_route == "delegate"
+    if delegated:
+        context = agent_delegation.isolate(context)
+    automatic_delegate = delegated and context.agent_id == ORCHESTRATOR_AGENT_ID
     q: "queue.Queue" = queue.Queue()
     final_text: list[str] = []
     partial_thinking: list[str] = []
@@ -57,13 +66,14 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
         last_partial_persist = now
         last_partial_len = len(text)
     admission = thread_admission.admit(context.thread_id, context.cancel_event)
-    generation_store.persist_user_message(
-        context.thread_id, context.user_message_id, context.message, context.input_images(),
-        context.attachments,
-    )
+    if not delegated:
+        generation_store.persist_user_message(
+            context.thread_id, context.user_message_id, context.message, context.input_images(),
+            context.attachments,
+        )
     run_trace.emit(
         context, "turn.started",
-        raw_input=context.message,
+        raw_input="" if automatic_delegate else context.message,
         image_count=len(context.input_images()),
         message_id=context.message_id,
         user_message_id=context.user_message_id,
@@ -77,6 +87,11 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
     )
 
     def emit(event: AgentEvent | dict) -> None:  # 上游两形态都喂（正文事件 dict / wire 事件 AgentEvent）
+        if delegated:
+            if event.get("replace") is not None:
+                final_text[:] = [event["replace"]]
+            q.put(event)
+            return
         if event.get("replace") is not None:
             final_text[:] = [event["replace"]]
             generation_store.persist_text(
@@ -128,8 +143,10 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
 
     def worker() -> None:
         interrupted = False
+        token = freepool_session.set(hmac.digest(_SESSION_KEY, context.thread_id.encode("utf-8"), "sha256").hex())
         try:
-            for event in agent_graph.stream_multi_agent(context):
+            stream = agent_delegation.stream if delegated else agent_graph.stream_multi_agent
+            for event in stream(context):
                 if event.get("interrupted"):
                     interrupted = True
                 emit(event)
@@ -139,9 +156,10 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
         finally:
             try:
                 text = "".join(final_text).strip()
-                generation_store.persist_text(
-                    context.thread_id, context.message_id, text, interrupted=interrupted,
-                )
+                if not delegated:
+                    generation_store.persist_text(
+                        context.thread_id, context.message_id, text, interrupted=interrupted,
+                    )
                 # 2026-11-09 聊天：正文由 answer/tool/generate 等节点产生，补上 speaker/route，
                 # 刷新后聊天室仍能按角色标签还原这条回复（群聊 chat 路由不产正文，自动跳过）。
                 if context.interaction_mode in ("chat", "group_chat") and context.message_id and text:
@@ -167,7 +185,7 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
                 run_trace.emit(
                     context, "turn.completed",
                     interrupted=interrupted,
-                    assistant_output=text,
+                    assistant_output="" if automatic_delegate else text,
                     approval_count=len(approval_updates),
                     route_choice_count=len(route_choice_updates),
                 )
@@ -178,6 +196,7 @@ def run_multi_stream(context: RunContext) -> "queue.Queue":
                     _LOG.warning("turn.finalize_error 遥测发送失败 thread=%s 原因=%s trace=%s",
                                  context.thread_id, exc, trace_exc)
             finally:
+                freepool_session.reset(token)
                 thread_admission.release(admission)
                 q.put(None)
 

@@ -27,10 +27,13 @@ const wfShardCode = readFileSync(new URL("./useWfProgressShard.ts", import.meta.
 // T2.2-C1：剧情对白音频化链（submitAudio/mergeAudioTracks）已外移 → useAudioTracks.ts；音频 pollResult 调用点随之迁移。
 const audioCode = readFileSync(new URL("./useAudioTracks.ts", import.meta.url), "utf-8")
   .replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+// 工作流结果归档已外移到 finalizeWorkflowResult.ts；资产保存事件的合同随新属主检查。
+const finalizeCode = readFileSync(new URL("./finalizeWorkflowResult.ts", import.meta.url), "utf-8")
+  .replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 
 describe("generation asset refresh", () => {
   it("刷新资产库不等语义索引完成", () => {
-    expect(code.match(/result\.durable && result\.images\.some\(\(image\) => image\.persisted \|\| image\.snapshotted\)/g)).toHaveLength(2);
+    expect((code + finalizeCode).match(/result\.durable && result\.images\.some\(\(image\) => image\.persisted \|\| image\.snapshotted\)/g)).toHaveLength(2);
     expect(code).not.toMatch(/image\.indexed/);
   });
 });

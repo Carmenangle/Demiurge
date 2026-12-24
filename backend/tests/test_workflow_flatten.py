@@ -1,4 +1,6 @@
 """workflow_flatten：subgraph 内联 / 提升 widget / Set-Get 线性化 / UI-only 剔除。"""
+import pytest
+
 from app.services import workflow_convert, workflow_flatten
 
 
@@ -134,6 +136,76 @@ def test_nested_subgraph_is_inlined_recursively():
     assert _edge_ids(flat) == {
         ("1", 0, "2~20~30", 0), ("2~20~30", 0, "2~23", 0), ("2~23", 0, "3", 0),
     }
+
+
+def test_muted_subgraph_removes_body_and_disconnects_output():
+    workflow = _skeleton(_simple_scale_subgraph(), [{"name": "image", "type": "IMAGE", "link": 100}])
+    workflow["nodes"][1]["mode"] = 2
+    workflow["definitions"]["subgraphs"][0]["nodes"].append({"id": 99, "type": "PreviewImage"})
+
+    flat, overlay = workflow_flatten.flatten(workflow)
+
+    assert _node_ids(flat) == {"1", "3"}
+    assert _edge_ids(flat) == set() and not overlay
+    assert "images" not in workflow_convert.ui_to_api(workflow)["3"]["inputs"]
+    assert workflow["nodes"][1]["mode"] == 2 and len(workflow["links"]) == 2
+
+
+def test_bypassed_subgraph_prefers_same_typed_slot_and_keeps_output_fanout():
+    workflow = _skeleton(_simple_scale_subgraph(), [
+        {"name": "first", "type": "IMAGE", "link": 100},
+        {"name": "second", "type": "IMAGE", "link": 400},
+    ])
+    workflow["nodes"][1].update(mode=4, outputs=[
+        {"name": "first", "type": "IMAGE"}, {"name": "second", "type": "IMAGE"}])
+    workflow["nodes"][2]["inputs"][0]["type"] = "IMAGE"
+    workflow["nodes"].extend([
+        {"id": 4, "type": "LoadImage", "widgets_values": ["other.png"]},
+        {"id": 5, "type": "PreviewImage", "inputs": [{"name": "images", "type": "IMAGE", "link": 500}]},
+    ])
+    workflow["links"] = [[100, 1, 0, 2, 0, "IMAGE"], [400, 4, 0, 2, 1, "IMAGE"],
+                         [200, 2, 1, 3, 0, "IMAGE"], [500, 2, 1, 5, 0, "IMAGE"]]
+
+    flat, overlay = workflow_flatten.flatten(workflow)
+
+    assert _node_ids(flat) == {"1", "3", "4", "5"}
+    assert _edge_ids(flat) == {("4", 0, "3", 0), ("4", 0, "5", 0)}
+    assert not overlay
+
+
+@pytest.mark.parametrize("first_mode", [2, 4])
+def test_nested_bypass_chain_preserves_ports_without_restoring_muted_or_incompatible_output(first_mode):
+    outer = {
+        "nodes": [
+            {"id": i, "type": "INNER", "mode": mode,
+             "inputs": [{"name": "image", "type": "IMAGE"}],
+             "outputs": [{"name": "image", "type": "IMAGE"}]}
+            for i, mode in [(20, 4), (10, first_mode), (30, 4)]
+        ],
+        "links": [[11, -10, 0, 10, 0, "IMAGE"], [12, 10, 0, 20, 0, "IMAGE"],
+                  [13, 20, 0, -20, 0, "IMAGE"], [14, -10, 0, 30, 0, "IMAGE"],
+                  [15, 30, 0, -20, 1, "MASK"]],
+    }
+    workflow = _skeleton(outer, [{"name": "image", "link": 100}], subgraph_id="OUTER")
+    workflow["definitions"]["subgraphs"].append({**_simple_scale_subgraph(), "id": "INNER"})
+    workflow["nodes"][2]["inputs"].append({"name": "mask", "type": "MASK", "link": 201})
+    workflow["links"].append([201, 2, 1, 3, 1, "MASK"])
+
+    flat, _ = workflow_flatten.flatten(workflow)
+
+    assert _node_ids(flat) == {"1", "3"}
+    assert _edge_ids(flat) == ({("1", 0, "3", 0)} if first_mode == 4 else set())
+
+
+def test_bypassed_subgraph_cycle_disconnects_without_expanding_or_looping():
+    workflow = _skeleton(_simple_scale_subgraph(), [{"name": "image", "type": "IMAGE", "link": 100}])
+    workflow["nodes"][1].update(mode=4, outputs=[{"name": "image", "type": "IMAGE"}])
+    workflow["links"][0] = [100, 2, 0, 2, 0, "IMAGE"]
+
+    flat, _ = workflow_flatten.flatten(workflow)
+
+    assert _node_ids(flat) == {"1", "3"}
+    assert _edge_ids(flat) == set()
 
 
 def test_ui_to_api_of_subgraph_workflow_has_no_frontend_virtual_types(monkeypatch):

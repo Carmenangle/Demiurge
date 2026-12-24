@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.services import comfy_pending, task_progress_store
+from app.routers import comfyui
+from app.services import comfy_pending, generation_store, repo_meta, task_progress_store
 
 
 @pytest.fixture(autouse=True)
@@ -103,3 +107,81 @@ def test_persisted_across_reload(monkeypatch):
     reloaded = task_progress_store.load("comfy-pending")
     assert "p1" in reloaded
     assert reloaded["p1"]["thread_id"] == "repo-a"
+
+
+def test_cross_device_recovery_keeps_original_target_and_scopes_detail():
+    comfy_pending.track("p1", "repo-a", recovery={
+        "comfyuiUrl": "http://127.0.0.1:8188", "outputNodeIds": ["71"],
+        "target": {"messageId": "original", "slotId": "slot"},
+        "regeneration": {"kind": "workflow", "graph": {"api_key": "fixture-secret", "node": "save"}},
+    })
+    comfy_pending.track("p1", "repo-a", recovery={"comfyuiUrl": "http://127.0.0.1:8189"})
+    assert "recovery" not in comfy_pending.snapshot()[0]
+    assert comfy_pending.recover("repo-b") == []
+    assert comfy_pending.recover("repo-a")[0]["recovery"] == {
+        "comfyuiUrl": "http://127.0.0.1:8188", "outputNodeIds": ["71"],
+        "target": {"messageId": "original", "slotId": "slot"},
+        "regeneration": {"kind": "workflow", "graph": {"node": "save"}},
+    }
+    assert comfy_pending.recover("repo-a")[0] == task_progress_store.load("comfy-pending")["p1"]
+
+
+def test_two_devices_finalize_once_and_late_registration_does_not_reopen_task():
+    comfy_pending.track("p1", "repo-a", recovery={"comfyuiUrl": "http://127.0.0.1:8188"})
+    calls = []
+
+    def finalize(recovery):
+        assert recovery["comfyuiUrl"] == "http://127.0.0.1:8188"
+        calls.append("archived")
+        return {"durable": True, "images": [{"persisted": True, "snapshotted": True}]}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: comfy_pending.archive("p1", "repo-a", finalize), range(2)))
+    assert calls == ["archived"]
+    assert sum(result.get("already_finalized", False) for result in results) == 1
+    comfy_pending.track("p1", "repo-a")
+    assert comfy_pending.recover("repo-a") == []
+    assert comfy_pending.snapshot() == []
+
+
+def test_remote_finalize_keeps_registered_workflow_destination(tmp_path, monkeypatch):
+    app = FastAPI()
+    app.include_router(comfyui.router, prefix="/api/comfyui")
+    root = tmp_path / "works"
+    root.mkdir()
+    monkeypatch.setattr(repo_meta, "output_dir_from_state", lambda: str(root))
+    writes = []
+
+    def finalize(**params):
+        writes.append(params)
+        return {"durable": True, "images": [{"persisted": True, "snapshotted": True}]}
+
+    monkeypatch.setattr(generation_store, "finalize_workflow_batch", finalize)
+    recovery = {
+        "comfyuiUrl": "http://127.0.0.1:8188", "outputNodeIds": ["71"],
+        "target": {"messageId": "original", "slotId": "video"},
+        "baseSlotRef": {"messageId": "original", "slotId": "image"},
+    }
+    with TestClient(app, client=("192.0.2.1", 1234)) as client:
+        assert client.post("/api/comfyui/pending", json={
+            "prompt_id": "p1", "thread_id": "repo-a", "kind": "video", "recovery": recovery,
+        }).status_code == 200
+        recovered = client.get("/api/comfyui/pending", params={"thread_id": "repo-a"})
+        assert recovered.json()["items"][0]["recovery"] == {**recovery, "prompt": "", "runId": ""}
+        assert client.get("/api/comfyui/pending", params={"thread_id": "repo-b"}).json()["items"] == []
+
+        path = "/api/comfyui/finalize-generation"
+        payload = {
+            "thread_id": "repo-a", "repo_id": "repo-a", "prompt_id": "p1", "output_dir": str(root),
+            "target_message_id": "original", "target_slot_id": "video", "comfyui_url": recovery["comfyuiUrl"],
+            "videos": [{"filename": "result.mp4"}],
+        }
+        for mismatch in ({"comfyui_url": "http://127.0.0.1:8189"}, {"target_slot_id": "elsewhere"},
+                         {"repo_id": "repo-b"}):
+            assert client.post(path, json={**payload, **mismatch}).status_code == 400
+        assert client.post(path, json={**payload, "output_dir": str(tmp_path)}).status_code == 403
+        assert writes == []
+        assert client.post(path, json=payload).status_code == 200
+        assert client.post(path, json=payload).json()["already_finalized"] is True
+    assert len(writes) == 1
+    assert writes[0]["output_dir"] == str(root)

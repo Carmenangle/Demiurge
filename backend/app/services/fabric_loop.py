@@ -21,11 +21,13 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, cast
 
 from pydantic import BaseModel
 
-from app.services import capability_registry, capability_sandbox, structured_output
+from app.services import capability_registry, capability_sandbox, fabric_delivery, plan_validator, structured_output
+from app.services.llm import is_auth_rejected, pool_error_code
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -42,10 +44,12 @@ class FabricDecision(BaseModel):
 
 @dataclass
 class FabricOutcome:
-    status: str = "done"        # done | awaiting_approval | error | step_limit
+    status: str = "done"        # done | queued | partial | needs_input | awaiting_approval | error | step_limit
     reply: str = ""
     steps: list[dict] = field(default_factory=list)   # 每步 {tool, params, ok, result/error}
     error: str = ""
+    pool_error: str = ""        # 号池已终止此调用；修正配置后手动续跑，不自动再发
+    auth_rejected: bool = False
     lease_id: str = ""          # 需要批准时，批准端点要用的租约（subject）
     pending_tool: str = ""      # 等待批准的工具
     # 本次批准需要覆盖的**确切路径**（越域读取；2026-11-05 T1）。
@@ -57,6 +61,15 @@ class FabricOutcome:
     pending_params: dict[str, Any] = field(default_factory=dict)
     pending_action_hash: str = ""
     messages: list[dict] = field(default_factory=list)  # 内部对话历史（断点续跑 checkpoint）
+
+    def record_model_rejection(self, exc: Exception) -> bool:
+        self.pool_error = pool_error_code(exc)
+        self.auth_rejected = is_auth_rejected(exc)
+        return bool(self.pool_error or self.auth_rejected)
+
+    @property
+    def can_auto_resume(self) -> bool:
+        return self.status in ("step_limit", "error") and not (self.pool_error or self.auth_rejected)
 
 
 def action_fingerprint(operation: str, params: dict[str, Any]) -> str:
@@ -509,6 +522,236 @@ def _project_messages(messages: list[dict]) -> list[dict]:
             for index, message in enumerate(messages) if index not in op_indexes]
 
 
+#: 单条消息进模型视图的字符上限。原始日志与 `outcome.steps[*].result` 不受影响，
+#: 只有「发给模型的那份」换成可以自愈的提示。hy4flash-free 上下文 100k tokens：
+#: 2026-12-07 实测 `workflow.list_templates` 把 3.3 MB 模板水灌进 tool_result，
+#: 上游 400 `11115 prompt is too long`，两个号各冷却 60 s 后整轮必败。
+_MODEL_MESSAGE_MAX_CHARS = 120_000
+
+
+def _read_repaint_paths(operation: str, params: dict) -> None:
+    from app.services.capability_handlers import resolve_template_id
+
+    for key in ("source_dir", "prompt_path"):
+        value = params.get(key)
+        if not value and operation == "workflow.submit_batch":
+            continue
+        path = Path(str(value or ""))
+        if not path.is_absolute():
+            raise ValueError(f"{key} 必须是用户提供的绝对路径")
+        params[key] = str(path.resolve())
+    if operation == "workflow.submit_batch":
+        params["template_id"] = resolve_template_id(str(params.get("template_id") or ""))
+
+
+def _repaint_precheck_only(intent: str) -> bool:
+    return bool(re.search(r"只做(?:只读)?预检|仅(?:做|执行)?(?:只读)?预检"
+                          r"|(?:不要|先不)提交(?=$|[，。；！？,;\s])", intent))
+
+
+def _repaint_submission(operation: str, params: dict, steps: list[dict], intent: str) -> dict | None:
+    """有完整批次时，预检不单独申请读权限：先展示整批，再由获批任务预检。"""
+    if not plan_validator.requires_repaint(intent) or operation not in (
+        "workflow.inspect_numbered_repaint", "workflow.submit_batch"
+    ) or not all(params.get(k) for k in ("source_dir", "prompt_path")):
+        return None
+    if _repaint_precheck_only(intent):
+        return None
+    if operation == "workflow.inspect_numbered_repaint":
+        template = next((s["result"]["template"]["id"] for s in reversed(steps)
+                         if s.get("tool") == "workflow.read_exposed_fields" and s.get("ok")
+                         and isinstance(s.get("result"), dict)
+                         and (s["result"].get("template") or {}).get("id")), "")
+        if not template:
+            return None
+    else:
+        if params.get("variants"):
+            return None
+        template = params.get("template_id") or ""
+    return {"template_id": template, "variants": [],
+            "source_dir": params["source_dir"], "prompt_path": params["prompt_path"],
+            **({"url": params["url"]} if params.get("url") else {})}
+
+
+def _batch_already_submitted(params: dict, steps: list[dict]) -> bool:
+    keys = ("template_id", "source_dir", "prompt_path")
+    return any(
+        step.get("tool") == "workflow.submit_batch" and _submit_receipt([step])[0] and (
+            prior == params or (params.get("source_dir") and all(prior.get(key) == params.get(key) for key in keys))
+        )
+        for step in steps if isinstance(prior := step.get("params"), dict)
+    )
+
+
+def _bounded_messages(messages: list[dict], template_recovery: dict[int, dict] | None = None) -> list[dict]:
+    """把过大的单条内容挡在模型视图之外（返回新列表，不改原始日志）。
+
+    超限结果一律替换成「请缩小参数重查」的提示：模型下一步会重新调用精简后的
+    能力（如 workflow.list_templates 只回轻量索引），而不是整轮被一次结果打死。
+    """
+    out: list[dict] = []
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if isinstance(content, str) and len(content) > _MODEL_MESSAGE_MAX_CHARS:
+            # 旧 checkpoint 的模板清单不当普通长文本丢弃：按上一条工具调用
+            # 重算当前轻量投影，不重放任何写操作，也不改原始 checkpoint。
+            prior = messages[index - 1] if index else {}
+            previous_content = prior.get("content")
+            if (message.get("role") == "user" and prior.get("role") == "assistant"
+                    and isinstance(previous_content, str)
+                    and '"workflow.list_templates"' in previous_content[:200]
+                    and content.lstrip().startswith('{"tool_result"')):
+                if template_recovery is not None and index in template_recovery:
+                    out.append(template_recovery[index])
+                    continue
+                from app.services.capability_handlers import list_templates
+                try:
+                    request = json.loads(previous_content)
+                except ValueError:
+                    request = {}
+                args = request.get("params") if isinstance(request, dict) else None
+                args = args if isinstance(args, dict) else {}
+                raw_query = args.get("query")
+                query = raw_query if isinstance(raw_query, str) else ""
+                replacement = {**message, "content": json.dumps({
+                    "tool_result": list_templates(query=query),
+                    "note": "旧模板清单已按当前模板库刷新；可用 query 缩小范围，再读暴露字段。",
+                }, ensure_ascii=False)}
+                if template_recovery is not None:
+                    template_recovery[index] = replacement
+                out.append(replacement)
+                continue
+            out.append({
+                **message,
+                "content": json.dumps({
+                    "tool_result_omitted": (
+                        f"结果过大（{len(content)} 字符），已从模型上下文移除；"
+                        "原始结果仍保存在步骤记录里。请改用更窄的参数重新查询"
+                        "（分页 offset/max_chars，或只取需要的条目），不要整包重读。"
+                    ),
+                }, ensure_ascii=False),
+            })
+            continue
+        out.append(message)
+    return out
+
+
+def _submit_receipt(steps: list[dict]) -> tuple[set[str], int]:
+    """以逐项回执为准，不信计数或模型声明。"""
+    ids: set[str] = set()
+    rejected = 0
+    for step in steps:
+        if step.get("tool") not in ("workflow.submit_template", "workflow.submit_batch"):
+            continue
+        result = step.get("result") or {}
+        if not step.get("ok") or not isinstance(result, dict):
+            continue
+        rows = result.get("results", []) if step["tool"] == "workflow.submit_batch" else [result]
+        for row in rows:
+            pid = row.get("prompt_id") if isinstance(row, dict) and row.get("ok", True) else None
+            if isinstance(pid, str) and pid.strip():
+                ids.add(pid)
+            else:
+                rejected += 1
+    return ids, rejected
+
+
+def has_submission_receipts(steps: list[dict]) -> bool:
+    return bool(_submit_receipt(steps)[0])
+
+
+def _collection_state(steps: list[dict]) -> tuple[set[str], dict[str, str]]:
+    collected: set[str] = set()
+    failures: dict[str, str] = {}
+    for step in steps:
+        if step.get("tool") != "media.collect_comfy_outputs" or not step.get("ok"):
+            continue
+        for row in (step.get("result") or {}).get("results", []):
+            if not isinstance(row, dict) or not (pid := row.get("prompt_id")):
+                continue
+            if row.get("ok") and (row.get("file") or row.get("url")):
+                collected.add(pid)
+                failures.pop(pid, None)
+            elif pid not in collected and row.get("status") in ("failed", "not_found"):
+                failures[pid] = str(row.get("detail") or "未取得生成产物")
+    return collected, failures
+
+
+def _submission_sources(steps: list[dict]) -> tuple[list[dict], set[str]]:
+    submissions = [step for step in steps if _submit_receipt([step])[0]]
+    return ([step["result"] for step in submissions],
+            {str((step.get("params") or {}).get("url") or "") for step in submissions})
+
+
+def _report_submission(outcome: FabricOutcome, *, repaint: bool, reply: str = "") -> bool:
+    """根据提交/采集凭据收口；全部回填时返回 False，走原完成流程。"""
+    receipts, rejected = _submit_receipt(outcome.steps)
+    queued = len(receipts)
+    collected, failures = _collection_state(outcome.steps)
+    generated = len(receipts & collected)
+    failed = receipts & failures.keys()
+    waiting = receipts - collected - failed
+    if not queued or rejected or failed:
+        outcome.status = "needs_input" if not queued else "partial"
+        report = [f"已入队 {queued} 条", f"{rejected} 条未入队", f"已回填 {generated} 条",
+                  f"{len(failed)} 条生成失败", f"{len(waiting)} 条尚未确认生成结果"]
+        outcome.error = "未入队。 " if not queued else "，".join(report) + "。"
+        details = [
+            str(row.get("name") or row.get("index", "")) + "：" + str(row.get("detail") or "无入队回执")
+            for step in outcome.steps if step.get("tool") == "workflow.submit_batch"
+            for row in (step.get("result") or {}).get("results", [])
+            if isinstance(row, dict) and (not row.get("ok") or not row.get("prompt_id"))
+        ]
+        errors = [str(s["error"]) for s in outcome.steps
+                  if s.get("tool") in ("workflow.submit_batch", "workflow.submit_template") and s.get("error")]
+        details = [detail for pid, detail in failures.items() if pid in failed] + (details or errors)
+        if details:
+            outcome.error += "；".join(details[:5])
+        elif not queued and not repaint:
+            outcome.error += reply
+        elif not queued and reply and not any(word in reply for word in ("已完成", "已入队", "已提交", "已生成")):
+            outcome.error += reply
+        else:
+            outcome.error += "详见逐项执行记录。"
+        if repaint and waiting:
+            outcome.error += " 可回复「查看进度」继续核对，已入队项不会重复提交。"
+        return True
+    if waiting:
+        outcome.status = "queued"
+        outcome.reply = f"已入队 {queued} 条，已回填 {generated} 条，{len(waiting)} 条尚未确认生成结果。"
+        if repaint:
+            outcome.reply += " 可回复「查看进度」继续核对，已入队项不会重复提交。"
+        return True
+    return False
+
+
+def check_repaint_progress(checkpoint: dict, output_dir: str, repo_id: str) -> FabricOutcome:
+    """同会话续查只消费旧回执，不进模型决策、不触碰提交。"""
+    outcome = FabricOutcome(steps=list(checkpoint.get("steps") or []),
+                            messages=list(checkpoint.get("messages") or []))
+    receipts, _ = _submit_receipt(outcome.steps)
+    collected, failed = _collection_state(outcome.steps)
+    if receipts - collected - failed.keys():
+        results, hosts = _submission_sources(outcome.steps)
+        if len(hosts) != 1 or not (host := next(iter(hosts))):
+            outcome.status = "error"
+            outcome.error = "入队回执缺少唯一的 ComfyUI 主机，未查询或提交。"
+            return outcome
+        try:
+            data = _dispatch("media.collect_comfy_outputs", {
+                "submit_result": results, "comfyui_url": host, "output_dir": output_dir,
+                "repo_id": repo_id, "poll_once": True,
+            })
+        except Exception as exc:  # noqa: BLE001 - 保留原回执，下次可以继续核对
+            outcome.status = "error"
+            outcome.error = f"暂时无法查询已入队任务：{exc}"
+            return outcome
+        outcome.steps.append({"tool": "media.collect_comfy_outputs", "ok": True, "result": data})
+    if not _report_submission(outcome, repaint=True):
+        outcome.reply = f"已回填 {len(receipts)} 条，批量重绘完成。"
+    return outcome
+
+
 def _compress_read_chunks(messages: list[dict]) -> None:
     """分卷读上下文治理（2026-09-06 A 方案）：同一文件递增 offset 的 file.read_text
     已读卷压缩为一行摘要，只保留最新一卷原文。
@@ -749,11 +992,14 @@ def _path_domain_check(operation: str, params: dict, *, level: str,
     闸门只看模型真正拿到的最终值（此前置到归一之前会把「模型传 `/`、环境已改回作品根」
     的正常链路误判成越域写）。
     """
-    if not str(output_dir or "").strip():
-        return [], []
     from app.services.plan_validator import path_like_param_items  # 路径识别单一属主
 
     reads = set(capability_registry.read_path_params(operation))
+    if not str(output_dir or "").strip():
+        if operation in ("workflow.submit_batch", "workflow.inspect_numbered_repaint"):
+            return [], [value for key, value in path_like_param_items(params)
+                        if key in ("source_dir", "prompt_path")]
+        return [], []
     denied: list[str] = []
     out_reads: list[str] = []
     for _key, value in path_like_param_items(params):
@@ -783,7 +1029,7 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
              system_extra: str = "",
              work_brief: str = "",
              search_proxy: str = "",
-             checkpoint_fn: Callable | None = None) -> FabricOutcome:
+             checkpoint_fn: Callable | None = None, delivery_kind: str = "") -> FabricOutcome:
     """自由循环。返回 FabricOutcome。images 非空时走多模态消息通道。
 
     system_extra（2026-09-06）：调用方按任务注入的执行纪律（如大 txt 附件禁止整本
@@ -833,11 +1079,23 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
     # 断点续跑（2026-09-06 approval 自由循环）：resume 带上次 awaiting_approval 的
     # messages（模型决策对话历史）与 steps（已完成轨迹），从该状态继续循环，
     # 不重跑已完成步骤；首次调用 resume=None 走正常初始化。
+    repaint = plan_validator.requires_repaint(intent)
     if resume is not None:
         messages = list(resume.get("messages") or messages)
         outcome.steps = list(resume.get("steps") or [])
+        if repaint:
+            # 重新发起/换素材时让本轮指令可见，不能只拿到旧断点里的任务体。
+            current_goal = {"role": "user", "content": f"【本轮目标】{intent}"}
+            if current_goal not in messages:
+                messages.append(current_goal)
 
     _step_base = len(outcome.steps)
+    template_recovery: dict[int, dict] = {}
+    precheck_only = repaint and _repaint_precheck_only(intent)
+    delivery = delivery_kind or fabric_delivery.contract(intent)
+    submit_required = (not precheck_only and (plan_validator.requires_generation(intent) or repaint)
+                       and any(c.get("operation") == "workflow.submit_batch" for c in caps))
+    reminded = False
     for step_index in range(1, max_steps + 1):
         # 任务进度卡（2026-09-06 治本）：每步决策前把「已完成步骤 + 当前目标 + 范围锁定」
         # 给模型看——长期自由循环几十步后容易迷失任务（实锤：固化02 转卡中途被历史生图
@@ -849,15 +1107,18 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
         # 此前 dump 里再带一份 = system 每步双投喂，纯浪费）+ 尾部动态进度卡。
         # 2026-09-12 P4：先投影（应用压缩替换声明、摘掉声明条目），发的是表面视图；
         # `messages` 原始日志保持 append-only。
-        wire_messages = _project_messages(messages)[1:] + [progress_msg]
+        wire_messages = _bounded_messages(
+            _project_messages(messages)[1:] + [progress_msg], template_recovery)
         try:
             if images:
                 # 带图：structured 原生通道传 JSON 字符串载不动图片，直接走多消息文本通道
                 sender = chat_messages_fn if callable(chat_messages_fn) else _chat_messages
                 # 多消息通道里 messages[0] 就是真 system（不经 dump），故整表 + 尾部进度卡
+                model_messages = _bounded_messages(
+                    _project_messages(messages) + [progress_msg], template_recovery)
                 result = structured_output.validate_text(
                     sender(chat_base, chat_key, chat_model,
-                           _project_messages(messages) + [progress_msg],
+                           model_messages,
                            **call_kwargs),
                     FabricDecision, trace=trace,
                 )
@@ -871,6 +1132,7 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                     if callable(structured_chat_fn) else None,
                     legacy=lambda: cast(Callable, chat_fn)(*call_args[:4], _u, **call_kwargs),
                     trace=trace,
+                    allow_fallback=lambda exc: not (pool_error_code(exc) or is_auth_rejected(exc)),
                 )
             decision = result.value
             if trace is not None:
@@ -880,11 +1142,16 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
             # 2026-09-06 实锤：长上下文（小说全文进 messages）下模型决策 JSON 输出
             # 被网关截断，直接判 error 会让整轮白跑。重试一次，回灌「紧凑输出」提示。
             outcome.error = f"第 {step_index} 步模型决策失败：{exc}"
+            if outcome.record_model_rejection(exc):
+                outcome.status = "error"
+                outcome.messages = messages
+                return outcome
             if trace is not None:
                 trace("fabric.retry", step=step_index, reason=str(exc)[:120])
             # 2026-09-06 混合模式核心：云端被网关 400（内容审核）时，先自动降级
             # 用本地模型生成决策（无审核）——本地成功则回合继续，云端失败不白跑。
-            decision = _local_decision_call(_project_messages(messages) + [progress_msg])
+            decision = _local_decision_call(
+                _bounded_messages(_project_messages(messages) + [progress_msg], template_recovery))
             if decision is None:
                 # 本地不可用/失败 → 云端紧凑重试（旧逻辑兜底）
                 retry_user = json.dumps(wire_messages, ensure_ascii=False)
@@ -902,11 +1169,72 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                     decision = retry_result.value
                 except Exception as exc2:  # noqa: BLE001 - 重试仍败如实返回
                     outcome.status = "error"
+                    outcome.record_model_rejection(exc2)
                     outcome.error = f"第 {step_index} 步模型决策失败（重试仍败）：{exc2}"
                     outcome.messages = messages
                     return outcome
 
+        if not (decision.done or decision.tool.strip() or decision.reply.strip()):
+            # 2026-09-07 实锤：长上下文下模型输出空决策（tool/done/reply 全空，
+            # 第 19 步 error）。不直接白跑——重试一次，提示必须给 tool 或 done。
+            if trace is not None:
+                trace("fabric.retry", step=step_index, reason="空决策：既没调工具也没宣布完成")
+            try:
+                _empty_u = ("你上一条输出是空决策（tool/done/reply 全空），无效。必须输出一个有效决策："
+                            + "要么调用工具（给出 tool 与 params），要么宣布完成（给出 done 与 reply）。"
+                            + "不要空输出。")
+                empty_retry = structured_output.invoke(
+                    FabricDecision,
+                    legacy=lambda: cast(Callable, chat_fn)(
+                        chat_base, chat_key, chat_model, _empty_u, **call_kwargs),
+                    trace=trace,
+                )
+                decision = empty_retry.value
+                if not (decision.done or decision.tool.strip() or decision.reply.strip()):
+                    outcome.status = "error"
+                    outcome.error = f"第 {step_index} 步既没调用工具也没宣布完成（重试仍空）"
+                    outcome.messages = messages
+                    return outcome
+            except Exception as exc2:  # noqa: BLE001
+                outcome.status = "error"
+                outcome.record_model_rejection(exc2)
+                outcome.error = f"第 {step_index} 步既没调用工具也没宣布完成（重试失败：{exc2}）"
+                outcome.messages = messages
+                return outcome
+
+        if submit_required and (decision.done or (not decision.tool.strip() and decision.reply.strip())):
+            receipts, _ = _submit_receipt(outcome.steps)
+            if not receipts and not reminded and step_index < max_steps:
+                reminded = True
+                messages.append({"role": "user", "content": (
+                    "没有入队回执，不能说任务已完成。先按用户给的名称查询 workflow.list_templates（query），"
+                    "核对字段及现有素材，再走审批/提交；仅缺用户能提供的必要信息时说明未入队。")})
+                continue
+            collected, failures = _collection_state(outcome.steps)
+            waiting = receipts - collected - failures.keys()
+            collector_available = any(c.get("operation") == "media.collect_comfy_outputs" and c.get("available", True)
+                                      for c in caps)
+            if (repaint and waiting and collector_available and not reminded and step_index < max_steps
+                    and not any(s.get("tool") == "media.collect_comfy_outputs" for s in outcome.steps[_step_base:])):
+                reminded = True
+                messages.append({"role": "user", "content": (
+                    "已有入队回执，不能再提交同一批。调用 media.collect_comfy_outputs 查询并收集"
+                    "当前已完成的结果，不等待队列清空；尚未完成的任务可以稍后继续查询。")})
+                continue
+            if _report_submission(outcome, repaint=repaint, reply=decision.reply.strip()):
+                outcome.messages = messages
+                return outcome
+        if delivery and (decision.done or (not decision.tool.strip() and decision.reply.strip())):
+            # 纯文字收尾和 done=true 共用既有验收闸，不得绕开卡的内容/内嵌检查。
+            decision.done = True
         if decision.done:
+            # 先拦缺交付；已写卡时允许原有 B 态自动内嵌修整，再核验最终落盘。
+            repair_collection = delivery == "collection" and any(
+                s.get("ok") is True and s.get("tool") == "character.upsert_repo" for s in outcome.steps)
+            if delivery and not repair_collection and (
+                    missing := fabric_delivery.missing(delivery, outcome.steps, output_dir, repo_id)):
+                outcome.status, outcome.error, outcome.messages = "needs_input", missing, messages
+                return outcome
             # 2026-09-07 完成前验证（代码层强制，防模型跳验收/内嵌）：
             # 合集卡交付任务写了 worldbook/character 条目但没跑 check_density → 拒绝 done，
             # 回填验收要求；跑了 check_density 但没 B 态内嵌（character.upsert_repo）→ 提示内嵌。
@@ -948,6 +1276,10 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                                           ok=True, result=f"自动内嵌 {len(_wb_entries)} 条世界书条目进主卡")
                 except Exception as exc:  # noqa: BLE001 [EXC-留痕] 内嵌兜底失败不阻断 done，但主卡静默缺世界书条目
                     _LOG.warning("世界书条目自动内嵌主卡失败（done 继续，但主卡缺该批条目）: %s", exc)
+            if repair_collection and (missing := fabric_delivery.missing(
+                    delivery, outcome.steps, output_dir, repo_id)):
+                outcome.status, outcome.error, outcome.messages = "needs_input", missing, messages
+                return outcome
             # 2026-09-09 条目数闸门（固化02 §4 下限 40 + 全项目 18 卡实测）：
             # check_density 只查「每条字数」不查「条目数」——26 条全达标也能 done（青梧与晚风实锤）。
             # 写了条目的合集卡任务，快照条目数 <40 一律拒绝 done，自动回填「继续补写」指令，
@@ -1148,42 +1480,25 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                 outcome.reply = decision.reply.strip()
                 outcome.messages = messages
                 return outcome
-            # 2026-09-07 实锤：长上下文下模型输出空决策（tool/done/reply 全空，
-            # 第 19 步 error）。不直接白跑——重试一次，提示必须给 tool 或 done。
-            if trace is not None:
-                trace("fabric.retry", step=step_index, reason="空决策：既没调工具也没宣布完成")
-            try:
-                _empty_u = ("你上一条输出是空决策（tool/done/reply 全空），无效。必须输出一个有效决策："
-                            + "要么调用工具（给出 tool 与 params），要么宣布完成（给出 done 与 reply）。"
-                            + "不要空输出。")
-                empty_retry = structured_output.invoke(
-                    FabricDecision,
-                    legacy=lambda: cast(Callable, chat_fn)(
-                        chat_base, chat_key, chat_model, _empty_u, **call_kwargs),
-                    trace=trace,
-                )
-                decision = empty_retry.value
-                operation = (decision.tool or "").strip()
-                if not operation and (decision.reply or "").strip():
-                    outcome.status = "done"
-                    outcome.reply = decision.reply.strip()
-                    outcome.messages = messages
-                    return outcome
-                if not operation:
-                    outcome.status = "error"
-                    outcome.error = f"第 {step_index} 步既没调用工具也没宣布完成（重试仍空）"
-                    return outcome
-            except Exception as exc2:  # noqa: BLE001
-                outcome.status = "error"
-                outcome.error = f"第 {step_index} 步既没调用工具也没宣布完成（重试失败：{exc2}）"
-                outcome.messages = messages
-                return outcome
 
         params = decision.params or {}
+        if precheck_only and operation in ("workflow.submit_batch", "workflow.submit_template"):
+            messages.append({"role": "user", "content": "用户只要求预检；不得发起提交或提交审批，请报告预检。"})
+            continue
+        if access_mode == capability_sandbox.ACCESS_APPROVAL:
+            batch_action = _repaint_submission(operation, params, outcome.steps, intent)
+            if batch_action is not None:
+                operation, params = "workflow.submit_batch", batch_action
+            elif (repaint and not precheck_only and operation == "workflow.inspect_numbered_repaint"
+                  and all(params.get(k) for k in ("source_dir", "prompt_path"))):
+                messages.append({"role": "user", "content": (
+                    "执行整批任务时先按名称读取模板字段，再发起整批提交审批；不要先申请逐路径预检。")})
+                continue
         step_record = {"tool": operation, "params": params, "ok": False, "result": None}
         # 审批/沙盒闸门（工具执行前拦截）
         cap = capability_registry.get(operation)
-        if cap is None:
+        if cap is None or (delivery_kind == "workspace_file"
+                           and operation not in capability_registry.FABRIC_WORKSPACE_FILE_OPS):
             step_record["error"] = f"能力清单里没有「{operation}」"
             outcome.steps.append(step_record)
             messages.append({"role": "assistant", "content": json.dumps(
@@ -1216,9 +1531,6 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                     messages.append({"role": "user", "content": json.dumps(
                         {"tool_error": blocked}, ensure_ascii=False)})
                     continue
-        # 配方重放的落盘域同样环境归一（handler 内还有配置真源等值校验兜底）
-        if operation == "plan.instantiate_recipe" and not str(params.get("output_dir") or "").strip():
-            params["output_dir"] = output_dir or ""
         # 落盘/执行类参数一律环境归一，**不是「缺省才注入」**（2026-09-07 治本）：
         # 实锤模型把作品名/卡目录当 repo_id 传（base=pictures\青梧与晚风、
         # repo_id=青梧与晚风），缺省才兜底会让新条目写到 <作品名>/worldbook.json
@@ -1234,16 +1546,46 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
             params, operation, output_dir=output_dir or "", repo_id=repo_id or "",
             search_proxy=search_proxy or "",
             chat_base=chat_base or "", chat_key=chat_key or "",
-            chat_model=chat_model or "")
+            chat_model=chat_model or "", force=(operation == "plan.instantiate_recipe"))
+        if operation in ("workflow.submit_batch", "workflow.inspect_numbered_repaint"):
+            if (operation == "workflow.submit_batch" and not params.get("url")
+                    and (params.get("source_dir") or params.get("prompt_path"))):
+                from app.services import comfy_launcher
+                params["url"] = comfy_launcher.load_config()["url"]
+            try:
+                _read_repaint_paths(operation, params)
+            except (OSError, ValueError) as exc:
+                step_record["error"] = str(exc)
+                outcome.steps.append(step_record)
+                messages.append({"role": "user", "content": json.dumps({"tool_error": str(exc)}, ensure_ascii=False)})
+                continue
+            if operation == "workflow.submit_batch" and _batch_already_submitted(params, outcome.steps):
+                messages.append({"role": "user", "content": "同一批已有入队回执，不要重复提交；请查结果。"})
+                continue
+        if operation == "media.collect_comfy_outputs" and submit_required:
+            results, targets = _submission_sources(outcome.steps)
+            if results:
+                params["submit_result"] = results
+                params.pop("prompt_ids", None)
+                if repaint:
+                    params["poll_once"] = True
+                if len(targets) == 1 and (target := next(iter(targets))):
+                    params["comfyui_url"] = target
+                elif repaint or len(targets) > 1:
+                    messages.append({"role": "user", "content": "这批回执没有唯一的 ComfyUI 主机，不能猜地址查询。"})
+                    continue
         # 路径域闸门（2026-11-05 T1，与机械计划同口径；必须在环境归一**之后**）：
         # 此前自由循环只按 output_dir 授权，模型把 path 指到作品域外也照样落盘——
         # full 成了越域写的旁路（探针实锤：域外文件真被创建）。
         denied_paths, out_domain_reads = _path_domain_check(
             operation, params, level=level, output_dir=output_dir or "")
+        if delivery_kind == "workspace_file":
+            denied_paths.extend(out_domain_reads)
         if denied_paths:
+            action = "访问" if delivery_kind == "workspace_file" else "写"
             step_record["error"] = (
-                f"路径域闸门：{operation} 要写的路径 {denied_paths[0]} 越出作品域"
-                f" {output_dir}（防越权写）。这不是「批准与否」的问题——越域写批准也不放行。"
+                f"路径域闸门：{operation} 要{action}的路径 {denied_paths[0]} 越出作品域"
+                f" {output_dir}（防越权写）。这不是「批准与否」的问题——越域{action}批准也不放行。"
                 "请把落点改到作品域内：写正文用 base/rel_path（由环境归一），"
                 "确需绝对路径时只给 {作品根}/... 下的路径。")
             outcome.steps.append(step_record)
@@ -1260,11 +1602,18 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
         if level in ("durable", "expensive"):
             action_hash = action_fingerprint(operation, params)
             try:
-                capability_sandbox.authorize(active_lease, operation, path=output_dir,
-                                             action_hash=action_hash)
+                if out_domain_reads:
+                    paths = ([output_dir] if output_dir else []) + out_domain_reads
+                    capability_sandbox.authorize_paths(
+                        active_lease, operation, paths=list(dict.fromkeys(paths)),
+                        action_hash=action_hash)
+                else:
+                    capability_sandbox.authorize(active_lease, operation, path=output_dir,
+                                                 action_hash=action_hash)
             except PermissionError:
                 outcome.status = "awaiting_approval"
                 outcome.pending_tool = operation
+                outcome.pending_paths = out_domain_reads
                 outcome.pending_params = dict(params)
                 outcome.pending_action_hash = action_hash
                 outcome.error = f"工具 {operation} 需要批准"
@@ -1272,7 +1621,7 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
                 return outcome
         # 越域**读取**：approval 逐路径授权后才读（域外原文不进上下文）；
         # full 的越域只读是既定的「完全访问」语义，不在这一刀里收紧（写侧收紧、读侧维持）。
-        if out_domain_reads and not (
+        if out_domain_reads and level not in ("durable", "expensive") and not (
                 level == "readonly" and access_mode == capability_sandbox.ACCESS_FULL):
             for _read_path in out_domain_reads:
                 try:
@@ -1441,8 +1790,19 @@ def run_loop(*, intent: str, history: str = "", capabilities: list[dict] | None 
         outcome.steps.append(step_record)
         messages.append({"role": "assistant", "content": json.dumps(
             {"tool": operation, "params": params}, ensure_ascii=False)})
-        messages.append({"role": "user", "content": json.dumps(
-            {"tool_result": result_text}, ensure_ascii=False)})
+        log_result = {"role": "user", "content": json.dumps({"tool_result": result_text}, ensure_ascii=False)}
+        messages.append(log_result)
+        batch_result = step_record.get("result")
+        if (operation == "workflow.submit_batch" and params.get("source_dir")
+                and len(log_result["content"]) > 24_000 and step_record.get("ok")
+                and isinstance(batch_result, dict) and isinstance(batch_result.get("results"), list)):
+            # 回执全量留在原记录及 steps，采集时后端直传。模型只需要总数和样例。
+            preview = {"submitted": batch_result.get("submitted"), "failed": batch_result.get("failed"),
+                       "examples": batch_result["results"][:8],
+                       "note": "采集时后端会带上完整入队回执，不要逐条复制或重新提交。"}
+            _append_surface_replace(messages, len(messages) - 1, {
+                "role": "user", "content": json.dumps({"tool_result": preview}, ensure_ascii=False),
+            })
         _compress_read_chunks(messages)
         _compress_upsert_results(messages)
         # 2026-09-07 重试的资本：每步保存断点（status=running），中断后可从这恢复

@@ -107,7 +107,7 @@ function makeDeps(over: Partial<WorkflowResumeDeps> = {}) {
   const discard = vi.fn((...a: unknown[]) => { H.calls.push(`discard:${String(a[4])}`); });
   const cancel = vi.fn((pid: string) => { H.calls.push(`cancel:${pid}`); });
   const runtime = {
-    list: () => {
+    recoverList: async () => {
       H.calls.push("list");
       return H.list;
     },
@@ -529,7 +529,7 @@ describe("源码形态锁：搬移逐字 + 视图不再自持恢复链", () => {
     // ⚠ `if (!alive) return;` **不能**进上面那份「恰一次」列表：它是三个早退闸
     //   （等加载后 / expire 分支 inspect 后 / 其余 inspect 后），且视图里另有大量既有点
     //   ⇒ 既不能要求恰一次，也不能要求视图缺席。
-    expect(count(seam, "if (!alive) return;")).toBe(3);
+    expect(count(seam, "if (!alive) return;")).toBe(4);
     // 归档调用的实参逐字（messageId/slotId 取自落点，阶段码与文案是用户可见面）
     expect(seam).toMatch(/discardFailedIllustration\(\s*\n\s*p\.target\.messageId, p\.target\.slotId, "resume_expired",\s*\n\s*"后台出图任务已过期", p\.prompt_id,\s*\n\s*\);/);
   });

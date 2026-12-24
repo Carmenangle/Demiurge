@@ -15,6 +15,7 @@ agency_scene_comfy._wb_x）：测试补丁打新属主时，主函数的直调�
 from __future__ import annotations
 from app.services.agent_contracts import CtxLike
 import logging
+import math
 import re
 import traceback
 from app.services import (
@@ -130,7 +131,7 @@ def _builtin_sampling(ctx: CtxLike, agent_id: str) -> dict:
     return out
 
 
-def _world_event_catalog(base: str, repo_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _world_event_catalog(base: str, repo_id: str) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str]]:
     """从当前仓库世界书快照机械提取「可登门角色」与「事件锚点」白名单。
 
     角色 = `角色卡·X` 条目的 X；事件 = `E<n>` 编号条目或含「大事件」的条目（排除机制层）。
@@ -141,13 +142,14 @@ def _world_event_catalog(base: str, repo_id: str) -> tuple[tuple[str, ...], tupl
         from app.services import worldbook_store
         book = worldbook_store.read_repo_snapshot(base, repo_id)
     except Exception:  # noqa: BLE001 [EXC-保留] 来源清单读取失败不得打断主生成
-        return (), ()
+        return (), (), {}
     if not isinstance(book, dict):
-        return (), ()
+        return (), (), {}
     raw = book.get("entries")
     entries = raw.values() if isinstance(raw, dict) else raw
     names: list[str] = []
     sources: list[str] = []
+    cooldown_by_source: dict[str, str] = {}
     for item in entries or []:
         if not isinstance(item, dict) or item.get("enabled") is False:
             continue
@@ -158,11 +160,292 @@ def _world_event_catalog(base: str, repo_id: str) -> tuple[tuple[str, ...], tupl
             name = comment.split("·", 1)[1].strip()
             if name and name not in names:
                 names.append(name)
-        elif (re.match(r"^E\d+\b", comment)
+        elif (re.match(r"^E\d+", comment)
               or ("大事件" in comment and not comment.startswith("系统判定机制"))):
             if comment not in sources:
                 sources.append(comment)
-    return tuple(names), tuple(sources)
+                key = item.get("cooldown_key")
+                if isinstance(key, str) and key.strip():
+                    cooldown_by_source[comment] = key.strip()
+    return tuple(names), tuple(sources), cooldown_by_source
+
+
+def _emit_story_director_decision(
+    ctx: CtxLike, *, state: object, turn: int, text: str,
+    event_names: tuple[str, ...], event_sources: tuple[str, ...],
+    events_enabled: bool = True, event_cooldowns: dict[str, str] | None = None,
+):
+    """用当前回合可核验的在场与状态证据生成提案准入决策。
+
+    角色名单和插画名单只用于过滤已登记身份，不能证明角色在场或可行动。
+    只有状态快照、状态叙事字段或本轮正文的 ``[在场]`` 证据才进入演员投影。
+    """
+    decision = None
+    try:
+        from app.services import narrative_world_state
+
+        known_names = list(dict.fromkeys(
+            str(name).strip()
+            for name in (
+                *(ctx.get("_selected_persona_names") or ()),
+                *(ctx.get("illustration_actor_names") or ()),
+                *(ctx.get("card_names") or ()),
+                ctx.get("card_name") or "",
+                *event_names,
+            )
+            if str(name).strip()
+        ))
+        def split_names(value: object, candidates: tuple[str, ...] = ()) -> list[str]:
+            """按已登记身份从在场文本中吸附姓名，保留姓名内部空格与「和/与」。
+
+            ``在场`` 是证据，候选名册只提供身份边界。直接按空白切分会把
+            ``Mary Jane`` 拆开，也会把 ``和田`` 误拆成两个片段；按最长候选
+            扫描可以同时处理中文并列词和多词英文名。
+            """
+            if not isinstance(value, str):
+                return []
+            raw = value.strip()
+            if raw.casefold() in {"", "none", "无", "无冷却", "inactive", "0"}:
+                return []
+            if not candidates:
+                return [part.strip(" ·：:（）()[]") for part in re.split(r"[、,，/|\s]+", raw)
+                        if part.strip(" ·：:（）()[]")]
+            names = tuple(dict.fromkeys(
+                candidate.strip(" ·：:（）()[]")
+                for candidate in candidates
+                if isinstance(candidate, str)
+                and candidate.strip(" ·：:（）()[]")
+                and candidate.strip(" ·：:（）()[]").casefold()
+                    not in {"none", "无", "无冷却", "inactive", "0"}
+            ))
+            folded = raw.casefold()
+            matches: list[tuple[int, int, str]] = []
+            occupied: list[tuple[int, int]] = []
+            for candidate in sorted(names, key=lambda item: len(item), reverse=True):
+                probe = candidate.casefold()
+                start = 0
+                while (index := folded.find(probe, start)) >= 0:
+                    end = index + len(probe)
+                    if not any(index < right and left < end for left, right in occupied):
+                        matches.append((index, end, candidate))
+                        occupied.append((index, end))
+                    start = end
+            matches.sort(key=lambda item: item[0])
+            return list(dict.fromkeys(item[2] for item in matches))
+
+        snapshot = str(getattr(getattr(state, "快照", None), "text", "") or "")
+        present_raw = _status_snapshot_value(snapshot, "在场")
+        presence_source = "character_state.snapshot" if present_raw else "unknown"
+        if not present_raw:
+            for leaf, field in getattr(state, "叙事", {}).items():
+                if str(leaf) in {"在场", "当前在场"}:
+                    present_raw = str(getattr(field, "value", "") or "")
+                    if present_raw:
+                        presence_source = "character_state.narrative"
+                    break
+        present_match = re.search(r"(?m)^\s*\[在场\]\s*([^\n<]+)", text or "")
+        if not present_raw and present_match:
+            present_raw = present_match.group(1)
+            presence_source = "explicit_presence"
+        explicit_names = ctx.get("_present_persona_names") or ctx.get("present_actor_names") or ()
+        explicit_values = tuple(
+            str(name).strip() for name in explicit_names if str(name).strip()
+        )
+        identity_names = tuple(dict.fromkeys((*known_names, *explicit_values)))
+        present_names = split_names(present_raw, identity_names)
+        present_names.extend(explicit_values)
+        if explicit_names and presence_source == "unknown":
+            presence_source = "explicit_presence"
+        present_names = list(dict.fromkeys(present_names))
+        names = present_names
+
+        def state_value(name: str, labels: set[str]) -> str:
+            fields = getattr(state, "叙事", {})
+            for leaf, field in fields.items():
+                key = str(leaf)
+                if key.startswith(f"{name}·") and key[len(name) + 1:] in labels:
+                    return str(getattr(field, "value", "") or "").strip()
+            if name == getattr(state, "card_name", ""):
+                for leaf, field in fields.items():
+                    if leaf in labels:
+                        return str(getattr(field, "value", "") or "").strip()
+            return ""
+
+        def global_state_value(labels: set[str]) -> object:
+            for group_name in ("叙事", "数值"):
+                for leaf, field in getattr(state, group_name, {}).items():
+                    if str(leaf) in labels:
+                        return getattr(field, "value", field)
+            return None
+
+        def bool_value(raw: str) -> bool | None:
+            folded = raw.strip().casefold()
+            if folded in {"1", "true", "yes", "是", "可行动", "可用"}:
+                return True
+            if folded in {"0", "false", "no", "否", "不可行动", "不可用"}:
+                return False
+            return None
+
+        def metric_value(raw: object) -> object | None:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                return None
+            try:
+                number = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return raw if math.isfinite(number) and 0.0 <= number <= 1.0 else None
+
+        global_cooldown = global_state_value({"世界事件冷却", "事件冷却", "当前冷却", "active_cooldowns"})
+        active_cooldowns = set(split_names(global_cooldown))
+        blocked: list[tuple[str, str]] = []
+        relevant_names = list(dict.fromkeys([*names, *known_names]))
+        for name in relevant_names:
+            availability = state_value(name, {"可行动", "可用", "行动状态"})
+            active = split_names(state_value(name, {"冷却", "当前冷却"}))
+            active_cooldowns.update(active)
+            if bool_value(availability) is False:
+                blocked.append((name, "unavailable"))
+            elif active:
+                blocked.append((name, "cooldown"))
+
+        actors: list[dict] = []
+        for name in names:
+            goals: list[dict] = []
+            location = ""
+            activity = ""
+            for leaf, field in getattr(state, "叙事", {}).items():
+                key = str(leaf)
+                prefix = f"{name}·"
+                if not key.startswith(prefix):
+                    continue
+                label = key[len(prefix):]
+                value = str(getattr(field, "value", "") or "").strip()
+                if label in {"当前目标", "目标"} and value:
+                    goals.append({"goal": value, "priority": 0.5})
+                elif label in {"所在", "位置"}:
+                    location = value
+                elif label in {"活动", "当前活动"}:
+                    activity = value
+            actor: dict[str, object] = {
+                "name": name, "location": location, "activity": activity, "goals": goals,
+            }
+            availability = state_value(name, {"可行动", "可用", "行动状态"})
+            if availability:
+                actor["available"] = bool_value(availability)
+            else:
+                actor["available"] = None
+            cooldown = state_value(name, {"冷却", "当前冷却", "冷却键", "cooldown"})
+            if cooldown:
+                actor["cooldown_keys"] = split_names(cooldown)
+                actor["cooldown_known"] = True
+            else:
+                actor["cooldown_known"] = False
+            actors.append(actor)
+        incidents = []
+        for source in event_sources:
+            event_number = re.match(r"^E\d+", source)
+            key = (event_cooldowns or {}).get(source) or (event_number.group() if event_number else source)
+            if key != source and source in active_cooldowns:
+                active_cooldowns.add(key)
+            incidents.append({"id": source, "source": source,
+                              "cooldown_key": key, "eligible_actors": list(event_names)})
+        scene = str(ctx.get("scene") or "").strip()
+        raw_projection: dict = {
+            "turn": turn,
+            "location": "",
+            "scene": scene or text[:1000],
+            "actors": actors,
+            "incidents": incidents,
+            "history": [text],
+        }
+        if "tension" in ctx:
+            tension = metric_value(ctx.get("tension"))
+            if tension is not None:
+                raw_projection["tension"] = tension
+        else:
+            tension = global_state_value({"张力", "张力值", "tension"})
+            tension = metric_value(tension)
+            if tension is not None:
+                raw_projection["tension"] = tension
+        if "recovery" in ctx:
+            recovery = metric_value(ctx.get("recovery"))
+            if recovery is not None:
+                raw_projection["recovery"] = recovery
+        else:
+            recovery = global_state_value({"恢复", "恢复度", "recovery"})
+            recovery = metric_value(recovery)
+            if recovery is not None:
+                raw_projection["recovery"] = recovery
+        projection_source = ["character_state"]
+        if snapshot:
+            projection_source.append("character_state.snapshot")
+        if event_sources:
+            projection_source.append("worldbook_snapshot.events")
+        if presence_source != "unknown" and presence_source not in projection_source:
+            projection_source.append(presence_source)
+        projection = narrative_world_state.normalize_world_state(raw_projection)
+        decision = narrative_world_state.decide_story_director(
+            projection, max_actions=1, max_incidents=1, events_enabled=events_enabled,
+            presence_known=presence_source != "unknown", allow_unknown_evidence=True,
+            cooldown_keys=tuple(active_cooldowns), unavailable_actors=blocked,
+        )
+        evidence = dict(projection.evidence)
+        evidence["presence"] = "observed" if presence_source != "unknown" else "unknown"
+        evidence.setdefault("availability", "observed" if all(
+            actor.get("available") is not None for actor in actors
+        ) and actors else "unknown")
+        evidence.setdefault("tension", "observed" if projection.tension is not None else "unknown")
+        evidence.setdefault("recovery", "observed" if projection.recovery is not None else "unknown")
+        evidence.setdefault("cooldown", "observed" if all(
+            "cooldown_keys" in actor for actor in actors
+        ) and actors else "unknown")
+        evidence_detail = {
+            key: {"status": status, "turn": turn, "source": (
+                presence_source if key == "presence" else
+                "character_state.narrative" if key == "availability" and actors and status == "observed" else
+                "ctx" if key in {"tension", "recovery"} and status == "observed" and key in ctx else
+                "character_state.narrative" if key in {"tension", "recovery"} and status == "observed" else
+                "character_state.narrative" if key == "cooldown" and actors and status == "observed" else "unknown"
+            )}
+            for key, status in evidence.items()
+        }
+        run_trace.emit(
+            ctx, "story_director.decision",
+            turn=turn,
+            actor_count=len(projection.actors),
+            incident_count=len(projection.incidents),
+            action_budget=decision.action_budget,
+            incident_budget=decision.incident_budget,
+            eligible_actors=list(decision.eligible_actors),
+            eligible_incidents=list(decision.eligible_incidents),
+            recovery_window=decision.recovery_window,
+            blocked_actors=list(decision.blocked_actors),
+            blocked_incidents=list(decision.blocked_incidents),
+            uncertain_actors=list(decision.uncertain_actors),
+            allow_unlisted_actors=decision.allow_unlisted_actors,
+            active_cooldowns=list(decision.active_cooldowns),
+            events_enabled=events_enabled,
+            evidence=evidence,
+            evidence_detail=evidence_detail,
+            evidence_turn=turn,
+            projection_source=projection_source,
+            crop_stats={
+                "actors_dropped": projection.crop_stats[0],
+                "facts_dropped": projection.crop_stats[1],
+                "incidents_dropped": projection.crop_stats[2],
+            },
+            status="ok",
+        )
+        return decision
+    except Exception as exc:  # noqa: BLE001 — 观测失败不得阻断剧情
+        try:
+            run_trace.emit(
+                ctx, "story_director.decision", turn=turn, status="fallback",
+                reason=str(exc)[:200],
+            )
+        except Exception as trace_exc:  # noqa: BLE001 — 观测器自身故障也不阻断主链
+            _LOG.warning("story_director trace failed: %s", trace_exc)
+        return decision
 
 
 def _has_card(ctx: CtxLike) -> bool:
@@ -296,10 +579,23 @@ def _agency_prelude(ctx: CtxLike, text: str):
         deps.trace_fn = lambda event, **data: run_trace.emit(ctx, event, **data)
         # 2026-10-21 世界事件司门：eventsEnabled=0 关闭事件提案；清单来自当前仓库世界书快照，
         # 供 consult_world 机械校验 who/source（防凭空造人）并写进世界 Agent 的输入。
-        deps.events_enabled = bool(
-            float(_builtin(ctx, "judge", "eventsEnabled", builtin_agents.EVENTS_ENABLED) or 0.0) > 0)
-        deps.event_names, deps.event_sources = _world_event_catalog(base, repo_id)
+        events_setting = _builtin(ctx, "judge", "eventsEnabled", None)
+        if events_setting is None:
+            # 新配置采用 snake_case；旧的 builtin.eventsEnabled 继续优先。
+            events_setting = ctx.get("events_enabled", ctx.get("eventsEnabled", builtin_agents.EVENTS_ENABLED))
+        try:
+            deps.events_enabled = bool(float(events_setting or 0.0) > 0)
+        except (TypeError, ValueError):
+            deps.events_enabled = str(events_setting).strip().casefold() in {"true", "yes", "on"}
+        deps.event_names, deps.event_sources, event_cooldowns = _world_event_catalog(base, repo_id)
         st = character_state.load_state(base, repo_id, card_name)
+        from app.services import story_history
+        previous_story = story_history.last_story_round(ctx.get("history") or [])
+        deps.story_director_decision = _emit_story_director_decision(
+            ctx, state=st, turn=turn, text=previous_story[-1]["content"] if previous_story else "",
+            event_names=deps.event_names, event_sources=deps.event_sources,
+            events_enabled=deps.events_enabled, event_cooldowns=event_cooldowns,
+        )
         # 供回合内动态注入复用同一份 state（待建好感度字段清单）：本回合只读盘一次，
         # 避免后半段再 load 读到中间态；无卡/无 output_dir 时本函数静默返回，ctx 不写。
         ctx["_character_state"] = st
@@ -557,7 +853,7 @@ def _agency_writeback(ctx: CtxLike, deps, reply: str, turn: int, affinity,
     audio_req：comfy_audio 时产出的对白配音请求 {lines:[{speaker,text,emotion}]}；前端逐角色提交 IndexTTS。
     非 comfy 路径为空 dict。rag_events：可选，收集 RAG 创建（纪要/知识库）状态供前端弹窗。"""
     try:
-        from app.services import roleplay_agency
+        from app.services import roleplay_agency, scene_illustration
         repo_id = ctx.get("repo_id") or ctx.get("thread_id") or ""
         card_name = ctx.get("card_name") or ""
         # 阶段 C 前段：think 前缀拆出 + <transition>/<illustration>/<audio> 搭车块抽取
@@ -577,8 +873,13 @@ def _agency_writeback(ctx: CtxLike, deps, reply: str, turn: int, affinity,
         # 音频对白配音请求：comfy_audio 时组装（含机械降级兜底），随 writeback 返回给前端逐角色提交。
         audio_req = agency_scene_state._wb_build_audio_request(ctx, audio_plan, sig["visible_story"])
         # 初选出图提示词/动作/角色（comfy 与非 comfy 两条路径共用）
-        prompt_override, motion, actors = agency_scene_state._wb_initial_illustration_prompt(
-            ctx, deps, illustration_plan, sig, user_text=user_text)
+        if ctx.get("video_mode") == "shots" and ctx.get("comfy_illustrate") and scene_illustration.reference_form(
+            str(ctx.get("reference_form_override") or ""), ctx.get("template_disabled_slots"),
+        ) == "cloud":
+            prompt_override, motion, actors = "", 0, list((illustration_plan or {}).get("actors") or [])
+        else:
+            prompt_override, motion, actors = agency_scene_state._wb_initial_illustration_prompt(
+                ctx, deps, illustration_plan, sig, user_text=user_text)
         # 全局模式分镜序列（2026-11-09）：每个保留锚点一条请求；第一条作主请求，
         # 其余进 extra_requests。没有锚点/请求 ⇒ 本轮不出图（trace 明示，不静默）。
         if ctx.get("video_mode") == "shots" and ctx.get("comfy_illustrate"):

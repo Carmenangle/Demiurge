@@ -7,7 +7,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field
 
-from app.services import mobile_local_models, mobile_remote, mobile_sync
+from app.services import mobile_local_models, mobile_pairing, mobile_remote, mobile_sync
+from app.services.lan_pairing import PairingError
 
 router = APIRouter()
 
@@ -24,6 +25,33 @@ class SyncBody(BaseModel):
 
 class LocalModelsBody(BaseModel):
     models: dict = Field(default_factory=dict)
+
+
+class PairInviteBody(BaseModel):
+    qr: str = Field(max_length=2048)
+    name: str = Field(default="Android 手机", max_length=48)
+
+
+class PairCollectBody(BaseModel):
+    qr: str = Field(max_length=2048)
+    id: str = Field(max_length=64)
+    proof: str = Field(max_length=64)
+
+
+@router.post("/pairing/request")
+async def pairing_request(body: PairInviteBody) -> dict:
+    try:
+        return await mobile_pairing.apply(body.qr, body.name)
+    except PairingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/pairing/collect")
+async def pairing_collect(body: PairCollectBody) -> dict:
+    try:
+        return await mobile_pairing.collect(body.qr, body.id, body.proof)
+    except PairingError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/remote")
@@ -44,7 +72,8 @@ async def write_remote(body: RemoteConfigBody) -> dict:
     probe = None
     if cfg["active"]:
         probe = await mobile_remote.probe(
-            base_url=saved["base_url"], token=saved["token"])
+            base_url=saved["base_url"], token=saved["token"],
+            **({"tls_cert": saved["tls_cert"]} if saved.get("tls_cert") else {}))
     return {"config": cfg, "probe": probe}
 
 
@@ -54,7 +83,8 @@ async def test_remote() -> dict:
     cfg = mobile_remote.load_config()
     if not mobile_remote.is_active(cfg):
         raise HTTPException(status_code=400, detail="尚未启用联机同库（先保存电脑地址与令牌）")
-    return await mobile_remote.probe(base_url=cfg["base_url"], token=cfg["token"])
+    return await mobile_remote.probe(base_url=cfg["base_url"], token=cfg["token"],
+                                     **({"tls_cert": cfg["tls_cert"]} if cfg.get("tls_cert") else {}))
 
 
 @router.get("/online-status")

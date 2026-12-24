@@ -53,31 +53,21 @@ async function openSettings(page: Page) {
   }).toPass({ timeout: 30_000 });
 }
 
-test("问题4+3：设置页去掉顶部「设置」标题条、栏目压成 5×2，电脑地址不预填 IP", async ({ page }) => {
+test("问题4+3：竖屏设置使用紧凑分类选择器，电脑地址不预填 IP", async ({ page }) => {
   await guardWrites(page);
   await openSettings(page);
 
   // 顶栏那条「设置」整条隐藏（底栏设置按钮已表明位置）
   await expect(page.locator("header.app-topbar.topbar-settings")).toBeHidden();
 
-  // 10 个栏目 5 列 × 2 行，全部在首屏内，且不再占掉上半屏
-  const items = page.locator(".settings-nav-item");
-  await expect(items).toHaveCount(10);
-  const nav = await page.locator(".settings-nav").boundingBox();
-  expect(nav).toBeTruthy();
-  expect(nav!.height, "栏目条高度").toBeLessThan(140);
-  const boxes = await items.evaluateAll((els) =>
-    els.map((el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, b: r.bottom }; }));
-  expect(new Set(boxes.map((b) => Math.round(b.y))).size, "只应有两行").toBe(2);
-  for (const b of boxes) {
-    expect(b.w).toBeGreaterThan(50);
-    expect(b.b).toBeLessThan(200);
-    expect(b.x).toBeGreaterThanOrEqual(0);
-  }
+  const sections = page.locator(".settings-portrait-picker select");
+  await expect(sections).toBeVisible();
+  await expect(page.locator(".settings-nav")).toBeHidden();
+  expect((await page.locator(".settings-portrait-picker").boundingBox())!.height).toBeLessThan(64);
   await page.screenshot({ path: `${SHOTS}/r6-01-settings-compact.png` });
 
   // 问题3：联机同库的电脑地址不得带默认 IP
-  await page.locator(".settings-nav-item", { hasText: "离线资源同步" }).click();
+  await sections.selectOption("sync");
   await expect(page.getByText("联机同库", { exact: true })).toBeVisible({ timeout: 15_000 });
   const urlInput = page.locator('input[inputmode="url"]');
   await expect(urlInput).toBeVisible();
@@ -92,7 +82,7 @@ test("问题2：Smithery 市场在手机上是上下两段（筛选横滑 chips 
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(SMITHERY_STUB) }));
   await openSettings(page);
 
-  await page.locator(".settings-nav-item", { hasText: "技能扩展" }).click();
+  await page.locator(".settings-portrait-picker select").selectOption("skills");
   await page.getByRole("button", { name: /Smithery 市场/ }).click();
   const modal = page.locator(".smithery-modal");
   await expect(modal).toBeVisible({ timeout: 15_000 });

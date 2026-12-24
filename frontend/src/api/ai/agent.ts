@@ -8,23 +8,23 @@ import {
   decodeChatStreamEvent,
   type ChatStreamEvent,
 } from "../chatStreamProtocol";
-import { openSSE } from "../sse";
+import { openSSE, type SSEFailure } from "../sse";
 import type { AiImageRegeneration } from "../../types/chat";
 import { POLL_TIMEOUT_MS } from "./wire";
-import type { AgentInvocation } from "./agentInvocation";
+import type { AgentInvocation, ReadOnlyAgentInvocation } from "./agentInvocation";
 import { agentInvocationBody } from "./agentInvocation";
 
 // Supervisor 多 Agent：走 LangGraph 编排端点。onTrace 透出节点流转（主管分派→专家执行）供展示协作过程。
 export function multiAgent(
-  request: AgentInvocation,
+  request: AgentInvocation | ReadOnlyAgentInvocation,
   cbs: {
     onEvent: (event: ChatStreamEvent) => void;
-    onDone: (err?: string) => void;
+    onDone: (err?: string, failure?: SSEFailure) => void;
   },
 ): () => void {
   return openSSE("/ai/multi-agent", agentInvocationBody(request), (obj) => {
     const event = decodeChatStreamEvent(obj);
-    if (event.type === "error") throw new Error(event.message);
+    if (event.type === "error" && !("readOnlyDelegate" in request)) throw new Error(event.message);
     cbs.onEvent(event);
   }, cbs.onDone);
 }

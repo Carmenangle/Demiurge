@@ -552,6 +552,30 @@ def test_采集按变体原序对齐_中间变体失败不串位(store, monkeypa
     assert indexed[1]["prompt"] == "正文三"
 
 
+def test_重绘进度单次查询不等待前一张_且保留执行错误(store, monkeypatch):
+    from app.services import comfyui_client
+
+    works, upserted, indexed = _离线采集(store, monkeypatch)
+    calls = []
+
+    def fetch(_url, pid):
+        calls.append(pid)
+        return {
+            "waiting": {"status": "pending"},
+            "failed": {"status": "failed", "error": "节点 1883 找不到蒙版"},
+            "ready": {"status": "done", "images": [{"filename": "ready.png"}]},
+        }[pid]
+
+    monkeypatch.setattr(comfyui_client, "fetch_result", fetch)
+    out = capability_handlers.collect_comfy_outputs(
+        comfyui_url="http://127.0.0.1:8188", output_dir=str(works), repo_id="work",
+        prompt_ids=["waiting", "failed", "ready"], poll_once=True)
+    assert calls == ["waiting", "failed", "ready"]
+    assert [row.get("status") for row in out["results"][:2]] == ["pending", "failed"]
+    assert "找不到蒙版" in out["results"][1]["detail"]
+    assert out["collected"] == len(upserted) == len(indexed) == 1
+
+
 def test_采集用submit回带的变体名命名产物(store, monkeypatch):
     """模型没在 collect 步骤写 names 时，产物名与消息标签仍要带变体名（图号）——
     名字由 submit_batch 回带的 results[].name 兜底，扩展名不进文件名。"""

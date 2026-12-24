@@ -105,6 +105,21 @@ describe("fabric approval card shows the exact action", () => {
     expect(html).toContain("断点已保留");
   });
 
+  // 🔴 代理问题提示（2026-12-06 用户要求「多次重试失败弹窗说明代理问题」）。
+  it("network 错误时提示去切代理模式，且不自动改路由", () => {
+    const html = render(
+      "智能编造执行未完成（error）：调用模型失败：Error code: 503 - "
+      + "{'error': {'message': '模型 hy4flash-free 的账号都在冷却'}}",
+    );
+    expect(html).toContain("可能是代理问题");
+    expect(html).toContain("上游连接方式");
+  });
+
+  it("普通失败不弹代理提示（避免噪音）", () => {
+    const html = render("智能编造执行未完成（step_limit）：达到最大步数 48");
+    expect(html).not.toContain("可能是代理问题");
+  });
+
   it("renders out-of-domain reads with the standing-path wording", () => {
     const block = ["```json", JSON.stringify({
       operation: "file.read_text",

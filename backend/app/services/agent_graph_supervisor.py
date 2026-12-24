@@ -1,4 +1,4 @@
-"""Supervisor 路由域：语义分派（有卡纯文本零 LLM 直达 / 强命令直达 / 模糊表达走 LLM）。
+"""Supervisor 路由域：普通文本和绑定角色的剧情直达，专家意图按需判别。
 
 从 agent_graph.py 按域迁出（方案 B，2026-10-23）：搬移块 sha1 逐字节一致，
 旧名经 agent_graph re-export 零破坏。向下 import agent_graph_state（AgentState 底座）。"""
@@ -14,6 +14,8 @@ from app.services.agent_agency import _builtin, _builtin_sampling, _has_card
 from app.services.agent_context_assembly import _tool_on
 from app.services.agent_fabric import _RECIPE_OFFER_RE, _recent_user_texts, _recipe_offer_pending, _task_session_continuation
 from app.services.agent_graph_state import AgentState
+from app.services.agent_fabric import _repaint_approval_pending, _repaint_progress_checkpoint, _workspace_file_approval_checkpoint
+from app.services.agent_graph_plan import _pc_approval_word
 from app.services.agent_support import _proxy_kw
 from app.services.structured_contracts import SupervisorDecision
 
@@ -28,7 +30,7 @@ _SUPERVISOR_SYSTEM = builtin_agents.SUPERVISOR_SYSTEM
 
 
 def _supervisor_route(text: str, image_count: int, ctx: CtxLike) -> tuple[str, bool, list[str], str]:
-    """每个普通用户轮次都由模型做唯一语义判断；代码只提供并复核能力清单。
+    """为需要语义分派的轮次判别路由，并复核本轮可用能力。
     返回 (route, confident, alternatives, scene)。scene 复用同一次调用产出，零额外往返。"""
     chat_fn = ctx.get("chat_fn") or _llm.chat
     try:
@@ -122,6 +124,15 @@ _CHAT_TOOLISH_RE = re.compile(
     r"搜索|查询|查一下|查查|联网|网页|打开|读取|写入|执行|运行|脚本|文件|工具|MCP", re.I,
 )
 
+# 保留可能需要专家的无卡文本，包括接着上一轮出图或修改的简短指令。
+_EXPERT_HINT_RE = re.compile(
+    r"图片|生图|出图|一张图|再来一张|画|视频|动画|动图|渲染|灵感|素材|提示词|工作流|查资料|修复|重做"
+    r"|^(?:继续|再来|按刚才|照旧|同上)"
+    r"|\b(?:draw|image|picture|photo|video|animation|render|generate|search|browse|file|tool|workflow|edit|run|continue|retry)\b"
+    r"|画像|動画|検索|ファイル|이미지|영상|검색|파일",
+    re.I,
+)
+
 
 def _chat_expert_route(text: str, ctx: CtxLike) -> str:
     if ctx.get("has_mcp") and _CHAT_TOOLISH_RE.search(text or ""):
@@ -209,6 +220,13 @@ def supervisor_node(state: AgentState) -> dict:
     # 一票否决误杀「制作合集卡」类强命令（2026-09-05 实锤）。ctx.message 是剥离
     # 附件后的本轮指令原文，素材内容不参与疑问/规模词判定。
     intent_text = str(ctx.get("message") or text or "")
+    if _route_available("plan", has_images, ctx) and _repaint_progress_checkpoint(ctx, intent_text):
+        run_trace.emit(ctx, "agent.completed", agent="supervisor", route="plan", forced=True)
+        return {"route": "plan", "trace": state.get("trace", []) + ["🧭 主管分派 → 查看批量重绘进度"]}
+    if (_pc_approval_word(intent_text) and _route_available("plan", has_images, ctx)
+            and (_repaint_approval_pending(ctx) or _workspace_file_approval_checkpoint(ctx))):
+        run_trace.emit(ctx, "agent.completed", agent="supervisor", route="plan", forced=True)
+        return {"route": "plan", "trace": state.get("trace", []) + ["🧭 主管分派 → 当前任务审批"]}
     # 事前固化询问的答复直通车（2026-09-10）：待确认询问存在时，「要 / 直接跑」这类短词
     # **必须**回到 plan 节点去消费——否则会被 LLM 主管判成普通对话（answer/roleplay），
     # 询问永远悬空、用户只能重发整条原指令。与审批词同理，这是零 LLM 的强制路由。
@@ -242,7 +260,8 @@ def supervisor_node(state: AgentState) -> dict:
         # （文件排错用途）。
         if _route_available("plan", has_images, ctx) and (
                 (not has_images and plan_compiler.is_delegation_intent(intent_text))
-                or plan_compiler.is_doc_delegation_intent(intent_text)):
+                or plan_compiler.is_doc_delegation_intent(intent_text)
+                or plan_compiler.is_workspace_file_intent(intent_text)):
             route = "plan"
             ctx["scene"] = scene_classify.infer_scene(text)
             run_trace.emit(ctx, "agent.completed", agent="supervisor", route="plan",
@@ -260,6 +279,7 @@ def supervisor_node(state: AgentState) -> dict:
     elif _route_available("plan", has_images, ctx) and (
             (not has_images and plan_compiler.is_delegation_intent(intent_text))
             or plan_compiler.is_doc_delegation_intent(intent_text)
+            or (not has_card_for_routing and plan_compiler.is_workspace_file_intent(intent_text))
             or plan_compiler.is_design_discussion_intent(intent_text)
             or _task_session_continuation(ctx, intent_text)
             or plan_compiler.is_design_discussion_continuation(
@@ -280,6 +300,10 @@ def supervisor_node(state: AgentState) -> dict:
                        forced=False, scene=ctx.get("scene") or "")
         trace = state.get("trace", []) + ["🧭 主管分派 → 智能编造计划"]
         return {"route": "plan", "trace": trace}
+    elif (interaction_mode == "story" and not has_card_for_routing and not has_images
+          and not state.get("attachments") and (explicit := _explicit_card_route(intent_text, ctx))):
+        route = explicit
+        ctx["scene"] = scene_classify.infer_scene(text)
     elif interaction_mode == "chat" and not has_images:
         # 私聊普通文本零 LLM 直达 answer（人设已在 `_chat_persona_block`）。
         # 2026-11-10 成本口径：此前每句闲聊都先跑一次 Supervisor 路由，实测
@@ -295,6 +319,11 @@ def supervisor_node(state: AgentState) -> dict:
         # 作品剧情纯文本最终本就会并入 roleplay；无需先把历史再提交给 Supervisor。
         # 图片附件仍交 Supervisor，避免把图生图/反推误判为剧情。
         route = _explicit_card_route(text, ctx) or "roleplay"
+        ctx["scene"] = scene_classify.infer_scene(text)
+    elif (interaction_mode == "story" and (ctx.get("workspace_mode") or "story") == "story"
+          and not has_images and not state.get("attachments")
+          and not _CHAT_TOOLISH_RE.search(intent_text) and not _EXPERT_HINT_RE.search(intent_text)):
+        route = "answer"
         ctx["scene"] = scene_classify.infer_scene(text)
     else:
         route, confident, alternatives, scene = _supervisor_route(

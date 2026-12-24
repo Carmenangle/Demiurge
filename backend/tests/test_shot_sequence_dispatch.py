@@ -1,5 +1,10 @@
 """全局模式分镜序列后端接线（build_shot_requests）测试。"""
 
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
 from app.services import agency_scene_comfy as asc
 from app.services import image_prompt_profiles as profiles_mod
 
@@ -249,7 +254,7 @@ def test_build_shot_requests_compiles_establish_without_actors(monkeypatch, tmp_
         # 🔴 第 135 刀：这里原来写 `chat_key: "k"`（旧 auto 按有无云端 key 判）。那个代理已废——
         #    用云端 LLM 写剧情是常态，按 key 判等于恒 cloud。auto 的真源换成**槽级通道**，
         #    故形态 B 改由「关掉图片槽」表达，仍走 auto（不是显式 override），保住这条路径的覆盖。
-        "template_disabled_slots": ["text2img"],
+        "reference_form_override": "local",
     }
     pool = {"known": ["腓特烈"], "actor_values": [], "absent": [], "climax_paragraph": "",
             "request_actors": [], "request_appearance": ""}
@@ -315,10 +320,7 @@ def test_build_shot_requests_compiles_establish_without_actors(monkeypatch, tmp_
     assert detail["shot_framing"] == "全身"
     assert detail["shot_subject_motion"] == "她持续前行，裙摆随步伐摆动"
     assert detail["shot_characters"] == ["腓特烈"]
-    assert detail["shot_character_refs"] == [{
-        "name": "腓特烈", "image_index": 2,
-        "base_image": str(base_image), "has_base_image": True,
-    }]
+    assert detail["shot_character_refs"] == []
     assert detail["shot_missing_character_refs"] == []
     assert detail["video_request"]["mode"] == "shot_cut"
     assert "全身" in detail["video_request"]["submit"]["prompt"]
@@ -1206,6 +1208,45 @@ def _channel_requests(monkeypatch, ctx_extra, *, emitted=None):
     )
 
 
+def test_storyboard_middle_reference_uses_selected_beat_through_video_dispatch(monkeypatch):
+    start, middle, end = "我推开门。", "我看见桌上摆着三封信。", "我拿起最上面的一封。"
+    anchor = {
+        "anchor": start, "clip_end": end, "shot_type": "cut", "framing": "中景",
+        "image_timing": "at", "image_source": middle, "subjects": [],
+        "image_facts": ["three letters on a table"], "result_facts": ["a letter in hand"],
+        "video_beats": [
+            {"source": start, "duration_s": 2, "video_action": "镜头跟着门板推开"},
+            {"source": middle, "duration_s": 4, "video_action": "桌面上摆着三封信",
+             "framing": "信件特写", "viewpoint": "pov", "pov_source": middle},
+            {"source": end, "duration_s": 3, "video_action": "手拿起最上面的一封信"},
+        ],
+    }
+    ctx = {"illustration_anchor_intents": [anchor], "illustration_viewpoint": "first_person"}
+    request = _ref_form_requests(monkeypatch, ctx, text=start + middle + end,
+                                 caps={"supports_mid_reference": True, "reference_slots": 1})[0]
+    spec = request["scene_spec"]
+    prompt = request["video_request"]["submit"]["prompt"]
+    assert request["anchor"] == start
+    assert spec["frame_scope"]["beat_index"] == 1
+    assert spec["reference_frame_only"] is True
+    assert spec["viewpoint"] == "first_person"
+    assert spec["composition"] == "信件特写"
+    assert spec["image_facts"] == ["three letters on a table"]
+    assert request["shot_image_time_s"] == spec["image_time_s"] == 2
+    assert "图片1=本镜第 2 秒" in prompt
+    assert "使用输入图片作为准确起始帧" not in prompt
+    assert "第 2 秒对齐图片1" in prompt
+    assert prompt.index("门板推开") < prompt.index("三封信") < prompt.index("最上面的一封信")
+    assert "硬切" in prompt
+
+    fallback = _ref_form_requests(monkeypatch, ctx, text=start + middle + end,
+                                  caps={"supports_mid_reference": False, "reference_slots": 0})[0]
+    assert fallback["shot_image_time_s"] == 0
+    assert not fallback["scene_spec"].get("reference_frame_only")
+    assert fallback["scene_spec"]["viewpoint"] == "third_person"
+    assert not fallback["scene_spec"]["image_facts"]
+
+
 def test_槽全开_不写通道键_逐字节零回归(monkeypatch):
     """没有任何槽被关 ⇒ 请求里**不出现**通道键（旧前端/旧数据逐字节不变）。"""
     requests = _channel_requests(monkeypatch, {})
@@ -1280,13 +1321,12 @@ WRONG_IDENTITY_LOCK = "角色外貌只按角色参考图锁定"
 
 
 def _ref_form_requests(monkeypatch, ctx_extra, *, caps=None, emitted=None, base_image="f.png",
-                       scene_refs=None, character_refs=None, supports_img2img=False):
+                       scene_refs=None, character_refs=None, text="腓特烈站在门口。", stub_refs=True):
     """单镜 cut 最小生产桩：角色在锚点句里点名（否则 shot_cast_names 收不到人）。
 
     `caps` 默认给 3 个参考图槽——**模板收得下**，这正是缺陷的触发前提；
     槽数为 0 时第 106 刀的天花板本来就会剪掉，测不出模式这一维。
     """
-    text = "腓特烈站在门口。"
     anchors = [{"anchor": text, "shot_type": "cut", "original_index": 0, "score": 80}]
     ctx = {
         "illustration_anchor_intents": anchors,
@@ -1301,9 +1341,11 @@ def _ref_form_requests(monkeypatch, ctx_extra, *, caps=None, emitted=None, base_
     sink = emitted if emitted is not None else []
     monkeypatch.setattr(asc, "_wb_comfy_scene_target", lambda _c, _r, _p, _x, _s, _o, **kw: {
         "requested_anchor": str(kw.get("anchor_override") or ""), "request_prompt": "img",
-        "request_actors": ["腓特烈"], "motion": 1, "plan_retargeted": False})
-    monkeypatch.setattr(asc, "_wb_comfy_scene_spec", lambda *a, **k: {
-        "narrative": text, "actors": ["腓特烈"], "rating": "sfw", "aspect_ratio": "9:16",
+        "request_actors": ["腓特烈"], "motion": 1, "plan_retargeted": False,
+        "image_facts": kw.get("image_facts_override")})
+    monkeypatch.setattr(asc, "_wb_comfy_scene_spec", lambda _c, _r, _p, _x, _s, _o, target: {
+        "narrative": text, "image_facts": target["image_facts"],
+        "actors": ["腓特烈"], "rating": "sfw", "aspect_ratio": "9:16",
         "composition": "中景"})
     monkeypatch.setattr(asc, "_wb_comfy_profile", lambda _c, _p, spec, _r: dict(spec))
     monkeypatch.setattr(asc, "_wb_first_person_frame_filter", lambda _ctx, spec: spec)
@@ -1318,10 +1360,10 @@ def _ref_form_requests(monkeypatch, ctx_extra, *, caps=None, emitted=None, base_
                         lambda _ctx, event, **kw: sink.append((event, kw)))
     from app.services import shot_references
 
-    monkeypatch.setattr(shot_references, "prepare_shot_references", lambda *a, **k: (
-        scene_refs or {}, character_refs or {}, [],
-    ))
-    monkeypatch.setattr(shot_references, "supports_img2img", lambda *a, **k: supports_img2img)
+    if stub_refs:
+        monkeypatch.setattr(shot_references, "prepare_shot_references", lambda *a, **k: (
+            scene_refs or {}, character_refs or {}, [],
+        ))
     return asc.build_shot_requests(
         ctx, "r1", None, text, {"visible_story": text}, pool,
         primary_motion=1, user_text="",
@@ -1345,96 +1387,421 @@ def test_纯ComfyUI全局模式_有key也不声明前端不会上传的角色参
     assert "身份、脸部、服装、发型、造型完全一致" in prompt, "必须留下唯一正确的身份锁指令"
 
 
-def test_显式cloud形态_shots模式声明已接线的角色参考图(monkeypatch, tmp_path):
-    """T175：视频图片2+只绑定角色身份底图，场景图不进入视频阶段。
-
-    声明与实图必须同源；图片2从角色底图起编号。
-    ⚠ 必须同时证明**备料诊断真跑了**（`shot_character_refs` 非空），否则「没声明」可能只是
-    因为压根没人在场，本锁就成了空断言。
-    """
-    emitted: list[tuple] = []
-    base_image = tmp_path / "frederick.png"
-    base_image.write_bytes(b"fixture")
-    requests = _ref_form_requests(
-        monkeypatch, {"chat_key": "", "reference_form_override": "cloud"}, emitted=emitted,
-        base_image=base_image,
-    )
-    request = requests[0]
-    prompt = request["video_request"]["submit"]["prompt"]
-    assert request["shot_reference_form"] == "cloud"
-    assert request["shot_reference_form_source"] == "manual"
-    assert [ref["name"] for ref in request["shot_character_refs"]] == ["腓特烈"], "cloud 档备料诊断没跑"
-    assert request["scene_spec"]["role_ref_bindings"] == request["shot_character_refs"]
-    assert request["shot_missing_character_refs"] == []
-    assert REF_DECL in prompt
-    assert "图片2=The primary adult character" in prompt
-    assert "图片2=腓特烈" not in prompt
-    assert WRONG_IDENTITY_LOCK in prompt
-    # T15：布尔值必须带原因，已接线时原因为空。
-    notes = [kw for event, kw in emitted if event == "illustration.reference_form"]
-    assert notes, "必须报生效形态"
-    assert notes[0].get("refs_wired") is True
-    assert notes[0].get("refs_wired_reason") == ""
+def test_shot_dispatch_emits_read_only_video_director_audit(monkeypatch):
+    emitted: list[tuple[str, dict]] = []
+    requests = _ref_form_requests(monkeypatch, {}, emitted=emitted)
+    assert requests and requests[0].get("video_request")
+    audits = [data for event, data in emitted
+              if event == "illustration.video_director_audit"]
+    assert len(audits) == 1
+    assert audits[0]["sequence_id"]
+    assert audits[0]["beat_count"] == 0
+    assert audits[0]["status"] == "review"
+    assert audits[0]["assembled"]["reference_image_count"] == 0
+    assert audits[0]["assembled"]["shots"][0]["reference_status"] == "pending"
+    assert "source_coverage" in audits[0]
+    assert "issues" in audits[0]
 
 
-def test_cloud图片阶段接收场景与角色状态图(monkeypatch, tmp_path):
-    base_image = tmp_path / "frederick.png"
-    base_image.write_bytes(b"fixture")
-    scene_image = tmp_path / "scene.png"
-    scene_image.write_bytes(b"scene")
-    character_image = tmp_path / "character.png"
-    character_image.write_bytes(b"character")
-    requests = _ref_form_requests(
-        monkeypatch, {"reference_form_override": "cloud"}, base_image=base_image,
-        scene_refs={"scene-0": {"status": "generated", "image_path": str(scene_image)}},
-        character_refs={"scene-0:腓特烈": {"status": "skipped", "image_path": str(character_image)}},
-        supports_img2img=True,
-    )
-    request = requests[0]
-    assert request["scene_spec"]["image_mode"] == "img2img"
-    assert request["shot_scene_reference"] == {
-        "kind": "scene", "name": "scene-0", "status": "generated", "image_path": str(scene_image),
+@pytest.mark.parametrize("form", ["local", "cloud"])
+@pytest.mark.parametrize("fault", ["plan_audit", "assembled_report"])
+def test_director_audit_failure_preserves_the_entire_dispatch_request(monkeypatch, form, fault):
+    from app.services import video_director_plan
+
+    ctx = {"reference_form_override": form}
+    expected = _ref_form_requests(monkeypatch, ctx)
+    assert expected and expected[0]["video_request"]["submit"]["prompt"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(video_director_plan, "video_director_audit", lambda *args, **kwargs: {})
+        emitted: list[tuple[str, dict]] = []
+        assert _ref_form_requests(patch, ctx, emitted=emitted) == expected
+        assert "illustration.video_director_audit" not in [event for event, _ in emitted]
+
+    def failed_audit(*args, **kwargs):
+        raise RuntimeError("simulated audit fault")
+
+    if fault == "plan_audit":
+        monkeypatch.setattr(video_director_plan, "video_director_audit", failed_audit)
+    else:
+        monkeypatch.setattr(asc, "_assembled_director_report", failed_audit)
+    emitted.clear()
+    assert _ref_form_requests(monkeypatch, ctx, emitted=emitted) == expected
+    audit, = [data for event, data in emitted if event == "illustration.video_director_audit"]
+    assert audit["status"] == "error"
+    assert audit["error_type"] == "RuntimeError"
+    assert audit["sequence_id"] == expected[0]["shot_sequence_id"]
+
+
+@pytest.mark.parametrize("form", ["local", "cloud"])
+def test_director_audit_preserves_paragraphs_cast_and_assembled_beats(monkeypatch, form):
+    opening, closing = "腓特烈走到窗边。", "她拉起窗帘。"
+    prose = f"{opening}\n\n{closing}"
+    anchor = {
+        "anchor": opening, "clip_end": closing, "image_timing": "first",
+        "paragraphs": [0, 1], "subjects": ["腓特烈"], "shot_type": "cut",
+        "video_beats": [
+            {"source": sentence, "video_action": sentence, "framing": "中景",
+             "camera_position": "窗侧", "camera_motion": "固定", "duration_s": 3}
+            for sentence in (opening, closing)
+        ],
     }
-    assert request["shot_character_references"] == [{
-        "kind": "character", "name": "腓特烈", "status": "skipped", "image_path": str(character_image),
-    }]
-    assert request["shot_character_refs"][0]["base_image"] == str(base_image)
+    emitted: list[tuple[str, dict]] = []
+    requests = _ref_form_requests(monkeypatch, {
+        "reference_form_override": form, "illustration_anchor_intents": [anchor],
+    }, text=prose, emitted=emitted)
+    request, = requests
+    audit, = [data for event, data in emitted if event == "illustration.video_director_audit"]
+    assert audit["paragraph_coverage"]["total"] == audit["paragraph_coverage"]["covered"] == 2
+    assert audit["source_verification"]["inside"] == 2
+    assert audit["shots"][0]["paragraphs"] == [0, 1]
+    assert audit["shots"][0]["subjects"] == ["腓特烈"]
+    assert audit["assembled"]["shots"][0]["subjects"] == request["shot_characters"] == ["腓特烈"]
+    assert audit["assembled"]["explicit_beat_count"] == len(request["scene_spec"]["shot_video_beats"]) == 2
 
 
-def test_cloud图片阶段素材失败回落文生图(monkeypatch, tmp_path):
-    base_image = tmp_path / "frederick.png"
-    base_image.write_bytes(b"fixture")
-    emitted: list[tuple] = []
+@pytest.mark.parametrize("form", ["local", "cloud"])
+def test_director_config_plans_once_and_preserves_raw_requests(monkeypatch, form):
+    import json
+    from copy import deepcopy
+
+    from app.services.agent_request_context import LOCAL_VIDEO_DIRECTOR
+    from app.services.video_director_model import KLING_PROFILE, VideoDirectorConfig
+
+    opening, closing = "腓特烈扶住窗框。", "她拉起窗帘。"
+    prose = f"{opening}\n\n{closing}"
+    actions = ["左手扶住窗框", "右手拉起窗帘"]
+    results = ["左手贴在窗框上", "窗帘升到窗沿"]
+    anchors = [{
+        "anchor": source, "clip_end": source, "image_timing": "first", "paragraphs": [index],
+        "subjects": ["腓特烈"], "shot_type": "cut", "video_beats": [{
+            "source": source, "description": source, "framing": "中景", "camera_position": "窗侧",
+            "camera_motion": "固定", "duration_s": 3, "sound_cue": "衣料摩擦",
+            "focus": "窗框边沿",
+        }],
+    } for index, source in enumerate((opening, closing))]
+    ctx = {
+        "reference_form_override": form, "illustration_anchor_intents": anchors,
+        "appearance_source": "worldbook", "_illustration_visual_profiles": (
+            "腓特烈：【外貌】银灰短发；【生平】禁止外发的设定\n"
+            "另一人：【外貌】绿色眼睛"
+        ),
+    }
+    original = _ref_form_requests(monkeypatch, ctx, text=prose)
+    assert len(original) == 2
+    calls = []
+
+    def generate(base, key, model, messages, **kwargs):
+        calls.append((base, key, model, kwargs["retries"]))
+        assert all(value not in messages[1]["content"] for value in (
+            "腓特烈", "另一人", "绿色眼睛", "禁止外发的设定",
+        ))
+        evidence = json.loads(messages[1]["content"])["shots"]
+        assert len(evidence) == 2
+        assert evidence[0]["beats"][0]["focus"] == "窗框边沿"
+        assert "银灰短发" in evidence[0]["visual_context"]["characters"][0]["appearance"]
+        return json.dumps({"beats": [
+            {"shot_index": shot["shot_index"], "beat_index": beat["beat_index"],
+             "sources": beat["sources"], "video_action": actions[index] + "。",
+             "visible_result": results[index] + "。", "environment": "窗沿" if index == 1 else "",
+             "continuity": "银灰短发" if index == 0 else ""}
+            for index, shot in enumerate(evidence) for beat in shot["beats"] if beat["editable"]
+        ]}, ensure_ascii=False)
+
+    monkeypatch.setattr(asc._llm, "chat_messages", generate)
+    emitted: list[tuple[str, dict]] = []
+    configured = {**ctx, LOCAL_VIDEO_DIRECTOR: VideoDirectorConfig(
+        "https://director.example", "fixture-key", "director-only", video_profile=KLING_PROFILE,
+    )}
+    directed = _ref_form_requests(monkeypatch, configured, text=prose, emitted=emitted)
+    assert calls == [("https://director.example", "fixture-key", "director-only", 1)]
+    for index, (before, after) in enumerate(zip(original, directed, strict=True)):
+        prompt = after["video_request"]["submit"]["prompt"]
+        assert actions[index] in prompt and results[index] in prompt
+        assert prompt != before["video_request"]["submit"]["prompt"]
+        restored = deepcopy(after)
+        restored["video_request"]["submit"]["prompt"] = before["video_request"]["submit"]["prompt"]
+        assert any("分镜信息过稀" in warning for warning in before["video_request"]["warnings"])
+        assert not any("分镜信息过稀" in warning for warning in after["video_request"]["warnings"])
+        restored["video_request"]["warnings"] = before["video_request"]["warnings"]
+        if form == "local":
+            assert prompt.index("机位:") < prompt.index("动作:") < prompt.index("可见结果:") < prompt.index("音效:")
+            assert "图片2" not in prompt and "结尾保持" in prompt and "。" + "." not in prompt
+            assert "焦点: 窗框边沿" in prompt
+            assert ("环境: 窗沿" in prompt) is bool(index)
+            video = after["video_request"]
+            expected_sections = ["参考图", "0–3s", "结尾"] if index else ["参考图", "起帧延续", "0–3s", "结尾"]
+            assert video["prompt_sections"] == expected_sections
+            assert ("起帧延续: 银灰短发" in prompt) is (index == 0)
+            assert "下游链补挂成帧" in video["reference_binding"]["图片1"]
+            for key in ("prompt_sections", "reference_binding"):
+                restored["video_request"][key] = before["video_request"][key]
+        else:
+            assert "结尾保持" not in prompt
+        assert restored == before
+    audit, = [data for event, data in emitted if event == "illustration.video_director_audit"]
+    assert audit["fallback_rate"]["video_action_present"] == 2
+    expected_profile = ("ok", "") if form == "local" else ("fallback", "scene_reference")
+    assert [(data["status"], data["reason"]) for event, data in emitted
+            if event == "illustration.video_director_profile"] == [expected_profile] * 2
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("fixture-key")
+
+    monkeypatch.setattr(asc._llm, "chat_messages", broken)
+    emitted.clear()
+    assert _ref_form_requests(monkeypatch, configured, text=prose, emitted=emitted) == original
+    fallback, = [data for event, data in emitted if event == "illustration.video_director"]
+    assert fallback == {"status": "fallback", "reason": "model", "error_type": "RuntimeError"}
+
+    malformed_calls = 0
+
+    def malformed(*args, **kwargs):
+        nonlocal malformed_calls
+        malformed_calls += 1
+        return '{"beats":[]}'
+
+    monkeypatch.setattr(asc._llm, "chat_messages", malformed)
+    emitted.clear()
+    assert _ref_form_requests(monkeypatch, configured, text=prose, emitted=emitted) == original
+    assert malformed_calls == 2
+    fallback, = [data for event, data in emitted if event == "illustration.video_director"]
+    assert fallback == {
+        "status": "fallback", "reason": "repair", "error_type": "ValueError",
+        "failed_checks": ["director_output"], "error_code": "incomplete_director_plan",
+    }
+
+    from app.services.video_director_model import repo_meta
+
+    monkeypatch.setattr(repo_meta, "load_user_state", lambda: {"settings": {
+        "videoDirectorModel": "off", "chatModels": [{
+            "id": "off", "enabled": False, "baseUrl": "https://director.example", "modelName": "off",
+        }],
+    }})
+    emitted.clear()
+    assert _ref_form_requests(monkeypatch, {**ctx, LOCAL_VIDEO_DIRECTOR: True}, text=prose, emitted=emitted) == original
+    fallback, = [data for event, data in emitted if event == "illustration.video_director"]
+    assert fallback == {"status": "fallback", "reason": "configuration"}
+
+
+@pytest.mark.parametrize("with_room", [False, True])
+def test_scene_linked_audit_counts_bound_references_and_fallback_beat(monkeypatch, tmp_path, with_room):
+    room_image = tmp_path / "room.png"
+    room_image.write_bytes(b"fixture")
+    scene_refs = {"scene-0": {"status": "reused", "image_path": str(room_image)}} if with_room else {}
+    emitted: list[tuple[str, dict]] = []
+    requests = _ref_form_requests(monkeypatch, {"reference_form_override": "cloud"},
+                                  scene_refs=scene_refs, emitted=emitted)
+    request, = requests
+    audit, = [data for event, data in emitted if event == "illustration.video_director_audit"]
+    assert audit["beat_count"] == 0
+    assert audit["assembled"]["explicit_beat_count"] == len(request["scene_spec"]["shot_video_beats"]) == 1
+    assert audit["assembled"]["reference_image_count"] == len(request["video_request"]["submit"]["images"]) == int(with_room)
+    assert audit["assembled"]["shots"][0]["reference_status"] == ("bound" if with_room else "missing")
+    assert audit["reference_alignment"]["planned_image_key_count"] == 1
+    assert "with_image" not in audit["reference_alignment"]
+
+
+def test_scene_linked_dispatch_uses_room_and_wardrobe_sheet_directly(monkeypatch, tmp_path):
+    scene_image = tmp_path / "room.png"
+    sheet_image = tmp_path / "wardrobe-sheet.png"
+    for path in (scene_image, sheet_image):
+        path.write_bytes(b"fixture")
+    start = "腓特烈穿着蓝外套站在仓库侧门。"
+    ending = "腓特烈换上灰衬衫，沿红毯步行到高台。"
+    room_layout = "仓库里，红毯从侧门一直铺到中央高台的木阶。"
+    anchor = {
+        "anchor": start, "clip_end": ending, "locale": "仓库", "subjects": ["腓特烈"],
+        "image_timing": "at", "image_source": ending, "image_facts": ["old frame"],
+        "video_beats": [
+            {"source": start, "video_action": start, "duration_s": 2, "framing": "中景"},
+            {"source": ending, "video_action": ending, "duration_s": 4, "framing": "全景", "cut": True,
+             "camera_position": "侧门内朝高台", "focus": "红毯上的行进方向"},
+        ],
+    }
+    sheet = {
+        "name": "腓特烈", "is_sheet": True, "used_index": 1,
+        "variants": [{"index": 1, "source_text": "蓝外套"}, {"index": 2, "source_text": "灰衬衫"}],
+    }
+    emitted: list[tuple[str, dict]] = []
     request = _ref_form_requests(
-        monkeypatch, {"reference_form_override": "cloud"}, emitted=emitted, base_image=base_image,
-        scene_refs={"scene-0": {"status": "failed", "image_path": ""}},
-        character_refs={"scene-0:腓特烈": {"status": "failed", "image_path": ""}},
-        supports_img2img=True,
+        monkeypatch, {"reference_form_override": "cloud", "illustration_anchor_intents": [anchor]},
+        text=room_layout + start + ending, emitted=emitted,
+        scene_refs={"scene-0": {"status": "skipped", "image_path": str(scene_image), "layout": [
+            "red carpet from the side door to the steps of the central platform",
+            "ceramic vase on the worktable beside the side door",
+        ]}},
+        character_refs={"scene-0:腓特烈": {"status": "generated", "image_path": str(sheet_image),
+                                        "wardrobe_sheet": sheet}},
     )[0]
-    assert request["scene_spec"]["image_mode"] == "text2img"
-    assert request["shot_image_references"] == []
-    note = next(kw for event, kw in emitted if event == "illustration.reference_material")
-    assert note["material_failed"] is True
+    submit = request["video_request"]["submit"]
+    assert request["scene_spec"]["scene_linked"] is True
+    assert request["shot_reference_form"] == "cloud"
+    assert "shot_image_time_s" not in request
+    assert "image_mode" not in request["scene_spec"]
+    assert "shot_image_references" not in request
+    assert request["shot_character_refs"][0]["base_image"] == str(sheet_image)
+    assert submit["images"] == [str(scene_image), str(sheet_image)]
+    audit, = [data for event, data in emitted if event == "illustration.video_director_audit"]
+    assert audit["assembled"]["reference_image_count"] == len(submit["images"])
+    assert audit["assembled"]["shots"][0]["reference_image_count"] == 2
+    assert "图片1=空间参考（仓库）" in submit["prompt"]
+    assert "red carpet from the side door to the steps of the central platform" in submit["prompt"]
+    assert "ceramic vase on the worktable beside the side door" in submit["prompt"]
+    assert "图片2=" in submit["prompt"] and "第 1 套=蓝外套；第 2 套=灰衬衫" in submit["prompt"]
+    assert "角色状态参考图，沿用人物外貌与所选服装" in submit["prompt"]
+    assert "当下衣着、姿势与所在场景以图片1为准" not in submit["prompt"]
+    opening_line = next(line for line in submit["prompt"].splitlines() if line.startswith("0–2s｜"))
+    assert "中景" in opening_line and "第 1 套" in opening_line
+    assert "2–6s｜硬切" in submit["prompt"]
+    assert "侧门内朝高台" in submit["prompt"] and "看清：红毯上的行进方向" in submit["prompt"]
+    assert "从左往右第 1 套" in submit["prompt"] and "从左往右第 2 套" in submit["prompt"]
+    assert "首帧" not in submit["prompt"] and "对齐图片1" not in submit["prompt"]
 
 
-def test_接线成立时提示词照旧声明参考图(monkeypatch, tmp_path):
-    """T15 反向锁：`refs_wired=true`（T18 接线后的状态）⇒ 声明必须放行。
+def test_scene_linked_wardrobe_builds_the_sheet_from_story_and_carries_the_new_outfit(monkeypatch, tmp_path):
+    from app.services import character_reference, scene_reference, shot_references, wardrobe_sheet
 
-    只锁「关闭」会得到一把永久闸：将来真接上了，提示词仍然不声明，等于把能力焊死。
-    这里把判据桩成 true，证明闸会开、编号会进提示词。
-    """
-    from app.services import scene_illustration as si
+    room = tmp_path / "room.png"
+    base = tmp_path / "base.png"
+    for image_file in (room, base):
+        Image.new("RGB", (48, 64)).save(image_file)
+    monkeypatch.setattr(shot_references, "_settings", lambda *_: (
+        {}, {"characterLoras": {"腓特烈": {"baseImage": str(base)}}},
+    ))
+    monkeypatch.setattr(scene_reference, "generate_scene_reference", lambda card, **_:
+                        scene_reference.SceneReferenceResult(card["scene_key"], "skipped", str(room)))
+    requests = []
 
-    monkeypatch.setattr(si, "reference_wiring", lambda *a, **k: (True, ""))
-    base_image = tmp_path / "frederick.png"
-    base_image.write_bytes(b"fixture")
+    def render(card, *, prompt, out_dir, filename, **_):
+        assert card["identity"]["base_image"] == str(base)
+        assert any(outfit in prompt for outfit in ("白色礼服", "黑色礼服"))
+        requests.append((filename, card["state_hash"]))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / filename
+        Image.new("RGB", (48, 64), "white" if "白色礼服" in prompt else "black").save(path)
+        return character_reference.CharacterReferenceResult(card["name"], card["scene_key"], "generated", str(path))
+
+    monkeypatch.setattr(character_reference, "generate_character_reference", render)
+    start = "腓特烈穿着白色礼服站在仓库侧门。"
+    changing = "腓特烈换上黑色礼服。"
+    ending = "她把箱子放在地上。"
+    anchor = {
+        "anchor": start, "clip_end": ending, "locale": "仓库", "subjects": ["腓特烈"],
+        "image_timing": "scene",
+        "video_beats": [{"source": line, "video_action": line, "duration_s": 2}
+                        for line in (start, changing, ending)],
+    }
+    request = _ref_form_requests(
+        monkeypatch, {"reference_form_override": "cloud", "illustration_anchor_intents": [anchor],
+                      "output_dir": str(tmp_path)},
+        base_image=base, text=start + changing + ending, stub_refs=False,
+    )[0]
+    submit = request["video_request"]["submit"]
+    assert len(requests) == 2 and requests[0] != requests[1]
+    assert submit["images"][0] == str(room)
+    assert len(submit["images"]) == 2 and Path(submit["images"][1]).is_file()
+    with Image.open(submit["images"][1]) as image:
+        assert image.width == 2 * 480 + wardrobe_sheet.SEPARATOR_PX
+        assert image.getpixel((200, 400))[:3] == (255, 255, 255)
+        assert image.getpixel((700, 400))[:3] == (0, 0, 0)
+    assert "从左往右：第 1 套=白色礼服；第 2 套=黑色礼服" in submit["prompt"]
+    first, change, following = [line for line in submit["prompt"].splitlines() if "s｜" in line]
+    assert "图片2从左往右第 1 套（白色礼服）" in first and "黑色礼服" not in first
+    assert "本拍开始时用图片2从左往右第 1 套（白色礼服）" in change
+    assert "换装后用图片2从左往右第 2 套（黑色礼服）" in change
+    assert "图片2从左往右第 2 套（黑色礼服）" in following and "白色礼服" not in following
+
+
+def test_scene_linked_splits_verified_spaces_and_reuses_the_return_location(monkeypatch, tmp_path):
+    opening = "腓特烈站在瀑布外的石滩，纵身穿过水幕。"
+    crossing = "她踏上洞内的铁板桥，桥下流水冲过石缝。"
+    inside = "她走进石房，石灶和石床立在洞壁旁。"
+    returning = "她跳回瀑布外的石滩，把消息告诉伙伴。"
+    subtitles = ("瀑布外石滩", "洞内铁板桥", "洞内石房", "瀑布外石滩")
+    beats = [
+        {"source": line, "video_action": line, "locale": "花果山/" + space, "duration_s": 3}
+        for line, space in zip((opening, crossing, inside, returning), subtitles, strict=True)
+    ]
+    anchor = {"anchor": opening, "clip_end": returning, "locale": beats[0]["locale"],
+              "image_timing": "scene", "subjects": ["腓特烈"], "video_beats": beats}
+    paths = [tmp_path / name for name in ("outside.png", "bridge.png", "stone-room.png")]
+    for path in paths:
+        path.write_bytes(b"fixture")
     requests = _ref_form_requests(
-        monkeypatch, {"chat_key": "", "reference_form_override": "cloud"},
-        base_image=base_image,
+        monkeypatch, {"reference_form_override": "cloud", "illustration_anchor_intents": [anchor]},
+        text=opening + crossing + inside + returning,
+        scene_refs={f"scene-{index}": {"status": "generated", "image_path": str(path)}
+                    for index, path in enumerate([*paths, paths[0]])},
     )
-    prompt = requests[0]["video_request"]["submit"]["prompt"]
-    assert REF_DECL in prompt, "接线成立时声明被误闸（闸变成永久关闭）"
-    assert "图片2" in prompt, "接线成立时角色参考图必须占用图片2+"
+    assert [request["shot_locale"] for request in requests] == [beat["locale"] for beat in beats]
+    submits = [request["video_request"]["submit"] for request in requests]
+    assert [payload["images"][0] for payload in submits] == [str(path) for path in [*paths, paths[0]]]
+    assert "踏上洞内的铁板桥" in submits[1]["prompt"] and "石灶" not in submits[1]["prompt"]
+    assert "石灶和石床" in submits[2]["prompt"] and "桥下流水" not in submits[2]["prompt"]
+
+
+def test_scene_linked_missing_room_does_not_claim_any_reference(monkeypatch):
+    request = _ref_form_requests(
+        monkeypatch, {"reference_form_override": "cloud"},
+        scene_refs={"scene-0": {"status": "failed", "image_path": ""}},
+    )[0]
+    assert request["scene_spec"]["scene_linked"] is True
+    assert request["shot_scene_reference"]["status"] == "failed"
+    assert request["video_request"]["submit"]["images"] == []
+    assert "图片1=" not in request["video_request"]["submit"]["prompt"]
+    assert "场景参考图未就绪" in request["video_request"]["warnings"]
+
+
+def test_storyboard_first_image_and_video_follow_same_evidenced_viewpoints(monkeypatch):
+    opening = "腓特烈背后，抽屉悄悄打开。"
+    ending = "腓特烈抬眼看见窗边的灯亮了。"
+    text = opening + ending
+    request = _ref_form_requests(monkeypatch, {
+        "user_name": "腓特烈", "illustration_viewpoint": "first_person",
+        "illustration_anchor_intents": [{
+            "anchor": opening, "clip_end": ending, "image_timing": "first", "shot_type": "cut",
+            "subjects": ["腓特烈"], "video_beats": [
+                {"source": opening, "viewpoint": "pov", "video_action": "她背后的抽屉打开", "duration_s": 3},
+                {"source": ending, "viewpoint": "pov", "pov_source": ending,
+                 "video_action": "窗边的灯亮了", "duration_s": 3},
+            ],
+        }],
+    }, text=text)[0]
+    spec = request["scene_spec"]
+    assert spec["viewpoint"] == "third_person"
+    assert [beat["viewpoint"] for beat in spec["shot_video_beats"]] == ["observer", "pov"]
+    assert spec["shot_video_beats"][1]["cut"] is True
+    prompt = request["video_request"]["submit"]["prompt"]
+    assert "0–3s｜第三人称" in prompt
+    assert "3–6s｜硬切；第一人称" in prompt
+
+
+def test_cloud_omitted_location_continues_previous_visible_story_room(monkeypatch):
+    request = _ref_form_requests(monkeypatch, {
+        "reference_form_override": "cloud",
+        "history": [{"role": "assistant", "content": (
+            "<content>林家的厨房里，靠墙放着冰箱。</content>"
+        )}],
+    })[0]
+    assert request["shot_locale"] == "林家/厨房"
+    assert request["scene_spec"]["scene_facts"]["location_identity"] == "林家/厨房"
+
+
+def test_scene_linked_reference_capacity_keeps_room_in_first_slot(monkeypatch, tmp_path):
+    room = tmp_path / "room.png"
+    role = tmp_path / "role.png"
+    for image in (room, role):
+        image.write_bytes(b"fixture")
+    request = _ref_form_requests(
+        monkeypatch, {"reference_form_override": "cloud"}, caps={"scene_reference_slots": 1},
+        scene_refs={"scene-0": {"status": "generated", "image_path": str(room)}},
+        character_refs={"scene-0:腓特烈": {"status": "generated", "image_path": str(role)}},
+    )[0]
+    submit = request["video_request"]["submit"]
+    assert submit["images"] == [str(room)]
+    assert request["shot_missing_character_refs"] == ["腓特烈"]
+    assert "图片2=" not in submit["prompt"]
 
 
 def test_丢弃参考图必须留痕不静默(monkeypatch):
@@ -1478,17 +1845,16 @@ def test_云端分镜角色参考不受本地视频模板槽位裁剪(monkeypatc
         monkeypatch,
         {"reference_form_override": "cloud", "template_disabled_slots": ["video"]},
         caps={"duration": 6, "reference_slots": 0}, emitted=emitted,
-        base_image=str(base_image), supports_img2img=True,
+        base_image=str(base_image),
         scene_refs={"scene-0": {"status": "skipped", "image_path": str(scene_image)}},
         character_refs={"scene-0:腓特烈": {"status": "generated", "image_path": str(state_image)}},
     )
     request = requests[0]
-    assert request["scene_spec"]["role_refs"] == ["腓特烈"]
-    assert REF_DECL in request["video_request"]["submit"]["prompt"]
+    assert request["video_request"]["submit"]["images"] == [str(scene_image), str(state_image)]
+    assert "角色状态参考图" in request["video_request"]["submit"]["prompt"]
     material = next(kw for event, kw in emitted if event == "illustration.reference_material")
     assert material["refs_wired"] is True
-    assert set(material["image_diagnostics"]) == {
-        "strategy", "pov_found", "cjk_chars", "appearance_framing_conflict"}
+    assert material["roles"] == [{"name": "腓特烈", "image_index": 2}]
     summary = next(kw for event, kw in emitted
                    if event == "illustration.reference_material_summary")
     assert summary["scene_refs"] == {"scene-0": "skipped"}
@@ -1741,3 +2107,73 @@ def test_T178_anchor_override不依赖plan为空():
     assert "not plan" not in line, (
         "anchor_override 分支不得再依赖 plan 为空（分镜模式恒有 plan）：" + line
     )
+
+
+def test_build_shot_requests_可见正文穿透分镜与导演审计(monkeypatch):
+    visible = "林夏从柜台前迈步。\n\n她单膝跪地。\n\n林夏右手按在台灯开关处。"
+    raw = (
+        "\n\n<status>\n[在场] 林夏\n[所在] 旧钟表铺\n[好感] 林夏：10\n</status>\n\n"
+        f"<content>  \n{visible}\n\n</content>"
+    )
+    anchors = [
+        {**_anchor("林夏从柜台前迈步。", original=0), "paragraphs": [0], "score": 50},
+        {**_anchor("她单膝跪地。", original=1), "paragraphs": [1], "score": 50},
+        {**_anchor("林夏右手按在台灯开关处。", original=2), "paragraphs": [2], "score": 50},
+    ]
+    ctx = {
+        "illustration_anchor_intents": anchors,
+        "turn_id": "p8-visible",
+        "shot_fragment_merge_seconds": 0,
+        "video_duration_hint": 15,
+    }
+    pool = {"known": [], "actor_values": [], "absent": [], "climax_paragraph": "",
+            "request_actors": [], "request_appearance": ""}
+    seen_clean: list[str] = []
+
+    def fake_target(_ctx, _repo, _plan, clean, _sig, _pool, **_kwargs):
+        seen_clean.append(clean)
+        anchor = str(_kwargs.get("anchor_override") or "")
+        return {
+            "requested_anchor": anchor, "request_prompt": f"img-{anchor}",
+            "request_actors": [], "motion": 1, "plan_retargeted": False,
+        }
+
+    def fake_scene_spec(_ctx, _repo, _plan, clean, _sig, _pool, target):
+        seen_clean.append(clean)
+        return {"narrative": target["requested_anchor"], "actors": [], "rating": "sfw",
+                "aspect_ratio": "2:3", "composition": "中景"}
+
+    def fake_profile(_ctx, _plan, scene_spec, _retargeted):
+        return dict(scene_spec)
+
+    def fake_env(_ctx, _plan, _sig, target, scene_spec, *, motion):
+        return {
+            "prompt": f"img-{target['requested_anchor']}",
+            "motion": motion, "actors": [], "anchor": target["requested_anchor"],
+            "scene_spec": scene_spec,
+            "video_config": {"base_url": "http://x", "model": "h3", "size": "2:3", "proxy": ""},
+        }
+
+    trace: list[tuple[str, dict]] = []
+    monkeypatch.setattr(asc, "_wb_comfy_scene_target", fake_target)
+    monkeypatch.setattr(asc, "_wb_comfy_scene_spec", fake_scene_spec)
+    monkeypatch.setattr(asc, "_wb_comfy_profile", fake_profile)
+    monkeypatch.setattr(asc, "_wb_first_person_frame_filter", lambda _ctx, spec: spec)
+    monkeypatch.setattr(asc, "_wb_comfy_illustrate_env", fake_env)
+    monkeypatch.setattr(asc, "_video_caps_for", lambda _ctx: {"duration": 5})
+    monkeypatch.setattr(asc, "_video_skeleton_for", lambda _ctx, _mode: None)
+    monkeypatch.setattr(asc.run_trace, "emit", lambda ctx, event, **data: trace.append((event, data)))
+
+    requests = asc.build_shot_requests(
+        ctx, "r1", None, raw, {"visible_story": visible}, pool,
+        primary_motion=1, user_text="",
+    )
+
+    assert len(requests) == 3
+    assert seen_clean and all(text == visible for text in seen_clean)
+    assert all("<status>" not in text and "<content>" not in text for text in seen_clean)
+    audit = next(data for event, data in trace if event == "illustration.video_director_audit")
+    assert audit["paragraph_coverage"]["total"] == 3
+    assert audit["paragraph_coverage"]["covered"] == 3
+    assert audit["paragraph_coverage"]["gaps"] == []
+    assert "段落账本有 2 段未覆盖" not in audit.get("issues", [])

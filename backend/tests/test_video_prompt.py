@@ -3043,6 +3043,23 @@ def test_sparse_beats_emit_warning_and_rich_beats_do_not():
     assert not any("分镜信息过稀" in warning for warning in rich_req["warnings"])
 
 
+def test_directed_video_action_beats_do_not_emit_sparse_warning():
+    """导演拍以 video_action/visible_result/environment 成文、description 为空 ⇒ 不得误报稀疏。"""
+    directed = [{
+        "duration_s": 2, "cut": False, "framing": "中近景",
+        "camera_position": "正面朝台灯", "camera_motion": "固定",
+        "subject_motion": "", "description": "",
+        "video_action": "手指滑过木纹表面",
+        "visible_result": "琥珀色瞳孔映出涟漪状光斑",
+        "environment": "黄铜台灯与玻璃罩反射出暖光",
+        "viewpoint": "observer",
+    }]
+    req = _video_req("shot_cut", _spec(
+        shot_duration_s=2, shot_video_beats=directed,
+    ))
+    assert not any("分镜信息过稀" in warning for warning in req["warnings"])
+
+
 def test_first_person_rewrites_behind_person_to_camera():
     """第一人称下「等身后那人看清」必须改成「等镜头看清」，不能写成第三人旁观。"""
     beats = [{

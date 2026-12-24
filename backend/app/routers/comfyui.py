@@ -1,5 +1,6 @@
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, WebSocket
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
+from typing import Annotated
 
 from app.config import COMFYUI_BASE_URL
 from app.services import (
@@ -10,6 +11,7 @@ from app.services import (
 from app.services.url_guard import validate_comfyui_url
 from app.services import system_proxy
 from app.services import remote_gate
+from app.services.lan_pairing import paired
 from app.services.comfyui_client import ComfyError
 from app.services.comfy_launcher import LaunchError
 
@@ -229,11 +231,27 @@ def submit_graph(req: SubmitGraphRequest) -> dict[str, object]:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
+class PendingSlotRef(BaseModel):
+    messageId: str = Field(min_length=1, max_length=160)
+    slotId: str = Field(min_length=1, max_length=160)
+
+
+class PendingRecoveryRequest(BaseModel):
+    comfyuiUrl: str = Field(min_length=1, max_length=2048)
+    outputNodeIds: list[Annotated[str, StringConstraints(max_length=160)]] = Field(default_factory=list, max_length=128)
+    target: PendingSlotRef | None = None
+    baseSlotRef: PendingSlotRef | None = None
+    prompt: str = Field(default="", max_length=64_000)
+    runId: str = Field(default="", max_length=160)
+    regeneration: dict | None = None
+
+
 class PendingTrackRequest(BaseModel):
     prompt_id: str
     thread_id: str = "home"
     created_at: float = 0.0        # 秒；缺省用服务端当前时间
     kind: str = "image"            # 媒体类型：面板据此显示「出图/出视频/出音频」
+    recovery: PendingRecoveryRequest | None = None
 
 
 class PendingFinishRequest(BaseModel):
@@ -247,7 +265,8 @@ def track_pending(req: PendingTrackRequest) -> dict[str, object]:
     此前只在浏览器 localStorage 里记，换浏览器/清缓存就丢了在跑任务（2026-10-19）。
     """
     try:
-        item = comfy_pending.track(req.prompt_id, req.thread_id, req.created_at, req.kind)
+        recovery = req.recovery.model_dump(exclude_none=True) if req.recovery and req.thread_id != "home" else None
+        item = comfy_pending.track(req.prompt_id, req.thread_id, req.created_at, req.kind, recovery)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "item": item}
@@ -260,9 +279,9 @@ def finish_pending(req: PendingFinishRequest) -> dict[str, object]:
 
 
 @router.get("/pending")
-def list_pending() -> dict[str, object]:
+def list_pending(thread_id: str = "") -> dict[str, object]:
     """在途任务列表（后台活动面板跨端读取；顺手清 30 分钟以上的僵尸条目）。"""
-    return {"items": comfy_pending.snapshot()}
+    return {"items": comfy_pending.recover(thread_id) if thread_id else comfy_pending.snapshot()}
 
 
 @router.post("/upload")
@@ -345,35 +364,52 @@ class FinalizeGenerationRequest(BaseModel):
 
 
 @router.post("/finalize-generation")
-def finalize_generation(req: FinalizeGenerationRequest) -> dict[str, object]:
+def finalize_generation(req: FinalizeGenerationRequest, request: Request) -> dict[str, object]:
     """持久化一批已完成的工作流产出；查询结果的 GET 路由保持无副作用。"""
+    if req.repo_id != "home" and (
+        paired(request.scope) or remote_gate.is_remote(request.client.host if request.client else "")
+    ):
+        if detail := repo_meta.works_root_violation(req.output_dir):
+            raise HTTPException(status_code=403, detail=detail)
+        req.output_dir = repo_meta.output_dir_from_state()
     try:
-        return generation_store.finalize_workflow_batch(
-            thread_id=req.thread_id,
-            repo_id=req.repo_id,
-            prompt_id=req.prompt_id,
-            prompt=req.prompt,
-            images=[image.model_dump() for image in req.images],
-            videos=[video.model_dump() for video in req.videos],
-            audios=[audio.model_dump() for audio in req.audios],
-            output_dir=req.output_dir,
-            comfyui_url=req.comfyui_url,
-            embed_base=req.embed_base,
-            embed_key=req.embed_key,
-            embed_model=req.embed_model,
-            chat_base=req.chat_base,
-            chat_key=req.chat_key,
-            chat_model=req.chat_model,
-            regeneration=req.regeneration,
-            template_name=req.template_name,
-            model_name=req.model_name,
-            lora_names=req.lora_names,
-            target_message_id=req.target_message_id,
-            target_slot_id=req.target_slot_id,
-            base_slot_ref=req.base_slot_ref,
-        )
+        return comfy_pending.archive(req.prompt_id, req.thread_id, lambda recovery: _store_generation(req, recovery))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _store_generation(req: FinalizeGenerationRequest, recovery: dict | None) -> dict:
+    if recovery is not None:
+        target = recovery.get("target") or {}
+        if (req.repo_id != req.thread_id
+                or validate_comfyui_url(req.comfyui_url) != recovery["comfyuiUrl"]
+                or target.get("messageId", "") != req.target_message_id
+                or target.get("slotId", "") != req.target_slot_id):
+            raise ValueError("任务归档的仓库、机台或目标槽与在途记录不一致")
+    return generation_store.finalize_workflow_batch(
+        thread_id=req.thread_id,
+        repo_id=req.repo_id,
+        prompt_id=req.prompt_id,
+        prompt=req.prompt,
+        images=[image.model_dump() for image in req.images],
+        videos=[video.model_dump() for video in req.videos],
+        audios=[audio.model_dump() for audio in req.audios],
+        output_dir=req.output_dir,
+        comfyui_url=req.comfyui_url,
+        embed_base=req.embed_base,
+        embed_key=req.embed_key,
+        embed_model=req.embed_model,
+        chat_base=req.chat_base,
+        chat_key=req.chat_key,
+        chat_model=req.chat_model,
+        regeneration=req.regeneration,
+        template_name=req.template_name,
+        model_name=req.model_name,
+        lora_names=req.lora_names,
+        target_message_id=req.target_message_id,
+        target_slot_id=req.target_slot_id,
+        base_slot_ref=req.base_slot_ref,
+    )
 
 
 class InterruptRequest(BaseModel):

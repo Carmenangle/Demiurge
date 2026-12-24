@@ -27,10 +27,12 @@ service 平面必须**双向**互不依赖，落 `app/` 根能让两条 import-l
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -39,6 +41,7 @@ from typing import Any
 
 import requests
 
+from app import plugin_gateway_keys as plugin_gateway_keys_mod
 from app import plugin_panels as plugin_panels_mod
 from app.config import DATA_DIR
 
@@ -367,6 +370,167 @@ def write_disabled(ids: set[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"disabled": sorted(ids)}
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+# ── 随包出厂插件（2026-12-06：手机端独立运行账号池） ──────────────────────────
+#
+# 背景：Android 上 APK 只带 `libpython3.13.so`，**没有可执行的 python CLI**，
+# `plugin_gateway_host` 的"插件以自己的进程运行"在手机上起不来。要让账号池在手机上
+# 独立跑，只能在核心进程内起网关——这直接撞到本模块开头那条红线
+# （外部插件代码不在核心进程内执行）。
+#
+# 收口口径（2026-12-06 用户拍板）：红线针对的是**用户自行安装的第三方插件**；
+# 随 APK 出厂、与 App 同一签名的插件是另一档信任。因此单独登记、单独放行：
+#   · `_bundled_plugins/` 是打包时同步进源码树的出厂插件包（桌面开发树里通常不存在）；
+#   · 首次启动把包的**代码**播种进 `DATA_DIR/plugins/<id>`，并在 `.bundled.json` 写下指纹；
+#   · `plugin_gateway_host` 的进程内分支**只认** `.bundled.json` 里登记过的 id。
+# 🔴 登记表只由本模块写，`install_plugin.py` 永不写——用户自己装一份同名插件拿不到这条路。
+
+#: 出厂插件包的来源目录名（与 `app/` 同级）。
+_BUNDLED_DIRNAME = "_bundled_plugins"
+#: 出厂登记表文件名（放在 `plugins/` 内；装载器只扫子目录，不会把它当插件）。
+BUNDLED_REGISTRY_FILENAME = ".bundled.json"
+#: 参与指纹与播种的代码后缀。`data/`、测试、缓存一律不碰。
+_BUNDLED_SUFFIXES = (".py", ".json", ".wasm", ".md")
+
+
+def bundled_source_dir() -> Path:
+    """出厂插件包的来源目录；不存在（桌面开发树）时播种直接空转。
+
+    为什么先 `import`：打包后 Chaquopy 把 `src/main/python` 编成 `app.imy`（zip + pyc），
+    `Path(__file__).parent.parent / "_bundled_plugins"` 只是个不存在的合成路径。出厂包由
+    `build.gradle.kts` 的 `extractPackages("_bundled_plugins")` 解压成**真实目录**，
+    导入它拿 `__file__` 才是可靠定位。
+    """
+    try:
+        package = importlib.import_module(_BUNDLED_DIRNAME)
+    except Exception:  # noqa: BLE001 [EXC-留痕] 桌面没有这个包，退化成同级路径
+        package = None
+    origin = getattr(package, "__file__", None)
+    if origin:
+        return Path(origin).resolve().parent
+    return Path(__file__).resolve().parent.parent / _BUNDLED_DIRNAME
+
+
+def bundled_registry_path() -> Path:
+    return plugins_dir() / BUNDLED_REGISTRY_FILENAME
+
+
+def read_bundled_registry() -> dict[str, dict[str, Any]]:
+    """读出厂登记表；损坏时按空表处理（宁可少放行一个，也不让启动失败）。"""
+    path = bundled_registry_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:  # noqa: BLE001 [EXC-留痕] 登记表损坏只告警
+        _LOG.warning("出厂插件登记表损坏，按空表处理：%s", exc)
+        return {}
+    items = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    return {str(key): value for key, value in items.items() if isinstance(value, dict)}
+
+
+def is_bundled(plugin_id: str) -> bool:
+    """该插件是不是**随包出厂、由本模块播种**的那一份。
+
+    进程内宿主的唯一放行判据（`plugin_gateway_host._start_inproc`）。用户自己装一份
+    同名插件时登记表里没有它 ⇒ 仍然只有"独立子进程"那条路（手机上没有 ⇒ 如实失败）。
+    """
+    return plugin_id in read_bundled_registry()
+
+
+def _bundled_fingerprint(root: Path) -> str:
+    """出厂包的代码指纹（相对路径 + 字节；不含 `data/`、测试与缓存）。"""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix not in _BUNDLED_SUFFIXES:
+            continue
+        rel = path.relative_to(root)
+        if rel.parts[0] in ("data", "__pycache__") or path.name.startswith("test_"):
+            continue
+        digest.update(rel.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _copy_bundled_code(source: Path, target: Path) -> int:
+    """把出厂包的**代码**复制到 target；`data/`（用户号池）一个字节都不碰。"""
+    copied = 0
+    for path in sorted(source.rglob("*")):
+        if not path.is_file() or path.suffix not in _BUNDLED_SUFFIXES:
+            continue
+        rel = path.relative_to(source)
+        if rel.parts[0] in ("data", "__pycache__") or path.name.startswith("test_"):
+            continue
+        dest = target / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest)
+        copied += 1
+    return copied
+
+
+def seed_bundled_plugins() -> list[str]:
+    """把随包出厂的插件播种进 `DATA_DIR/plugins/`（首次启动 / 出厂包更新时）。
+
+    幂等：指纹没变就什么都不做。四条边界：
+
+    1. **不覆盖用户装的那一份**：目录已存在但登记表里没有它 ⇒ 判为用户自装，原样跳过
+       （否则升级 APK 会把用户自己升级过的插件打回去）；
+    2. **不碰 `data/`**：号池凭据是用户数据，任何情况下都不复制、不删除；
+    3. **坏包只跳过**：manifest 不合法只记日志，不让核心启动失败；
+    4. **与内置插件撞 id 时内置优先**：出厂包不落地。
+
+    ⚠ 已知边界：按文件覆盖，不删除"新包里已移除"的旧文件。出厂包只增不改文件名时无影响；
+    真要删文件，得靠换 id 或用户 `install_plugin.py remove`。
+    """
+    source_root = bundled_source_dir()
+    if not source_root.is_dir():
+        return []
+    registry = read_bundled_registry()
+    seeded: list[str] = []
+    changed = False
+    for package in sorted(source_root.iterdir()):
+        if not package.is_dir() or package.name.startswith((".", "_")):
+            continue
+        manifest_file = package / "plugin.json"
+        if not manifest_file.is_file():
+            continue
+        try:
+            manifest = parse_manifest_file(manifest_file, source=SOURCE_USER)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:  # noqa: BLE001 [EXC-留痕] 坏包只跳过
+            _LOG.warning("出厂插件 %s 的 plugin.json 无法解析，跳过：%s", package.name, exc)
+            continue
+        if manifest.id in _BUILTINS:
+            _LOG.warning("出厂插件 %s 与内置插件 id 冲突，跳过播种", manifest.id)
+            continue
+        target = plugins_dir() / manifest.id
+        recorded = registry.get(manifest.id)
+        fingerprint = _bundled_fingerprint(package)
+        if target.exists() and recorded is None:
+            _LOG.info("插件目录 %s 已存在且非出厂播种，保留用户那一份", target)
+            continue
+        if recorded is not None and str(recorded.get("fingerprint") or "") == fingerprint:
+            continue
+        plugins_dir().mkdir(parents=True, exist_ok=True)
+        copied = _copy_bundled_code(package, target)
+        registry[manifest.id] = {
+            "fingerprint": fingerprint,
+            "version": manifest.version,
+        }
+        changed = True
+        seeded.append(manifest.id)
+        _LOG.warning("出厂插件 %s v%s 已播种（%d 个代码文件）",
+                     manifest.id, manifest.version, copied)
+    if changed:
+        bundled_registry_path().write_text(
+            json.dumps({"plugins": registry}, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return seeded
 
 
 def register_builtin(manifest: PluginManifest) -> None:
@@ -962,7 +1126,7 @@ def plugin_panels(plugin_id: str = "", *, with_data: bool = True) -> list[dict[s
             "panels": collected,
         }
         if sources and with_data:
-            fetched = plugin_panels_mod.fetch_sources(sources)
+            fetched = plugin_panels_mod.fetch_sources(sources, plugin_id=manifest.id)
             entry["panels"] = [
                 plugin_panels_mod.resolve_panel(panel, fetched["data"]) for panel in collected
             ]
@@ -1110,7 +1274,8 @@ def _resolve_gateway_key(provider: dict[str, Any], base_url: str, api_key: str) 
     gateway_url = base_url[:-3] if base_url.endswith("/v1") else base_url
     try:
         # 插件管理面 `/admin/gateway-key` 只在回环可读，返回网关口令。
-        response = _probe_get(f"{gateway_url}/admin/gateway-key", gateway_url, {})
+        endpoint = f"{gateway_url}/admin/gateway-key"
+        response = _probe_get(endpoint, gateway_url, plugin_gateway_keys_mod.admin_headers(endpoint))
         if response.status_code != 200:
             return ""
         payload = response.json()
@@ -1152,15 +1317,49 @@ def gateway_api_key_for(base_url: str) -> str:
     """
     if not _is_loopback_url(base_url):
         return ""
-    gateway_url = base_url[:-3] if base_url.endswith("/v1") else base_url
+    base = str(base_url or "").strip().rstrip("/")
+    gateway_url = base[:-3] if base.endswith("/v1") else base
     try:
-        response = _probe_get(f"{gateway_url}/admin/gateway-key", gateway_url, {})
+        endpoint = f"{gateway_url}/admin/gateway-key"
+        response = _probe_get(endpoint, gateway_url, plugin_gateway_keys_mod.admin_headers(endpoint))
         if response.status_code != 200:
             return ""
         payload = response.json()
         return str((payload or {}).get("key") or "")
     except (requests.RequestException, ValueError):
         return ""
+
+
+def _gateway_base_key(url: str) -> str:
+    """比较网关地址：忽略首尾空白、大小写、尾斜杠与 `/v1` 后缀。"""
+    text = str(url or "").strip().rstrip("/").lower()
+    return text[:-3] if text.endswith("/v1") else text
+
+
+def resolve_chat_gateway_key(base_url: str) -> str:
+    """聊天调用缺 key 时，为**已声明的本地插件网关**代取网关口令（2026-12-16）。
+
+    `pluginGatewaySync` 自动建卡时按设计把 `apiKey` 留空（由核心调用时代取），
+    但此前只有探测/渠道两条路走 `_resolve_gateway_key`，聊天路径原样把空 key
+    一路送到 `llm.build_model`（回落 `"not-needed"`）→ 401「网关 key 无效」。
+
+    只认 `plugin_providers()` 里声明的 base_url：本机 Ollama 等普通回环端点
+    不该被挨个请求 `/admin/gateway-key`；外部网关也永远不代取。
+    """
+    wanted = _gateway_base_key(base_url)
+    if not wanted:
+        return ""
+    for provider in plugin_providers():
+        if _gateway_base_key(str(provider.get("base_url") or "")) != wanted:
+            continue
+        if not _is_loopback_url(str(provider.get("base_url") or "")):
+            return ""
+        return gateway_api_key_for(base_url)
+    return ""
+
+
+# services 不能 import 本模块；通过无依赖注册表把解析函数交给聊天/模型构建侧。
+plugin_gateway_keys_mod.register_chat_resolver(resolve_chat_gateway_key)
 
 
 def probe_provider_models(provider_id: str, api_key: str = "") -> dict[str, Any]:

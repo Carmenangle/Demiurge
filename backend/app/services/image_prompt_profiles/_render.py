@@ -84,6 +84,7 @@ from app.services.image_prompt_profiles.anima import (
     _anima_clean_tag_head,
     _anima_content_description,
     _anima_contract_errors,
+    _anima_fallback_description,
     _anima_keep_content,
     _anima_naturalize_prose,
     _anima_scene_fact_errors,
@@ -263,6 +264,32 @@ def system_with_preset(
         return system
 
 
+def _anima_prose_duplicates_tags(tag_head: str, prose: str) -> bool:
+    """第二行若只是首行 tags 的复述（或带动作噪声的复述），视为可替换的重复行。"""
+    tags = [
+        tag.strip(" ,.;").lower()
+        for tag in (tag_head or "").split(",")
+        if tag.strip(" ,.;")
+    ]
+    if len(tags) < 6:
+        return False
+    body = re.sub(r"\.\s+In this instant,.*$", "", (prose or "").strip(), flags=re.I)
+    body = re.sub(
+        r"^(?:The|A|An)\s+.*?\b(?:is|are)\s+depicted with\s+",
+        "", body, flags=re.I,
+    ).strip(" ,.;")
+    items = [
+        item.strip(" ,.;").lower()
+        for item in body.split(",")
+        if item.strip(" ,.;")
+    ]
+    if len(items) < 6:
+        return False
+    tag_set = set(tags)
+    hits = sum(1 for item in items if item in tag_set)
+    return hits >= 6 and hits >= int(len(items) * 0.85) and hits >= int(len(tags) * 0.6)
+
+
 def _normalize(
     profile: str, raw: str, scene: Mapping[str, object] | None = None,
     *, quality_override: str | None = None,
@@ -382,6 +409,8 @@ def _normalize(
         tag_head = _anima_clean_tag_head(tag_head)
         tag_head = _drop_generic_anima_tags(tag_head)
         prose = _unwrap_stray_parentheses(_anima_naturalize_prose(prose))
+        if _anima_prose_duplicates_tags(tag_head, prose):
+            prose = _anima_fallback_description(scene or {}, tag_head.split(","))
         # 第 68 刀：第一人称下剔掉散文行的元语言镜头句
         # （`the camera is the narrator's eyes` 这类；零命中即逐字节返回）。
         prose = _first_person_prose_meta_guard(prose, scene or {})
@@ -778,6 +807,11 @@ def complete_field_coverage(
         "material": "consistent hair, fabric and surface rendering with believable light response",
         "quality": "consistent anatomy, stable contours, clean edges, and restrained detail",
     }
+    if scene.get("establish"):
+        defaults.update(
+            material="readable surface materials with believable light response",
+            quality="stable contours, clean edges, and restrained detail",
+        )
     details.extend(defaults[field] for field in missing if field in defaults)
     details = list(dict.fromkeys(detail for detail in details if detail and _expected_present(prompt, detail) is False))
     if not details:
@@ -824,10 +858,11 @@ def complete_field_coverage(
             "layered background depth"
         ),
         defaults["lighting"]: "one directional light source, consistent highlights, cast shadows",
-        defaults["material"]: (
+        "consistent hair, fabric and surface rendering with believable light response": (
             "consistent hair fabric and surface rendering, believable light response"
         ),
-        defaults["quality"]: "consistent anatomy, stable contours, clean edges, restrained detail",
+        "consistent anatomy, stable contours, clean edges, and restrained detail":
+            "consistent anatomy, stable contours, clean edges, restrained detail",
     }
     tag_details = [tag_defaults.get(detail, detail) for detail in details]
     # 解释文段只复述**真事实**，不复述通用模板长句（真机实锤：L3·anima 文段被接上

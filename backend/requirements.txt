@@ -4,6 +4,7 @@ uvicorn[standard]
 pydantic
 python-multipart
 httpx
+cryptography>=42
 requests
 websocket-client
 pillow

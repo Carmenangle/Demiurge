@@ -80,6 +80,22 @@ describe("ModelsPanel · 模型存档（多个配置选一个为主）", () => {
   });
 });
 
+it("视频导演只列可用对话卡，保留指向已移除卡片的设置", () => {
+  const card = { source: "api", apiKey: "", baseUrl: "https://example.test/v1", modelName: "chat" };
+  mount({ videoDirectorModel: "removed", chatModels: [
+    { ...card, id: "active", displayName: "导演模型候选" },
+    { ...card, id: "disabled", enabled: false },
+    { ...card, id: "duplicate" }, { ...card, id: "duplicate", enabled: false },
+  ] });
+  const model = container!.querySelector<HTMLSelectElement>('select[aria-label="视频导演模型"]')!;
+  expect(model.value).toBe("removed");
+  expect([...model.options].map((option) => option.value)).toEqual(["", "removed", "active"]);
+  expect(model.selectedOptions[0].disabled).toBe(true);
+  const profile = container!.querySelector<HTMLSelectElement>('select[aria-label="视频导演执行格式"]')!;
+  expect(profile.value).toBe("");
+  expect([...profile.options].map((option) => option.value)).toEqual(["", "kling_4_5"]);
+});
+
 describe("ModelsPanel · 来源三分（云端 API / 本机 Ollama / 本地模型）", () => {
   it("API 模型从服务商添加，Ollama 与 GGUF 从本地模型添加", () => {
     mount();

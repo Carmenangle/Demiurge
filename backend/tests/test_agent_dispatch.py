@@ -3,6 +3,7 @@ import inspect
 import json
 import random
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,183 @@ from app.services import agency_scene_comfy as asc  # 插画 comfy 编译域（2
 from app.services import agency_maintenance as am  # 维护簇新属主（2026-10-23 方案 B 再拆）
 from app.services import roleplay_agency as ra
 from app.services.agent_contracts import RunContext
+
+
+def test_story_director_decision_trace_is_read_only_and_does_not_change_agency(monkeypatch):
+    events = []
+    monkeypatch.setattr(aag.run_trace, "emit", lambda ctx, event, **data: events.append((event, data)))
+    state = SimpleNamespace(
+        叙事={
+            "甲·当前目标": SimpleNamespace(value="确认门后情况"),
+            "甲·所在": SimpleNamespace(value="院门"),
+            "甲·可行动": SimpleNamespace(value="可行动"),
+            "甲·冷却": SimpleNamespace(value="none"),
+        },
+        数值={},
+    )
+    ctx = {"_selected_persona_names": ["甲"], "scene": "conflict",
+           "tension": 0.7, "recovery": 0.0}
+    aag._emit_story_director_decision(
+        ctx, state=state, turn=4, text="[在场] 甲\n她站在院门前。", event_names=("甲",),
+        event_sources=("E1 来客",),
+    )
+    event, payload = events[-1]
+    assert event == "story_director.decision"
+    assert payload["status"] == "ok"
+    assert payload["turn"] == 4
+    assert payload["eligible_actors"] == ["甲"]
+    assert payload["incident_budget"] == 1
+    assert state.叙事["甲·当前目标"].value == "确认门后情况"
+
+
+def test_story_director_trace_does_not_treat_catalog_names_as_present(monkeypatch):
+    events = []
+    monkeypatch.setattr(aag.run_trace, "emit", lambda ctx, event, **data: events.append((event, data)))
+    state = SimpleNamespace(叙事={}, 数值={})
+    aag._emit_story_director_decision(
+        {}, state=state, turn=7, text="普通叙述，没有在场标记。",
+        event_names=("甲",), event_sources=("E1 来客",), events_enabled=True,
+    )
+    payload = events[-1][1]
+    assert payload["eligible_actors"] == []
+    assert payload["allow_unlisted_actors"] is True
+    assert payload["action_budget"] == payload["incident_budget"] == 1
+    assert payload["evidence"]["presence"] == "unknown"
+    assert payload["evidence"]["tension"] == "unknown"
+    assert payload["projection_source"] == ["character_state", "worldbook_snapshot.events"]
+
+
+@pytest.mark.parametrize(
+    ("present", "names"),
+    [
+        ("林澄和简宁", ("林澄", "简宁")),
+        ("林澄与简宁", ("林澄", "简宁")),
+        ("林澄（浅灰风衣）、简宁（手持灯）", ("林澄", "简宁")),
+        ("Mary Jane, Cindy", ("Mary Jane", "Cindy")),
+        ("和田与林澄", ("和田", "林澄")),
+    ],
+)
+def test_story_director在场证据按已登记姓名解析并保留姓名内部文本(
+    monkeypatch, present, names,
+):
+    events = []
+    monkeypatch.setattr(aag.run_trace, "emit", lambda ctx, event, **data: events.append((event, data)))
+    state = SimpleNamespace(
+        叙事={
+            "在场": SimpleNamespace(value=present),
+            **{f"{name}·可行动": SimpleNamespace(value="可行动") for name in names},
+        },
+        数值={},
+    )
+    aag._emit_story_director_decision(
+        {"card_names": list(names)}, state=state, turn=1,
+        text="正文", event_names=(), event_sources=(),
+    )
+    payload = events[-1][1]
+    assert set(payload["eligible_actors"]) == set(names)
+    assert payload["evidence"]["presence"] == "observed"
+
+
+def test_story_director_trace_events_disabled_has_zero_budget(monkeypatch):
+    events = []
+    monkeypatch.setattr(aag.run_trace, "emit", lambda ctx, event, **data: events.append((event, data)))
+    state = SimpleNamespace(
+        叙事={"甲·可行动": SimpleNamespace(value="可行动"), "甲·冷却": SimpleNamespace(value="none")},
+        数值={},
+    )
+    aag._emit_story_director_decision(
+        {}, state=state, turn=3, text="[在场] 甲", event_names=("甲",),
+        event_sources=("E1 来客",), events_enabled=False,
+    )
+    payload = events[-1][1]
+    assert payload["events_enabled"] is False
+    assert payload["incident_budget"] == 0
+    assert ("E1 来客", "events_disabled") in payload["blocked_incidents"]
+
+
+def test_story_director_trace_does_not_coerce_invalid_metrics(monkeypatch):
+    events = []
+    monkeypatch.setattr(aag.run_trace, "emit", lambda ctx, event, **data: events.append((event, data)))
+    aag._emit_story_director_decision(
+        {"tension": "nan", "recovery": object()},
+        state=SimpleNamespace(叙事={}, 数值={}), turn=2, text="正文",
+        event_names=(), event_sources=(),
+    )
+    payload = events[-1][1]
+    assert payload["evidence"]["tension"] == "unknown"
+    assert payload["evidence"]["recovery"] == "unknown"
+
+
+def test_story_director_observer_failure_does_not_raise(monkeypatch):
+    calls = []
+    def fail(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("trace down")
+    monkeypatch.setattr(aag.run_trace, "emit", fail)
+    aag._emit_story_director_decision(
+        {}, state=SimpleNamespace(叙事={}, 数值={}), turn=1, text="正文",
+        event_names=(), event_sources=(),
+    )
+    assert calls
+
+
+@pytest.mark.parametrize(("events_enabled", "recovery", "cooldown", "expected_event"), [
+    (True, None, "", True),
+    ("false", None, "", False),
+    (True, "0.9", "", False),
+    (True, None, "E10", False),
+])
+def test_story_director_filters_persisted_scene_and_normalizes_before_judging(
+    monkeypatch, tmp_path, events_enabled, recovery, cooldown, expected_event,
+):
+    from app.services import character_state, roleplay_agency, worldbook_store
+
+    base = str(tmp_path)
+    state = character_state.CharacterState(repo_id="repo-a", card_name="甲")
+    state.叙事["在场"] = character_state.NarrativeField("甲、乙")
+    state.叙事["乙·可行动"] = character_state.NarrativeField("不可行动")
+    state.叙事["甲·冷却键"] = character_state.NarrativeField("door")
+    if recovery is not None:
+        state.叙事["恢复度"] = character_state.NarrativeField(recovery)
+    if cooldown:
+        state.叙事["事件冷却"] = character_state.NarrativeField(cooldown)
+    character_state.save_state(base, state)
+    assert worldbook_store.save_repo_snapshot(base, "repo-a", {"entries": [
+        {"comment": "角色卡·丙"}, {"comment": "角色卡·丁"},
+        {"comment": "E1 远钟"}, {"comment": "E10 来客"},
+    ]})
+    replies = [
+        {"kind": "event", "who": "丁", "source": "E100", "intent": "冒充", "basis": "来客"},
+        {"kind": "event", "event": {"who": "丙", "source": "E10", "timing": "本轮"},
+         "intent": "进门", "difficulty": ["坏数据"], "basis": "来客"},
+        {"kind": "event", "who": "丁", "source": "E10 来客", "intent": "再进门", "basis": "来客"},
+        {"kind": "npc", "actor": "乙", "intent": "出门", "basis": "主意"},
+        {"kind": "npc", "actor": "甲", "intent": "关门", "cooldown_key": "door", "basis": "关门习惯"},
+        {"kind": "npc", "actor": "丁", "intent": "偷听", "basis": "动机"},
+        {"kind": "user_action", "intent": "已经得手", "basis": "对手有戒心"},
+    ]
+    calls = []
+
+    def propose(_base, _key, _model, _system, prompt, **_kwargs):
+        calls.append(prompt)
+        return json.dumps(replies, ensure_ascii=False)
+
+    monkeypatch.setattr(aag._llm, "chat", propose)
+    ctx = _ctx(output_dir=base, repo_id="repo-a", card_name="甲", character_dir=base,
+               events_enabled=events_enabled)
+    deps, _, affinity, _ = aag._agency_prelude(ctx, "用户宣告得手")
+    assert deps is not None
+    verdicts = roleplay_agency.consult_world(
+        deps, chat_base="", chat_key="", chat_model="m", core="角色目标", scene="院门", affinity=affinity,
+    )
+    assert len(calls) == 1
+    assert [row.kind for row in verdicts] == (["event"] if expected_event else []) + ["npc", "user_action"]
+    assert verdicts[-2].actor == "甲"
+    if expected_event:
+        assert (verdicts[0].actor, verdicts[0].source, verdicts[0].timing) == ("丙", "E10 来客", "本轮")
+        assert "E10 来客" in calls[0]
+    else:
+        assert "E10 来客" not in calls[0]
 
 
 @pytest.fixture(autouse=True)
@@ -772,6 +950,80 @@ def _route(text, *, images=None, ctx=None) -> str:
     return _dispatch(text, images=images, ctx=ctx)["route"]
 
 
+def test_无卡普通文本经真实SSE只请求一次正文模型(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.routers.ai_agent import router
+    from app.services import agent_runner
+
+    calls = []
+
+    def route_model(*args, **kwargs):
+        calls.append("supervisor")
+        raise RuntimeError("TRAE 4011")
+
+    def answer_model(*args, **kwargs):
+        calls.append("answer")
+        return "2"
+
+    monkeypatch.setattr(ag._llm, "chat", route_model)
+    monkeypatch.setattr(ag._llm, "chat_messages_stream", answer_model)
+    monkeypatch.setattr(ag.run_trace, "emit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_runner.generation_store, "persist_text", lambda *args, **kwargs: None)
+    app = FastAPI()
+    app.include_router(router, prefix="/api/ai")
+    response = TestClient(app).post("/api/ai/multi-agent", json={
+        "thread_id": "routing-sse-test", "message": "请只回复数字 2", "model": "trae-test",
+        "history": [],
+    })
+
+    frames = [line.removeprefix("data: ") for line in response.text.splitlines()
+              if line.startswith("data: ")]
+    assert response.status_code == 200
+    assert frames[-1] == "[DONE]"
+    events = [json.loads(frame) for frame in frames[:-1]]
+    assert not any(event["type"] == "error" for event in events)
+    assert any(event["type"] in {"delta", "replace"} and event["data"]["text"] == "2"
+               for event in events)
+    assert calls == ["answer"]
+
+
+@pytest.mark.parametrize(("text", "route", "ctx_values"), [
+    ("请画只猫", "generate", {}),
+    ("接着渲染上一次的场景", "video", {}),
+    ("请查资料", "tool_agent", {"has_mcp": True}),
+    ("继续", "inspire", {}),
+    ("画一下刚才选的场景", "answer", {"agent_cfg": {"tools": {"generate_image": False}}}),
+])
+def test_无卡文本保留专家语义路由和权限闸门(text, route, ctx_values):
+    calls = []
+
+    def decide(*args, **kwargs):
+        calls.append("supervisor")
+        return _decision(route)
+
+    assert _route(text, ctx=_ctx(chat_fn=decide, **ctx_values)) == route
+    assert calls == ["supervisor"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("请生成一张图：夜晚的路灯", "generate"),
+    ("请制作视频：云层缓慢移动", "video"),
+    ("请写一份使用文档，说明怎么打开模型设置", "plan"),
+    ("请修改项目文件 scripts/report.py，把标题改成日报", "plan"),
+])
+def test_无卡对话里的明确执行请求零分类调用(text, expected):
+    calls = []
+
+    def classifier(*args, **kwargs):
+        calls.append("classifier")
+        return _decision("answer")
+
+    assert _route(text, ctx=_ctx(chat_fn=classifier)) == expected
+    assert calls == []
+
+
 def test_编辑模式普通请求固定直达编辑Agent且不调用主管模型():
     def should_not_call(*_args, **_kwargs):
         raise AssertionError("编辑模式不应调用 Supervisor 模型")
@@ -926,7 +1178,7 @@ def test_编辑节点把当前输入和附件交给受限Agent(monkeypatch):
     assert captured["images"] == ["error.png"]
 
 
-def test_每个普通轮次都由主管模型判断并收到上下文与附件状态():
+def test_带图的语义路由收到上下文与附件状态():
     captured = {}
 
     def decide(*args, **kwargs):
@@ -952,7 +1204,7 @@ def test_主管追踪包含模型消息与最终路由(monkeypatch):
     monkeypatch.setattr(ag.run_trace, "emit",
                         lambda ctx, event, **data: events.append((event, data)))
 
-    assert _route("推进剧情", ctx=_ctx(
+    assert _route("推进剧情", ctx=_ctx(workspace_mode="generate",
         chat_fn=lambda *args, **kwargs: json.dumps({
             "route": "answer", "confidence": "high", "alternatives": [], "scene": "dialogue",
         }),
@@ -976,7 +1228,7 @@ def test_主管显式原生结构化Adapter成功时不调用旧文本模型():
     def legacy(*_args, **_kwargs):
         raise AssertionError("原生结构化成功后不应再花一次旧文本请求")
 
-    assert _route("普通问题", ctx=_ctx(
+    assert _route("普通问题", ctx=_ctx(workspace_mode="generate",
         structured_chat_fn=native, chat_fn=legacy,
     )) == "answer"
     assert calls == ["SupervisorDecision"]
@@ -1024,7 +1276,7 @@ def test_主管高置信分派不再被关键词规则覆盖(route, images):
     assert _route(
         "同一段自然语言可以有不同理解",
         images=images,
-        ctx=_ctx(chat_fn=lambda *args, **kwargs: _decision(route)),
+        ctx=_ctx(workspace_mode="generate", chat_fn=lambda *args, **kwargs: _decision(route)),
     ) == route
 
 
@@ -1181,7 +1433,8 @@ def test_主管模型不复用联网搜索代理():
         captured.update(kwargs)
         return _decision("answer")
 
-    assert _route("普通问题", ctx=_ctx(chat_fn=decide, proxy="http://127.0.0.1:7897")) == "answer"
+    assert _route("普通问题", ctx=_ctx(workspace_mode="generate", chat_fn=decide,
+                                 proxy="http://127.0.0.1:7897")) == "answer"
     assert "proxy" not in captured
 
 
@@ -1192,7 +1445,8 @@ def test_主管模型使用当前对话模型代理():
         captured.update(kwargs)
         return _decision("answer")
 
-    assert _route("普通问题", ctx=_ctx(chat_fn=decide, chat_proxy="http://chat-proxy")) == "answer"
+    assert _route("普通问题", ctx=_ctx(workspace_mode="generate", chat_fn=decide,
+                                 chat_proxy="http://chat-proxy")) == "answer"
     assert captured["proxy"] == "http://chat-proxy"
 
 
@@ -4961,6 +5215,29 @@ def test_answer_node_聊天模式注入角色人设(monkeypatch):
     assert "【角色】甲：沉默的剑客" in seen["messages"][0]["content"]
 
 
+def test_answer_node_私聊流式读取同线程已发布互动(monkeypatch, tmp_path):
+    from app.services import chat_snapshot
+
+    monkeypatch.setattr(chat_snapshot, "_path", lambda thread: tmp_path / f"{thread}.json")
+    thread = "work__chat__甲"
+    chat_snapshot.upsert(thread, chat_snapshot.assistant_message(
+        "m", "下次在北门见。", route="chat", speaker="甲",
+    ), dialogue={"recipient": "用户", "relation_delta": 3, "memory_candidate": "北门见"})
+    seen = []
+
+    def fake_stream(_base, _key, _model, messages, **_kw):
+        seen.append(messages[0]["content"])
+        return "记得。"
+
+    monkeypatch.setattr(ag._llm, "chat_messages_stream", fake_stream)
+    ctx = _ctx(repo_id="work", thread_id=thread, interaction_mode="chat",
+               card_name="甲", card_names=["甲"], chat_members=["甲"])
+    out = ag.answer_node({"user_text": "地点还记得吗？", "images": [], "_ctx": ctx})
+    assert out["result_text"] == "记得。"
+    assert len(seen) == 1
+    assert "【本线程互动记录】" in seen[0] and "北门见" in seen[0]
+
+
 def test_answer_node_聊天模式还原预设破甲标记(monkeypatch, tmp_path):
     """聊天室防拦截：预设要求的 @()@ 拆字标记必须在 1:1 回复里还原后再落盘/展示。"""
     from app.services import preset_store
@@ -5152,6 +5429,23 @@ def test_answer_node_首字未到也能立即停止(monkeypatch):
     out = ag.answer_node({"user_text": "你好", "images": [], "_ctx": ctx})
     assert out.get("_interrupted") is True
     assert seen["should_abort"] is not None
+
+
+def test_流式重试逐次推入气泡trace(monkeypatch):
+    """2026-12-07：流式逐次重试此前完全不可见（只留最终异常）。
+    锁：`_chat_with_optional_stream` 必须把 `on_retry` 接到流式层并推一条 trace。"""
+    traces: list[dict] = []
+    ctx = _ctx(stream_output=True, stream_sink=traces.append)
+
+    def fake_stream(base, key, model, messages, on_delta, *, temperature, **kw):
+        kw["on_retry"](1, RuntimeError("Error code: 503 - upstream"))
+        return "正文"
+
+    monkeypatch.setattr(ag._llm, "chat_messages_stream", fake_stream)
+    out = ag._chat_with_optional_stream(
+        ctx, [{"role": "user", "content": "hi"}], temperature=0.7)
+    assert out == "正文"
+    assert any("🔄 第 1 次重试" in str(item.get("trace") or "") for item in traces)
 
 
 # ── ② 纪要引用透出（2026-09-18）：召回引用行进 trace 列表 + 流式通道 ─────────
@@ -5353,6 +5647,28 @@ def test_判据命中时带只读合同且必带超时(monkeypatch):
     assert "在场角色：清夏" in captured["user"]
     data = trace[-1][1]
     assert data["status"] == "ok" and data["subjects"] == ["清夏"]
+
+
+def test_判据采集支持状态栏在场字符串并完整保留角色名(monkeypatch):
+    from app.services import illustration_prompt_store
+
+    monkeypatch.setattr(illustration_prompt_store, "effective_climax_anchor_rubric", _rubric_on())
+    captured: dict = {}
+
+    def fake_chat(base, key, model, system, user, **kw):
+        captured.update(system=system, user=user)
+        return _ANCHOR_OK_RAW
+
+    monkeypatch.setattr(aag._llm, "chat", fake_chat)
+    _trace_capture(monkeypatch)
+
+    anchor, detail = aag._illustration_anchor_intent(
+        _ctx(), _ANCHOR_CLEAN, {"present": "清夏（浅灰风衣）、白芍（手持灯）"},
+    )
+    assert anchor == "浑身无力的清夏靠在公告栏上。"
+    assert detail["subjects"] == ["清夏"]
+    assert "在场角色：清夏、白芍" in captured["user"]
+    assert "在场角色：清 夏" not in captured["user"]
 
 
 # ── 第 57 刀 · 多批生图：判据采集时同步落「去重 + 取前 N」列表 ──────────────────

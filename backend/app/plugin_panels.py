@@ -67,6 +67,10 @@ WIDGETS: dict[str, tuple[str, ...]] = {
     "list": ("groups", "from"),
     "cards": ("items", "from"),
     "actions": ("items",),
+    # 下拉选择（2026-12-06 用户要求「连接代理的下拉式选项」）。
+    # 形态：`{type:"select", id, label, options:[{value,label}], value, action}`
+    # 选中后前端调 `action`（必须在 ACTIONS 白名单里），把 value 交给核心。
+    "select": ("id", "label", "options", "value", "value_from", "action", "hint"),
     "code": ("text", "text_from"),
     "hint": ("text",),
     "divider": (),
@@ -85,6 +89,9 @@ ACTIONS = (
     "gateway.refresh_models",  # 从上游拉全量模型目录
     "gateway.probe_models",    # **真实探测**每个模型现在能不能用（2026-12-01）
     "gateway.toggle_model",    # 开/关某个模型（需要 item id）
+    # 设置上游代理模式（2026-12-06 用户要求「连接代理的下拉式选项」）。
+    # 值域 direct / system / proxy；由插件写进自己的 proxy.json。
+    "gateway.set_proxy",
     "gateway.login",      # 发起渠道登录（由插件进程实现）
     "channel.login",      # 按条目 id 登录某个渠道（行内按钮用）
     "channel.paste",      # 粘贴凭据登录（打开粘贴框）
@@ -135,6 +142,7 @@ ACTION_LABELS = {
     "gateway.refresh_models": "刷新模型目录",
     "gateway.probe_models": "探测可用性",
     "gateway.toggle_model": "启用/停用",
+    "gateway.set_proxy": "代理模式",
     "gateway.login": "登录",
     "channel.login": "登录",
     "channel.paste": "粘贴凭据",
@@ -465,7 +473,7 @@ def bind_value(value: Any) -> str:
         return str(value)[:200]
 
 
-def fetch_sources(sources: dict[str, DataSource]) -> dict[str, Any]:
+def fetch_sources(sources: dict[str, DataSource], *, plugin_id: str = "") -> dict[str, Any]:
     """**核心代取**各数据源（一次只读它们的 JSON）。
 
     失败一律降级成 `None`（面板里显示 `—`），并把原因收集到 `errors` ——
@@ -475,6 +483,8 @@ def fetch_sources(sources: dict[str, DataSource]) -> dict[str, Any]:
     代理口径与其它本机探测一致：回环地址不读系统代理。
     """
     import requests
+    from app import plugin_gateway_keys
+    from urllib.parse import urlsplit
 
     out: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -488,6 +498,8 @@ def fetch_sources(sources: dict[str, DataSource]) -> dict[str, Any]:
             str(key): str(value) for key, value in (spec.get("headers") or {}).items()
         }
         try:
+            if plugin_id == "freepool" and urlsplit(url).path == "/admin/panel-data":
+                extra.update(plugin_gateway_keys.admin_headers(url))
             response = session.get(url, headers=extra,
                                    timeout=DATA_TIMEOUT, allow_redirects=False)
             if response.status_code >= 400:
@@ -531,6 +543,14 @@ def resolve_widget(widget: dict[str, Any], sources: dict[str, Any]) -> dict[str,
                     row["hint"] = row.get("hint") or "暂无数据"
             items.append(row)
         resolved["items"] = items
+    elif kind == "select":
+        # 下拉当前值绑定真实数据源（2026-12-06）：`pool.proxy.mode`
+        # 保存后刷新面板能显示实际模式，而不是永远显示写死的默认值。
+        bind = str(resolved.pop("value_from", "") or "")
+        if bind:
+            value, _ = lookup(bind)
+            if value is not None:
+                resolved["value"] = bind_value(value)
     elif kind in ("list", "cards"):
         bind = str(resolved.pop("from", "") or "")
         if bind:

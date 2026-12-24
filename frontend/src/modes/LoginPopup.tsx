@@ -37,10 +37,11 @@ type Props = {
   submitting?: boolean;
   /** 打码手机号（`138****1234`），只用于"已发送至 …"的提示。 */
   maskedPhone?: string;
+  externalOnTap?: boolean;
 };
 
 export function LoginPopup({
-  url, state, message, onClose, onCopy, onSubmitStep, submitting, maskedPhone,
+  url, state, message, onClose, onCopy, onSubmitStep, submitting, maskedPhone, externalOnTap,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [input, setInput] = useState("");
@@ -54,7 +55,7 @@ export function LoginPopup({
 
   return (
     /* 固定在右下角：不遮挡 Demiurge 主界面，用户还能看到后面在干什么。 */
-    <div style={{
+    <div className="plugin-login-popup" style={{
       position: "fixed", right: 24, bottom: 24, width: 420, zIndex: 9000,
       background: "rgba(22, 22, 30, 0.96)",
       border: `1px solid ${success ? "rgba(63,191,127,0.55)" : failed ? "rgba(224,90,90,0.55)" : "rgba(255,255,255,0.16)"}`,
@@ -159,8 +160,13 @@ export function LoginPopup({
       {!success && !failed && !needsInput ? (
         <>
           <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "0 0 8px", lineHeight: 1.6 }}>
-            已经尝试打开浏览器。如果没弹出窗口，请复制下面的地址手动打开：
+            {externalOnTap ? "用系统浏览器完成授权，再返回本页。" : "已经尝试打开浏览器。如果没弹出窗口，请复制下面的地址手动打开："}
           </p>
+          {externalOnTap && /^https:\/\//i.test(url) && (
+            <a className="btn primary" href={`/open-pool-login?url=${encodeURIComponent(url)}`}>
+              打开系统浏览器
+            </a>
+          )}
           <div style={{
             display: "flex", gap: 8, alignItems: "flex-start",
           }}>

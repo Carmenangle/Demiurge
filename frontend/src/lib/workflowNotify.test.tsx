@@ -185,7 +185,7 @@ describe("编排写完直接提交", () => {
     // 用 setTimeout(0) 让图先进 state 再提交
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
 
-    expect(runWorkflowNow).toHaveBeenCalledWith("card-1");
+    expect(runWorkflowNow).toHaveBeenCalledWith("card-1", expect.any(String));
   });
 
   it("★ 有 op 失败 ⇒ 不自动提交（别用错参数出图）", async () => {

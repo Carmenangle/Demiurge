@@ -736,6 +736,13 @@ def _spec_for(
     )
     # T171（2026-11-24）：取材窗口进数据层 —— 图片与视频节拍同源同界。
     spec["frame_scope"] = shot_plan.frame_scope_for_item(item)
+    selected_beat = shot_plan.image_beat(item) or {}
+    mid_reference = item.image_source is not None and item.image_time_s > 0
+    viewpoint_value = str(base_spec.get("viewpoint") or "")
+    if item.initial_frame or item.image_source is not None:
+        viewpoint_value = "first_person" if selected_beat.get("viewpoint") == "pov" else "third_person"
+        spec["viewpoint"] = viewpoint_value
+        spec["initial_frame"] = not mid_reference
     if environment_frame:
         # T174-3（2026-11-25）：本刀**只放宽判定**——`_PERSON_SIGNAL_RE` 里混进的作品专名
         # 已移除，纯环境锚点不再被群演/吉祥物名误判成「有人物」。
@@ -770,6 +777,10 @@ def _spec_for(
             str(item).strip() for item in (anchor.get("image_facts") or [])
             if str(item).strip()
         ]
+        if mid_reference:
+            spec["composition"] = selected_beat.get("framing") or spec.get("composition")
+            if selected_beat.get("camera_position"):
+                spec["camera_position"] = selected_beat["camera_position"]
         return spec
     if subjects:
         # 锚点点名谁，本镜主体就是谁：未进配置的角色（红发的女人/孩子们/蛮啾）保留原名，
@@ -801,7 +812,8 @@ def _spec_for(
     # 不能出现在任何主体列表里（2026-11-10 用户实锤：「主人公的肩入画」）。
     # 第 115 刀改走与生产同口径的**别名剔除**——判据把叙事者写成「叙事者/镜头角色」
     # 时，旧的按名精确剔除剔不掉 ⇒ 叙事者全出镜。第三人称/未指明 ⇒ 原样保留。
-    viewpoint_value = str(base_spec.get("viewpoint") or "")
+        if item.image_time_s > 0:
+            spec["reference_frame_only"] = True
     if viewpoint_value == "first_person":
         narrator = str(base_spec.get("narrator") or "").strip()
         for key in ("actors", "subjects", "frame_subjects"):
@@ -1122,6 +1134,10 @@ def simulate(
     anchors = shot_plan.prepare_storyboard_anchors(
         anchors, text, main_actors, max_shot_seconds=shot_plan.MAIN_SHOT_MAX_SECONDS,
     )
+    anchors = [shot_plan.resolve_storyboard_viewpoint(
+        anchor, text, narrator=str(base_spec.get("narrator") or ""),
+        preference=str(base_spec.get("viewpoint") or ""),
+    ) for anchor in anchors]
     plan = shot_plan.build_shot_plan(
         anchors, text, sequence_id="sim", total_s=total_s, caps_duration=caps_duration,
         main_actors=main_actors, present=present,
@@ -1180,6 +1196,17 @@ def simulate(
                 **(plan.wardrobe_by_actor or {}),
             },
         )
+        if anchor.get("image_timing") == "at":
+            if item.image_time_s > 0:
+                spec["reference_frame_only"] = True
+            else:
+                anchor = {**anchor, "image_timing": "first"}
+                spec.pop("image_facts", None)
+                spec.pop("pose_facts", None)
+        if shot_plan.apply_storyboard_reference_frame(
+            spec, anchor, fallback_evidence=(item.image_source or item.start_anchor) if item.image_source is not None else "",
+        ):
+            image_narrative = str(spec["narrative"])
         prompt_warnings: list[str] = []
         # T171：窗口自检——图片秒数必须落在自己那一拍内（与视频节拍同源同界）。
         prompt_warnings.extend(

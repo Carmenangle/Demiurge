@@ -84,10 +84,11 @@ const nodeTypes = canvasNodeTypes;
 
 // ===== ReactFlow 画布 =====
 export function CanvasStageFlow({
-  repo, settings, messages, streamingId, onGenerated, onFinalizeWorkflow, onSelectActivePreset, onDraftSubmit, displayRegex, onDeleteMessage, onInsertInspiration,
+  repo, settings, workflowExecutionUrl, messages, streamingId, onGenerated, onFinalizeWorkflow, onSelectActivePreset, onDraftSubmit, displayRegex, onDeleteMessage, onInsertInspiration,
 }: {
   repo?: Repo;
   settings: ReturnType<typeof useSettings>["settings"];
+  workflowExecutionUrl?: string;
   /** 当前作品对话消息（画布只投影对话里的实际产出，历史生成不进画布） */
   messages: ChatMessage[];
   /** 当前正在流式生成的 assistant 消息 id（画布「生成中」占位节点据此投影，跟随对话流生命周期） */
@@ -622,14 +623,12 @@ export function CanvasStageFlow({
   const wfRunsRef = useRef(wfRuns);
   wfRunsRef.current = wfRuns;
 
-  // onGenerated 由上层每次渲染新建（ChatView 传的是内联箭头）——用 ref 持有稳定引用，
-  // 避免 runWorkflowTask 因回调身份变化被频繁重建（重建会连带触发投影 useEffect 重跑）。
   const onGeneratedRef = useRef(onGenerated);
   onGeneratedRef.current = onGenerated;
-  // onFinalizeWorkflow 同样由上层经 useChatSession 暴露，身份可能每次渲染变化——ref 持有，
-  // 避免进 runWorkflowTask 依赖导致重建（R6 同款处置）。
   const onFinalizeWorkflowRef = useRef(onFinalizeWorkflow);
   onFinalizeWorkflowRef.current = onFinalizeWorkflow;
+  const executionUrlRef = useRef("");
+  executionUrlRef.current = workflowExecutionUrl ?? settings.comfyuiUrl;
 
   // 运转执行（提交 → 订阅进度 → 交给 runtime 守望 → 终态翻成事件）：
   // runId 关联画布占位节点与对话框进度条；capturedOverride 供编辑器弹窗同拍抓取结果直传。
@@ -637,15 +636,14 @@ export function CanvasStageFlow({
   // 2026-09-15 C4-A 第 3 步 + **P10**：pending 生命周期与轮询归 runtime 独占之后，**编排链本身**
   // 也收归单一属主 `lib/runCanvasWorkflow.ts` —— 本组件与 `WorkflowToolModal` 原先各持一份
   // 逐句重复的副本（两个属主：一处改了另一处不跟）。现在本组件只剩两件事：**给 input + 提供 sink**。
-  // 归档仍走对话同一条 finalize 链（`onFinalizeWorkflow`），于是「入库失败」这一格不复存在：
-  // 归档未持久化时 runtime 会**保留 pending 自动重试**。
+  // 投影可复用旧卡片回调，点击时读最新机台 ref；入库失败仍由 runtime 保留 pending 重试。
   //
   // ⚠ 下面四个开关是**两条路径的刻意差异**（源码锁 `runCanvasWorkflow.contract.test.ts` 钉住），
   //   与弹窗那侧取值相反。「对齐」任意一个都是行为回归。
   const runWorkflowTask = useCallback((nn: CanvasNode, runId: string, capturedOverride?: unknown) => {
     runCanvasWorkflow({
       captured: capturedOverride ?? nn.wfCaptured,
-      comfyuiUrl: settings.comfyuiUrl,
+      comfyuiUrl: executionUrlRef.current,
       templateName: nn.templateName,
       wfDraft: nn.wfDraft,
       threadId,
@@ -1176,7 +1174,7 @@ export function CanvasStageFlow({
     onNodesChange(changes);
   }, [onNodesChange]);
 
-  const detail = detailNode ? nodeDetail(detailNode, byGroup) : null;
+  const detail = detailNode ? nodeDetail(detailNode, byGroup, settings.outputDir) : null;
   const openSend = (title: string, payload: SendPayload) => setSendTarget({ title, payload });
 
   // ===== 右键功能栏（右键卡片=编辑介绍/删除；框选多个=建组/一起删除） =====
@@ -2114,6 +2112,7 @@ export function CanvasStageFlow({
           autoConfirm={toolModalNode.autoConfirm}
           repoId={repoId}
           settings={settings}
+          workflowExecutionUrl={workflowExecutionUrl}
           onClose={() => setToolModalNode(null)}
           onGenerated={onGenerated}
           onFinalizeWorkflow={onFinalizeWorkflow}

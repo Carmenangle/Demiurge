@@ -623,7 +623,7 @@ describe("useSessionPersist 源码形态锁", () => {
     const view = readSrc(VIEW_TS);
     expect(count(view, "useSessionPersist({")).toBe(1);
     expect(view).toMatch(
-      /useSessionPersist\(\{\s*\n\s*threadId, chatKey, repo, settings, messages, setMessages, loadedRef, messagesRef,\s*\n\s*activeThreadRef, agentBusyRef, bgRunningRef, snapTimer, scenarioSnapshotTurnRef,\s*\n\s*streamingId, regeneratingIds,\s*\n\s*\}\);/,
+      /useSessionPersist\(\{\s*\n\s*threadId, chatKey, repo, settings, messages, setMessages, loadedRef, messagesRef,\s*\n\s*activeThreadRef, agentBusyRef, bgRunningRef, snapTimer, scenarioSnapshotTurnRef,\s*\n\s*streamingId, regeneratingIds, rewindingThreadRef,\s*\n\s*\}\);/,
     );
     const iPlan = view.indexOf("usePlanTaskFeed({");
     const iCall = view.indexOf("useSessionPersist({");

@@ -2,10 +2,120 @@
 from __future__ import annotations
 
 import pathlib
+import json
 
 from app.services import scene_illustration as si
 
 TH = [-30.0, 20.0, 55.0, 90.0, 100.0]
+
+
+def test_storyboard_example_is_valid_and_shows_start_facts_and_endpoint():
+    system = si.anchor_intent_system("选择画面", storyboard=True)
+    _, example = next(
+        (line, json.loads(line)) for line in system.splitlines() if line.startswith('{"anchors":')
+    )
+    assert isinstance(example["anchors"][0]["image_facts"], list)
+    assert "clip_end" in example["anchors"][0]
+    parsed = si.parse_anchor_intents(json.dumps({"anchors": [{
+        "anchor": "她站在门边", "image_timing": "first", "clip_end": "她把门合上",
+        "image_facts": ["a wooden door"],
+    }]}))[0]
+    assert parsed["image_timing"] == "first"
+    assert parsed["clip_end"] == "她把门合上"
+
+
+def test_storyboard_gap_repair_requires_the_ending_to_be_in_the_last_beat():
+    opening, ending = "她走到岸边。", "渡船离开岸边。"
+    clip = {"anchor": opening, "clip_end": ending,
+            "video_beats": [{"source": opening, "video_action": opening}]}
+    assert si.storyboard_gap_clips(opening + ending, [clip]) == []
+    clip["video_beats"].append({"source": ending, "video_action": ending})
+    assert si.storyboard_gap_clips(opening + ending, [clip]) == [clip]
+
+
+def test_presentation_keeps_following_clips_within_the_same_paragraph():
+    sources = ["她跳过桥头。", "他向众人问话。", "众人朝上行礼。"]
+    clips = [{"anchor": line, "clip_end": line, "paragraphs": [0],
+              "video_beats": [{"source": line, "video_action": line, "focus": ""}]} for line in sources]
+    assert si.ordered_presentation_clips("".join(sources), [clips[2], *clips]) == clips
+
+
+def test_storyboard_repair_reports_missing_cause_even_when_end_is_covered():
+    start = "保罗举起钩子。"
+    cause = "沙虫把敞开的甲环转向上方以避开沙子。"
+    end = "保罗在虫背上站直。"
+    clip = {
+        "anchor": start, "clip_end": end, "image_timing": "first",
+        "image_facts": ["Paul standing on the sandworm", "two hooks"],
+        "result_facts": ["Paul standing on the sandworm."],
+        "video_beats": [{"source": start, "video_action": "保罗举钩"},
+                        {"source": end, "video_action": "保罗站直"}],
+    }
+    issues = si.storyboard_clip_issues(start + cause + end, [clip])
+    assert any(cause in issue for issue in issues)
+    assert any("Paul standing on the sandworm" in issue for issue in issues)
+    repaired = {**clip, "image_facts": ["two hooks"], "video_beats": [
+        clip["video_beats"][0], {"source": cause, "video_action": "沙虫把甲环转向上方"}, clip["video_beats"][1],
+    ]}
+    assert si.storyboard_clip_issues(start + cause + end, [repaired]) == []
+    partial = {**repaired, "video_beats": [
+        clip["video_beats"][0], {"source": "沙虫把敞开的甲环转向上方", "video_action": "沙虫缓慢翻转"},
+        clip["video_beats"][1],
+    ]}
+    assert any("以避开沙子" in issue for issue in si.storyboard_clip_issues(start + cause + end, [partial]))
+
+
+def test_storyboard_handoff_review_accepts_grounded_patch_without_retiming_clip():
+    start, end = "她举起杯子。", "杯子掉在地上，碎成两片。"
+    text = start + end
+    clip = {
+        "anchor": start, "clip_end": end, "image_timing": "first", "paragraphs": [0],
+        "image_facts": ["broken cup pieces on the floor"], "result_facts": ["cup broken in two"],
+        "video_beats": [{"source": text, "duration_s": 4, "video_action": "她举杯后脱手"}],
+    }
+    review = si.storyboard_handoff_inputs(text, [clip])
+    assert review[0]["text"] == text
+    patch = {"clips": [{"index": 0, "image_facts": ["an intact cup in her hand"], "beats": [{
+        "index": 0, "source": text, "video_action": "她举起杯子，杯子脱手落地碎成两片",
+        "framing": "中近景，杯子和落地点同框", "sound_cue": "碎裂声",
+    }]}]}
+    revised, count = si.apply_storyboard_handoff_review(json.dumps(patch), [clip], review)
+    assert count == 1
+    assert revised[0]["image_facts"] == ["an intact cup in her hand"]
+    assert revised[0]["video_beats"][0]["duration_s"] == 4
+    assert revised[0]["video_beats"][0]["video_action"].endswith("碎成两片")
+    patch["clips"][0]["beats"][0]["source"] = "楼下的人进门。"
+    patch["clips"][0]["image_facts"] = ["a steel key at a lock"]
+    revised, _ = si.apply_storyboard_handoff_review(json.dumps(patch), [clip], review)
+    assert revised[0]["video_beats"] == clip["video_beats"]
+    assert revised[0]["image_facts"] == clip["image_facts"]
+
+
+def test_storyboard_handoff_keeps_early_action_and_can_recover_missed_end():
+    opening, closing, result = "她抬手。", "门板碰到盆沿。", "她停住，门留了一指宽的缝。"
+    clip = {"anchor": opening, "clip_end": closing, "image_timing": "first", "result_facts": [],
+            "video_beats": [{"source": opening, "duration_s": 2, "video_action": "她抬手"},
+                            {"source": closing, "duration_s": 3, "video_action": "门板撞到盆沿"}]}
+    inputs = si.storyboard_handoff_inputs(opening + closing + result, [clip])
+    raw = json.dumps({"clips": [{"index": 0, "beats": [
+        {"index": 0, "source": opening, "video_action": "她的手静止", "framing": "中景"},
+        {"index": 1, "source": closing + result, "video_action": "门板撞到盆沿停住，留下一指宽的缝"},
+    ]}]})
+    revised, count = si.apply_storyboard_handoff_review(raw, [clip], inputs)
+    assert count == 1
+    assert revised[0]["clip_end"].endswith(result)
+    assert revised[0]["video_beats"][0]["video_action"] == "她抬手"
+    assert revised[0]["video_beats"][0]["framing"] == "中景"
+    assert [beat["duration_s"] for beat in revised[0]["video_beats"]] == [2, 3]
+
+
+def test_storyboard_opening_filters_same_result_across_small_wording_changes():
+    clean, conflicts = si.storyboard_opening_facts(
+        ["door panel pressing against the basin rim", "a copper basin on the floor", "steam rising"],
+        ["the door panel remains pressed against basin rim", "steam continues rising"],
+    )
+    assert clean == ["a copper basin on the floor", "steam rising"]
+    assert conflicts == ["door panel pressing against the basin rim"]
 
 
 def test_显式优先级最高():

@@ -35,7 +35,7 @@ PATH_LIKE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[/\\])")
 # 「生图」命中 → 讨论型请求被断言必须有 submit/collect 步骤 → 计划编译死路。
 # 判定前先剥这类复合词（单一属主在此，plan_compiler.is_delegation_intent 复用）。
 _PROMPT_COMPOUND_RE = re.compile(
-    r"(?:生图|出图|绘图|画图|生成图)(?:提示词|词|思路|参考|方向|要点|句式|模板)")
+    r"(?:生图|出图|绘图|画图|生成图|重绘)(?:提示词|词|思路|参考|方向|要点|句式|模板)")
 
 
 def strip_prompt_compounds(text: str) -> str:
@@ -58,16 +58,22 @@ def path_like_params(params: dict[str, Any] | None) -> list[str]:
     return [value for _key, value in path_like_param_items(params)]
 
 
-def _requires_generation(intent: str) -> bool:
+def requires_generation(intent: str) -> bool:
     """意图文本是否要求出图/提交（复合词剥离后判定，防「生图提示词」误命中）。"""
     return bool(re.search(r"出图|生图|生成图|生成图片|生成视频|提交",
-                          strip_prompt_compounds(intent)))
+                          strip_prompt_compounds(intent))) or requires_repaint(intent)
+
+
+def requires_repaint(intent: str) -> bool:
+    source = strip_prompt_compounds(intent)
+    return bool(re.search(r"批量重绘|逐张重绘|把[^。\n]{0,28}重绘|重绘(?:这|那|每|全部|所有)", source)
+                and not re.search(r"怎么|如何|为什么|[？?]", source))
 
 
 def validate(plan: GenerationPlan, *,
              capabilities: Sequence[dict | Capability],
              configured_models: set[str] | frozenset[str] = frozenset(),
-             allowed_prefix: str = "") -> list[str]:
+             allowed_prefix: str = "", approved_numbered_repaint: bool = False) -> list[str]:
     """返回逐条中文错误；空列表=合法计划。capabilities 接受 manifest dict 或 Capability。"""
     from app.services.capability_registry import Capability
 
@@ -90,7 +96,7 @@ def validate(plan: GenerationPlan, *,
         errors.append("计划没有任何步骤（steps 为空）。")
     elif not any("submit" in str(st.operation) or "collect" in str(st.operation)
                  for st in plan.steps):
-        if _requires_generation(plan.intent):
+        if requires_generation(plan.intent):
             errors.append("意图要求出图/提交，但计划没有任何 submit/collect 步骤——"
                           "请按意图重新编排（这是意图与计划不一致，不是信息缺失）。")
 
@@ -141,7 +147,7 @@ def validate(plan: GenerationPlan, *,
     # ── 路径域：写类（durable/expensive）步骤的路径必须落在作品域内；
     # readonly 的读取路径豁免（越域读取在审批卡明示并由 capability_sandbox 租约授权）──
     if allowed_prefix:
-        errors.extend(_check_paths(plan, allowed_prefix, by_op))
+        errors.extend(_check_paths(plan, allowed_prefix, by_op, approved_numbered_repaint))
     return errors
 
 
@@ -269,13 +275,16 @@ def _check_cycles(plan: GenerationPlan) -> list[str]:
 
 
 def _check_paths(plan: GenerationPlan, allowed_prefix: str,
-                 by_op: dict[str, dict]) -> list[str]:
+                 by_op: dict[str, dict], approved_numbered_repaint: bool = False) -> list[str]:
     errors: list[str] = []
     prefix = PureWindowsPath(allowed_prefix)
     for step in plan.steps:
         if str((by_op.get(step.operation) or {}).get("side_effect_level")) == "readonly":
             continue
         for key, value in path_like_param_items(step.params):
+            if (approved_numbered_repaint and step.operation == "workflow.submit_batch"
+                    and key in ("source_dir", "prompt_path")):
+                continue
             try:
                 candidate = PureWindowsPath(value)
                 candidate.relative_to(prefix)

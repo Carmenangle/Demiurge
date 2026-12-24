@@ -16,6 +16,8 @@
  */
 import type { PluginProvider } from "../types";
 import type { ChatModel } from "../stores/settings";
+import { useEffect, useMemo, useState } from "react";
+import { listPluginProviders, probePluginProviderChannels } from "../api/plugins";
 
 export type ProviderCardInput = Pick<
   PluginProvider,
@@ -90,4 +92,55 @@ export function isProviderAlreadyAdded(existing: { baseUrl?: string }[], baseUrl
   const wanted = (baseUrl || "").trim().replace(/\/+$/, "").toLowerCase();
   if (!wanted) return false;
   return existing.some((card) => (card.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase() === wanted);
+}
+
+type ChannelLabels = { name: string; models: string[]; model_labels?: string[] };
+const endpoint = (url: string) => url.trim().replace(/\/+$/, "").toLowerCase();
+
+/** Labels are presentation only; never store them into the request model or override a custom label. */
+export function fillPluginModelLabels(card: ChatModel, channels: ChannelLabels[]): ChatModel {
+  const directory = new Map<string, { label?: string; channel: string }>();
+  for (const group of channels) {
+    group.models.forEach((id, index) => {
+      const label = group.model_labels?.[index]?.trim();
+      const previous = directory.get(id);
+      if (!previous || (!previous.label && label && label !== id)) {
+        directory.set(id, { label: label && label !== id ? label : undefined, channel: group.name });
+      }
+    });
+  }
+  const entries = card.models?.length ? card.models : card.modelName ? [{ id: card.modelName }] : [];
+  if (!entries.some(({ id }) => directory.has(id))) return card;
+  return { ...card, models: entries.map((entry) => {
+    const match = directory.get(entry.id);
+    if (!match) return entry;
+    return { ...entry, label: entry.label?.trim() && entry.label !== entry.id ? entry.label : match.label ?? entry.label,
+      channel: entry.channel || match.channel };
+  }) };
+}
+
+/** The settings discovery button is optional; the chat picker reads registered gateway metadata itself. */
+export function usePluginModelLabels(cards: ChatModel[]): ChatModel[] {
+  const endpointKey = Array.from(new Set(cards.filter((card) => card.baseUrl
+    && (card.models?.length ? card.models.some((entry) => !entry.label?.trim() || entry.label === entry.id) : card.modelName))
+    .map((card) => endpoint(card.baseUrl)))).sort().join("\n");
+  const [byEndpoint, setByEndpoint] = useState<Record<string, ChannelLabels[]>>({});
+  useEffect(() => {
+    let alive = true;
+    if (!endpointKey) return;
+    const requested = new Set(endpointKey.split("\n"));
+    void listPluginProviders().then(async (providers) => {
+      const rows = await Promise.all(providers.filter((provider) => provider.channels_url
+        && requested.has(endpoint(provider.base_url))).map(async (provider) => {
+        const result = await probePluginProviderChannels(provider.id).catch(() => null);
+        return [endpoint(provider.base_url), result?.ok ? result.channels : []] as const;
+      }));
+      if (alive) setByEndpoint(Object.fromEntries(rows));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [endpointKey]);
+  return useMemo(() => cards.map((card) => {
+    const channels = byEndpoint[endpoint(card.baseUrl || "")];
+    return channels?.length ? fillPluginModelLabels(card, channels) : card;
+  }), [cards, byEndpoint]);
 }

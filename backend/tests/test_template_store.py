@@ -606,3 +606,38 @@ def test_video_template_caps_missing_or_broken_record_is_all_zero():
     caps = template_store.video_template_caps(
         {"exposed": [{"node_id": "1", "binding": "video_duration", "default": "ten"}, None]})
     assert caps["duration"] == 0
+
+
+# ── 模型面输出瘦身（2026-12-07：3.3 MB 模板清单打爆 100k token 上下文）────────
+
+def test_模型面模板清单与暴露字段不携带工作流体(tmp_path, monkeypatch):
+    """`workflow.list_templates` / `read_exposed_fields` 只回编排需要的轻字段。
+
+    实测：14 条模板的完整记录（含 workflow_data/api_workflow）共 3.3 MB，
+    上游 hy4flash-free 直接 400 `11115 prompt is too long`，两个号随后冷却，
+    整轮 fabric 必败。工作流体是执行层真源，不应进模型上下文。
+    """
+    monkeypatch.setattr(template_store, "TEMPLATES_DIR", tmp_path)
+    big_nodes = [
+        {"id": index, "type": "NoOp", "widgets_values": ["填充" * 200]}
+        for index in range(2000)
+    ]
+    saved = template_store.save_template({
+        "name": "大流",
+        "workflow_data": {"nodes": big_nodes},
+        "exposed": [{"node_id": "1", "field": "text", "binding": "prompt"}],
+    })
+
+    from app.services import capability_handlers
+
+    listed = capability_handlers.list_templates()["templates"]
+    assert [item["id"] for item in listed] == [saved["id"]]
+    assert listed[0]["name"] == "大流"
+    assert listed[0]["exposed"][0]["field"] == "text"
+    assert "workflow_data" not in listed[0]
+    assert "api_workflow" not in listed[0]
+
+    detail = capability_handlers.read_exposed_fields(saved["id"])["template"]
+    assert detail["exposed"][0]["binding"] == "prompt"
+    assert "workflow_data" not in detail
+    assert "api_workflow" not in detail

@@ -243,6 +243,47 @@ def _sanitize_state_deltas(deltas: list[Any]) -> list[Any]:
     return cleaned
 
 
+def _repair_extra_json_closers(text: str) -> str | None:
+    """修复模型偶发多写的闭括号；字符串内与真正截断不得放行。"""
+    pairs = {"{": "}", "[": "]"}
+    stack: list[str] = []
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    removed = 0
+    for ch in text:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch in pairs:
+            stack.append(pairs[ch])
+            out.append(ch)
+            continue
+        if ch in "}]":
+            if not stack or stack[-1] != ch:
+                removed += 1
+                if removed > 8:
+                    return None
+                continue
+            stack.pop()
+            out.append(ch)
+            continue
+        out.append(ch)
+    if in_string or stack or not removed:
+        return None
+    return "".join(out)
+
+
 def parse_maintenance_payload(raw: str) -> tuple[list[Any] | None, list[Any], str]:
     """解析独立维护响应，兼容两种形态（2026-09-18 兜底状态抽取扩展）。
 
@@ -252,10 +293,17 @@ def parse_maintenance_payload(raw: str) -> tuple[list[Any] | None, list[Any], st
     首位 None 表示截断/坏格式/顶层标量；对象内 ops 键非数组按无表格操作处理
     （state_deltas / status_snapshot 照常生效，状态安全优先于报错）。
     """
+    text = _strip_json_fence(raw)
     try:
-        data = json.loads(_strip_json_fence(raw))
+        data = json.loads(text)
     except (json.JSONDecodeError, ValueError):
-        return None, [], ""
+        repaired = _repair_extra_json_closers(text)
+        if repaired is None:
+            return None, [], ""
+        try:
+            data = json.loads(repaired)
+        except (json.JSONDecodeError, ValueError):
+            return None, [], ""
     if isinstance(data, list):
         return sanitize_ops(data), [], ""
     if isinstance(data, dict):

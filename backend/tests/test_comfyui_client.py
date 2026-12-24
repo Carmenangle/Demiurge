@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from app.services import comfyui_client, url_guard
 
 
@@ -15,6 +17,34 @@ class _FakeResp:
 
     def read(self):
         return self._data
+
+
+def test_cancel_plan_prompts_only_touches_owned_pending_and_running(monkeypatch):
+    def item(pid, client):
+        return [0, pid, {}, {"client_id": client}]
+
+    other = item("other", "different-client")
+    running = item("running", "plan-client")
+    snapshots = iter([
+        {"queue_pending": [other, item("pending", "plan-client"), item("old", "old-client")],
+         "queue_running": [running]},
+        {"queue_pending": [other], "queue_running": [running]},
+        {"queue_pending": [other], "queue_running": []},
+    ])
+    monkeypatch.setattr(comfyui_client, "urlopen", lambda *a, **kw: _FakeResp(next(snapshots)))
+    calls = []
+
+    class OK:
+        def raise_for_status(self):
+            pass
+
+    def post(url, *, json, timeout):
+        calls.append((url.rsplit("/", 1)[1], json))
+        return OK()
+
+    monkeypatch.setattr(comfyui_client._DIRECT_SESSION, "post", post)
+    assert comfyui_client.cancel_plan_prompts("http://localhost", prompt_ids={"old"}, client_ids={"plan-client"})
+    assert calls == [("queue", {"delete": ["pending", "old"]}), ("interrupt", {"prompt_id": "running"})]
 
 
 _HIST = {
@@ -185,21 +215,116 @@ def test_submit_prompt_rescues_task_when_response_lost_but_queued(monkeypatch):
     assert pid
     assert calls[-1].endswith("/queue")  # 救回走了队列确认
     assert any("/queue" in u for u in calls)  # 救回走了队列确认
+    assert sum(u.endswith("/prompt") for u in calls) == 1  # 超时找回不重复提交
 
 
 def test_submit_prompt_raises_when_response_lost_and_not_queued(monkeypatch):
-    """超时且队列/历史都没有该任务 → 照常报错（真实提交失败）。"""
+    """超时且队列/历史都没有该任务 → 明确报告未确认，且不自动重复提交。"""
+    posted: list[str] = []
+    probes: list[str] = []
+
     def fake(url, timeout=None):
-        if "/prompt" in getattr(url, "full_url", url):
+        u = getattr(url, "full_url", url)
+        if "/prompt" in u:
+            posted.append(json.loads(url.data.decode("utf-8"))["prompt_id"])
             raise TimeoutError("timed out")
+        probes.append(u)
         return _FakeResp({})
 
     monkeypatch.setattr(comfyui_client, "urlopen", fake)
-    try:
+    monkeypatch.setattr(comfyui_client, "PROMPT_ACCEPT_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(comfyui_client, "PROMPT_ACCEPT_POLL_INTERVAL", 0.0)
+    with pytest.raises(comfyui_client.ComfyError) as exc_info:
         comfyui_client.submit_prompt("http://127.0.0.1:8188", {"1": {}})
-        raise AssertionError("should raise")
-    except comfyui_client.ComfyError:
-        pass
+
+    assert "提交未确认" in exc_info.value.detail
+    assert "未自动重复提交" in exc_info.value.detail
+    assert len(posted) == 1
+    assert any(f"/history/{posted[0]}" in u for u in probes)
+    assert any(u.endswith("/queue") for u in probes)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"prompt_id": ""}, {"prompt_id": "   "}, {"prompt_id": 123}],
+)
+def test_submit_prompt_empty_or_invalid_id_requires_confirmation(monkeypatch, payload):
+    """HTTP 200 空对象或无效 prompt_id 不得假成功；队列与历史找不到任务时明确报未确认。"""
+    posted: list[str] = []
+    probes: list[str] = []
+
+    def fake(url, timeout=None):
+        u = getattr(url, "full_url", url)
+        if "/prompt" in u:
+            posted.append(json.loads(url.data.decode("utf-8"))["prompt_id"])
+            return _FakeResp(payload)
+        probes.append(u)
+        return _FakeResp({})
+
+    monkeypatch.setattr(comfyui_client, "urlopen", fake)
+    monkeypatch.setattr(comfyui_client, "PROMPT_ACCEPT_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(comfyui_client, "PROMPT_ACCEPT_POLL_INTERVAL", 0.0)
+
+    with pytest.raises(comfyui_client.ComfyError) as exc_info:
+        comfyui_client.submit_prompt("http://127.0.0.1:8188", {"1": {}})
+
+    assert "提交未确认" in exc_info.value.detail
+    assert "未自动重复提交" in exc_info.value.detail
+    assert len(posted) == 1
+    assert any(f"/history/{posted[0]}" in u for u in probes)
+    assert any(u.endswith("/queue") for u in probes)
+
+
+def test_submit_prompt_empty_200_confirmed_by_queue_returns_prefetched_uuid(monkeypatch):
+    """HTTP 200 {} 但队列已有客户端预生成 UUID → 救回该 UUID，且只 POST 一次。"""
+    posted: list[str] = []
+    calls: list[str] = []
+
+    def fake(url, timeout=None):
+        u = getattr(url, "full_url", url)
+        calls.append(u)
+        if "/prompt" in u:
+            posted.append(json.loads(url.data.decode("utf-8"))["prompt_id"])
+            return _FakeResp({})
+        if u.endswith("/queue"):
+            return _FakeResp({
+                "queue_running": [[0, {"prompt_id": posted[0]}]],
+                "queue_pending": [],
+            })
+        return _FakeResp({})
+
+    monkeypatch.setattr(comfyui_client, "urlopen", fake)
+
+    pid = comfyui_client.submit_prompt("http://127.0.0.1:8188", {"1": {}})
+
+    assert pid == posted[0]
+    assert len(posted) == 1
+    assert any(f"/history/{posted[0]}" in u for u in calls)
+    assert any(u.endswith("/queue") for u in calls)
+
+
+def test_submit_prompt_invalid_id_confirmed_by_history_returns_prefetched_uuid(monkeypatch):
+    """HTTP 200 无有效 prompt_id 但历史已有客户端预生成 UUID → 救回该 UUID，且只 POST 一次。"""
+    posted: list[str] = []
+    calls: list[str] = []
+
+    def fake(url, timeout=None):
+        u = getattr(url, "full_url", url)
+        calls.append(u)
+        if "/prompt" in u:
+            posted.append(json.loads(url.data.decode("utf-8"))["prompt_id"])
+            return _FakeResp({"prompt_id": ""})
+        if "/history/" in u:
+            return _FakeResp({posted[0]: {"status": {"completed": True}}})
+        return _FakeResp({})
+
+    monkeypatch.setattr(comfyui_client, "urlopen", fake)
+
+    pid = comfyui_client.submit_prompt("http://127.0.0.1:8188", {"1": {}})
+
+    assert pid == posted[0]
+    assert len(posted) == 1
+    assert any(f"/history/{posted[0]}" in u for u in calls)
 
 
 def test_submit_prompt_uses_client_generated_id(monkeypatch):

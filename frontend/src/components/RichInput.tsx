@@ -62,7 +62,7 @@ interface Props {
   placeholder?: string;
   /** 当前会话 thread_id（附件上传目标会话，默认 "home"） */
   threadId?: string;
-  onSubmit: (content: RichContent) => void;
+  onSubmit: (content: RichContent) => void | boolean | Promise<boolean>;
   onTextChange?: (text: string) => void;  // 文本变化（供外部感知，可选）
   onCanSubmitChange?: (can: boolean) => void;  // 可提交状态变化（文本或图片任一非空），驱动发送按钮
   onNotify?: (msg: string, kind: "info" | "error" | "success") => void;  // 上传失败等轻提示
@@ -218,6 +218,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
     };
 
     const doSubmitRef = useRef<() => void>(() => {});
+    const submittingRef = useRef(false);
     const applyFileRef = useRef<(file: File) => Promise<void>>(async () => {});  // applyFile 真源转发：供 handle.addFile 在 applyFile 定义后接管
 
     // 可提交 = 文本非空 或 有图片/灵感卡/蒙版 或 有附件。任一变化都上报，驱动外部发送按钮启用/禁用。
@@ -285,10 +286,10 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
         setClosed(false);
         setActive(0);
         onTextChange?.(text);
+        taRef.current?.focus();
         requestAnimationFrame(() => {
           const ta = taRef.current;
-          if (!ta) return;
-          ta.focus();
+          if (!ta || document.activeElement !== ta) return;
           ta.selectionStart = ta.selectionEnd = text.length;
         });
       },
@@ -450,6 +451,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
     };
 
     const doSubmit = () => {
+      if (submittingRef.current) return;
       const text = curText.trim();
       // ★ 灵感卡附件：图文拆分发送——封面图作为图片参数上传，title/content 转成
       //   Agent 语义文本（「灵感参考」身份标记），追加在用户文本之后。
@@ -466,7 +468,7 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
         ...(maskedImage ? { maskedImage } : {}),
         attachments: allAttachments,
       });
-      onSubmit({
+      const result = onSubmit({
         parts,
         text: finalText,
         images: finalImages,
@@ -474,16 +476,32 @@ export const RichInput = forwardRef<RichInputHandle, Props>(
         ...(inspCards.length > 0 ? { inspirationAttachments: [...inspCards] } : {}),
         ...(allAttachments.length > 0 ? { attachments: allAttachments } : {}),
       });
-      setImages([]);
-      setInspCards([]);
-      setMaskedImage(null);
-      setMedia([]);
-      setAttachments([]);
-      setCurText("");
-      onTextChange?.("");
-      // 发出去了 ⇒ 草稿即刻作废（不等 300ms 防抖：否则紧接着刷新会把已发送内容又回填回来）
-      clearInputDraft(threadId);
-      draftWarnedRef.current = false;
+      const clearSubmittedDraft = () => {
+        setImages([]);
+        setInspCards([]);
+        setMaskedImage(null);
+        setMedia([]);
+        setAttachments([]);
+        setCurText("");
+        onTextChange?.("");
+        clearInputDraft(threadId);
+        draftWarnedRef.current = false;
+      };
+      if (result instanceof Promise) {
+        const submittedDraft = latestDraftRef.current;
+        submittingRef.current = true;
+        void result.then((accepted) => {
+          const currentDraft = latestDraftRef.current;
+          if (accepted && Object.keys(submittedDraft).every((field) => {
+            const key = field as keyof typeof submittedDraft;
+            return submittedDraft[key] === currentDraft[key];
+          })) clearSubmittedDraft();
+        }).catch(() => onNotify?.("发送失败，草稿已保留", "error")).finally(() => {
+          submittingRef.current = false;
+        });
+      } else if (result !== false) {
+        clearSubmittedDraft();
+      }
     };
     doSubmitRef.current = doSubmit;
 

@@ -211,7 +211,7 @@ def test_proactive_turn_generates_bubbles_and_marks_cooldown(monkeypatch, tmp_pa
     calls = _capture_chat(monkeypatch, "想你了。\n今天过得怎么样？")
     saved: list[tuple[str, str]] = []
 
-    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False):
+    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False, dialogue=None):
         saved.append((speaker, text))
         return {"id": f"m{len(saved)}", "ts": 1}
 
@@ -233,6 +233,68 @@ def test_proactive_turn_generates_bubbles_and_marks_cooldown(monkeypatch, tmp_pa
     assert "【主动开场】" in calls[0][0]["content"]
     assert "主动发一条聊天消息" in calls[0][0]["content"]
     assert chat_initiative.last_at(ctx.thread_id) > 0
+
+
+def test_proactive_structured_dialogue_is_bounded_and_bound_to_message(monkeypatch, tmp_path):
+    from app.services import chat_snapshot
+
+    monkeypatch.setattr(chat_initiative, "decide", lambda *_a, **_k: (True, "ok"))
+    monkeypatch.setattr(chat_snapshot, "_path", lambda thread: tmp_path / f"{thread}.json")
+    calls = _capture_chat(monkeypatch, '<think>内部推理</think>\n```json\n'
+                          '{"reply":"约好守夜，今晚见。","relation_delta":99,'
+                          '"memory_event":"约好守夜","thought":"另一个内部想法"}\n```')
+    traces: list[tuple[str, dict]] = []
+    monkeypatch.setattr(chat_initiative.run_trace, "emit",
+                        lambda _ctx, event, **data: traces.append((event, data)))
+
+    ctx = _ctx(tmp_path)
+    result = chat_room.proactive_turn(ctx)
+
+    bubbles = [item for item in result if not item.get("poke")]
+    assert [item["text"] for item in bubbles] == ["约好守夜，今晚见。"]
+    assert len(calls) == 1
+    saved = chat_snapshot.load(ctx.thread_id)[0]
+    assert saved["id"] == bubbles[0]["id"]
+    assert saved["dialogue"]["relation_delta"] == 5.0
+    assert saved["dialogue"]["memory_candidate"] == "约好守夜"
+    assert "内部" not in str(saved)
+    assert any(event == "dialogue.writeback" and data["applied"] is True
+               for event, data in traces)
+
+
+def test_proactive_does_not_call_model_when_character_cannot_act(monkeypatch, tmp_path):
+    from app.services import character_state
+
+    state = _state(50)
+    state.叙事["甲·可行动"] = character_state.NarrativeField("不可行动")
+    monkeypatch.setattr(character_state, "load_state", lambda *_a: state)
+    calls = _capture_chat(monkeypatch, "在吗？")
+    ctx = _ctx(tmp_path)
+
+    assert chat_room.proactive_turn(ctx) == []
+    assert calls == []
+    assert chat_initiative.last_at(ctx.thread_id) == 0
+
+
+def test_proactive_scan_reads_only_target_role_thread(monkeypatch, tmp_path):
+    from app.services import chat_snapshot
+
+    monkeypatch.setattr(chat_snapshot, "_path", lambda thread: tmp_path / f"{thread}.json")
+    monkeypatch.setattr(chat_initiative, "decide", lambda *_a, **_k: (True, "ok"))
+    calls = _capture_chat(monkeypatch, "还醒着吗？")
+    ctx = _ctx(tmp_path, history=[{"role": "user", "content": "当前线程私信"}])
+    target = chat_room.thread_id_for(ctx.repo_id, "chat", "乙")
+    for thread, name, text in ((ctx.thread_id, "甲", "甲的旧约"), (target, "乙", "乙的旧约")):
+        chat_snapshot.upsert(thread, chat_snapshot.assistant_message(
+            "old", text, route="chat", speaker=name,
+        ), dialogue={"recipient": "用户", "relation_delta": 0, "memory_candidate": text})
+
+    assert chat_room.proactive_turn(ctx, speaker="乙", thread_id=target)
+    assert len(calls) == 1
+    content = str(calls[0])
+    assert "乙的旧约" in content
+    assert "甲的旧约" not in content
+    assert "当前线程私信" not in content
 
 
 def test_proactive_turn_ignores_stale_photo_request(monkeypatch, tmp_path):
@@ -295,7 +357,7 @@ def test_proactive_turn_can_send_selfie_from_current_state(monkeypatch, tmp_path
     )
     saved: list[dict] = []
 
-    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False):
+    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False, dialogue=None):
         saved.append({"speaker": speaker, "text": text, "media": media_request})
         return {"id": f"m{len(saved)}", "ts": 1}
 
@@ -378,7 +440,7 @@ def test_scan_initiatives_writes_each_member_to_own_thread(monkeypatch, tmp_path
     _capture_chat(monkeypatch, "在吗？")
     saved: list[tuple[str, str]] = []
 
-    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False):
+    def fake_persist(_ctx, speaker, text, media_request=None, thread_id=None, poke=False, dialogue=None):
         saved.append((speaker, str(thread_id or "")))
         return {"id": f"m{len(saved)}", "ts": 1}
 
@@ -424,7 +486,7 @@ def test_proactive_turn_restores_preset_guard_markers(monkeypatch, tmp_path):
     _capture_chat(monkeypatch, "她@的@(乳)@头")
     saved: list[str] = []
 
-    def fake_persist(_ctx, _speaker, text, media_request=None, thread_id=None, poke=False):
+    def fake_persist(_ctx, _speaker, text, media_request=None, thread_id=None, poke=False, dialogue=None):
         saved.append(text)
         return {"id": f"m{len(saved)}", "ts": 1}
 

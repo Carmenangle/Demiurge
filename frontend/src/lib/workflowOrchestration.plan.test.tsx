@@ -12,6 +12,7 @@ vi.mock("../api/comfyui", () => ({ uploadImage: vi.fn() }));
 
 import { getTemplateRaw } from "../api/workflows";
 import { workflowPorts } from "../api/ai";
+import { uploadImage } from "../api/comfyui";
 import { useWorkflowOrchestration } from "./workflowOrchestration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,6 +40,7 @@ let setMessagesValue!: (value: ChatMessage[]) => void;
 let latest: ReturnType<typeof useWorkflowOrchestration>;
 let pushBot: (text: string) => void;
 let runFreeText: (text: string, content?: RichContent, skipUserMsg?: boolean, userMsgId?: string) => void;
+const runWorkflowNow = vi.fn();
 
 function Harness() {
   const [value, setValue] = useState<ChatMessage[]>([card]);
@@ -50,6 +52,8 @@ function Harness() {
     templates: [template],
     chat: { baseUrl: "", apiKey: "", modelName: "test" },
     comfyuiUrl: "http://127.0.0.1:8188",
+    executionUrl: "http://remote-comfy.test:8188",
+    runWorkflowNow,
     pushBot,
     runFreeText,
   });
@@ -124,5 +128,28 @@ describe("工作流编排反馈", () => {
     expect(runFreeText).not.toHaveBeenCalled();
     expect(messages[messages.length - 1]?.text).toContain("还没配置可替换的输入节点");
     expect(messages.some((m) => m.text.includes("正在编排"))).toBe(false);
+  });
+
+  it("把参考图上传到执行机台，随后以同一机台提交更新图", async () => {
+    vi.mocked(uploadImage).mockResolvedValue({ name: "remote-reference.png", raw: {} });
+    const plan: ChatMessage = {
+      id: "plan-image", role: "assistant", text: "",
+      portsPlan: {
+        cardId: card.id, summary: "参考图计划", images: ["data:image/png;base64,AA=="], status: "pending",
+        ops: [{ node_id: "6", input: "image", action: "set_image", image_index: 1 }],
+      },
+    };
+    act(() => setMessagesValue([{
+      ...card, workflow: { ...card.workflow!, done: true, capturedGraph: {
+        "6": { class_type: "ImageConsumer", inputs: { image: ["7", 0] } },
+        "7": { class_type: "LoadImage", inputs: { image: "old.png" } },
+      } },
+    }, plan]));
+    await act(async () => { expect(await latest.applyWorkflowOps(plan.id)).toBe(true); });
+    expect(uploadImage).toHaveBeenCalledWith(expect.any(File), "http://remote-comfy.test:8188");
+    expect(messages[0].workflow?.capturedGraph).toMatchObject({
+      "7": { inputs: { image: "remote-reference.png" } },
+    });
+    await vi.waitFor(() => expect(runWorkflowNow).toHaveBeenCalledWith(card.id, "http://remote-comfy.test:8188"));
   });
 });

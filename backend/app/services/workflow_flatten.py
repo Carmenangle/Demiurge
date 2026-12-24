@@ -9,7 +9,7 @@ subgraph + rgthree 变量节点 + 纯前端节点。前端 ``graphToPrompt()`` �
 :func:`app.services.workflow_convert.ui_to_api` 消费，保证 widgets_values → inputs
 的语义只有一个属主。
 
-两个关键约定：
+三个关键约定：
 
 1. **端口**（subgraph）：体内 ``origin_id == -10`` 表示「本 subgraph 的输入端口
    ``origin_slot``」；``target_id == -20`` 表示「本 subgraph 的输出端口
@@ -18,6 +18,8 @@ subgraph + rgthree 变量节点 + 纯前端节点。前端 ``graphToPrompt()`` �
    自己的** ``widgets_values`` 里，体内节点保留的是**旧值**。前端提交前会用实例值
    覆盖体内同名 widget。本模块把这份覆盖收集成 overlay（扁平节点 id → {widget 名: 值}），
    由 :func:`ui_to_api` 落地。
+3. **实例执行模式**：禁用实例无输出；旁路实例只接回兼容的父层输入。两者的体内节点
+   均不内联，不能因为内部存在输出节点而被意外执行。
 
 向后兼容：工作流不含 subgraph / Set/Get / 前端专属节点时，:func:`flatten` 原样返回
 同一对象，调用方输出逐字节不变。
@@ -33,6 +35,39 @@ GET_NODE = "GetNode"
 _UI_ONLY_DROP = {SET_NODE, GET_NODE,
                  "Fast Groups Bypasser (rgthree)", "Fast Groups Muter (rgthree)"}
 _IN_PORT, _OUT_PORT = "-10", "-20"
+_MUTED, _BYPASS = 2, 4
+_WILDCARD_TYPES = ("", "*", 0, None)
+
+
+def _matches_type(left, right) -> bool:
+    if left in _WILDCARD_TYPES or right in _WILDCARD_TYPES:
+        return True
+    return bool({t.strip().upper() for t in str(left).split(",")}
+                & {t.strip().upper() for t in str(right).split(",")})
+
+
+def _slot_type(slot, fallback=None):
+    return slot.get("type", fallback) if isinstance(slot, dict) else fallback
+
+
+def _bypass_input(node: dict, output_slot: int, target_type) -> int | None:
+    """与 ComfyUI 提交口径相同：同槽优先，其次精确类型，再找兼容端口。"""
+    inputs = node.get("inputs") or []
+    outputs = node.get("outputs") or []
+    if not inputs or not 0 <= output_slot < len(outputs):
+        return None
+    output_type = _slot_type(outputs[output_slot])
+    if target_type in _WILDCARD_TYPES:
+        return output_slot if output_slot < len(inputs) else 0
+
+    def compatible(index: int) -> bool:
+        kind = _slot_type(inputs[index])
+        return _matches_type(kind, output_type) and _matches_type(kind, target_type)
+
+    if output_slot < len(inputs) and compatible(output_slot):
+        return output_slot
+    exact = next((i for i, item in enumerate(inputs) if _slot_type(item) == target_type), None)
+    return exact if exact is not None else next((i for i in range(len(inputs)) if compatible(i)), None)
 
 
 def needs_flatten(workflow: dict) -> bool:
@@ -86,6 +121,7 @@ class _Graph:
                 self.nodes[str(node.get("id"))] = copy.deepcopy(node)
         self.links: dict = {}
         self.overlay: dict[str, dict] = {}      # 扁平节点 id → {widget 名: 提升值}
+        self.widget_targets: dict[str, list[tuple[str, str]]] = {}
         self._seq = 0
         for raw in links or []:
             edge = _norm_link(raw)
@@ -107,6 +143,57 @@ class _Graph:
     def _incident(self, node_id: str) -> list:
         return [edge for edge in self.links.values()
                 if edge["origin_id"] == node_id or edge["target_id"] == node_id]
+
+    def apply_subgraph_modes(self, subs: dict) -> None:
+        inactive = {nid: node for nid, node in self.nodes.items()
+                    if str(node.get("type")) in subs and node.get("mode") in (_MUTED, _BYPASS)}
+        if not inactive:
+            return
+        # 先在原图上解析整条旁路链，再统一摘除实例和边。不能依赖实例遍历顺序，
+        # 也不能让环或禁用节点的输出回退到体内默认节点。
+        incoming = {(edge["target_id"], edge["target_slot"]): edge
+                    for edge in self.links.values() if edge["target_id"] in inactive}
+        resolved: dict[tuple[str, int, str], tuple[str, int] | None] = {}
+
+        def source(edge: dict, target_type) -> tuple[str, int] | None:
+            seen: set[tuple[str, int, str]] = set()
+            while (origin := edge["origin_id"]) in inactive:
+                slot = edge["origin_slot"]
+                key = (origin, slot, str(target_type))
+                if key in resolved:
+                    result = resolved[key]
+                    break
+                if key in seen:
+                    result = None
+                    break
+                seen.add(key)
+                node = inactive[origin]
+                index = _bypass_input(node, slot, target_type) if node["mode"] == _BYPASS else None
+                upstream = incoming.get((origin, index)) if index is not None else None
+                if upstream is None:
+                    result = None
+                    break
+                edge = upstream
+                target_type = _slot_type(node["inputs"][index], edge["type"])
+            else:
+                result = (edge["origin_id"], edge["origin_slot"])
+            resolved.update(dict.fromkeys(seen, result))
+            return result
+
+        for link_id, edge in list(self.links.items()):
+            if edge["target_id"] in inactive:
+                self.links.pop(link_id)
+            elif edge["origin_id"] in inactive:
+                inputs = (self.nodes.get(edge["target_id"]) or {}).get("inputs") or []
+                slot = edge["target_slot"]
+                target_type = _slot_type(inputs[slot], edge["type"]) if 0 <= slot < len(inputs) else edge["type"]
+                upstream = source(edge, target_type)
+                if upstream is None:
+                    self.links.pop(link_id)
+                else:
+                    self.links[link_id] = {**edge, "origin_id": upstream[0], "origin_slot": upstream[1]}
+        for node_id in inactive:
+            self.nodes.pop(node_id)
 
     def splice(self, instance_id: str, body_nodes: list, body_links: list,
                body_overlay: dict, prefix: str, instance_node: dict) -> None:
@@ -133,10 +220,11 @@ class _Graph:
             self.links.pop(edge["id"], None)
 
         # 端口 → 体内 (节点 raw id, 输入槽)；连线改写与提升 widget 落点都用它
-        ports: dict[int, tuple] = {}
+        ports: dict[int, list[tuple[str, int]]] = {}
         for edge in body_links:
             if edge["origin_id"] == _IN_PORT:
-                ports[edge["origin_slot"]] = (edge["target_id"], edge["target_slot"])
+                port = (edge["target_id"], edge["target_slot"])
+                ports.setdefault(edge["origin_slot"], []).append(port)
         self._collect_promoted(instance_node, ports, idmap)
 
         for edge in body_links:
@@ -171,7 +259,7 @@ class _Graph:
                 continue
             self.new_link(origin_id, origin_slot, idmap[target_id], target_slot, edge["type"])
 
-    def _collect_promoted(self, instance_node: dict, ports: dict, idmap: dict) -> None:
+    def _collect_promoted(self, instance_node: dict, ports: dict[int, list[tuple[str, int]]], idmap: dict) -> None:
         """实例上被提升的 widget 值 → overlay（覆盖体内节点同名 widget 的旧值）。
 
         ``widgets_values`` 按「带 widget 元数据的实例输入」出现顺序一一对应，且
@@ -187,26 +275,28 @@ class _Graph:
         for index, item in enumerate(instance_node.get("inputs") or []):
             if not isinstance(item, dict) or not isinstance(item.get("widget"), dict):
                 continue
-            if cursor >= len(widget_values):
-                break
-            value, cursor = widget_values[cursor], cursor + 1
+            has_value = cursor < len(widget_values)
+            value = widget_values[cursor] if has_value else None
+            cursor += 1
             if item.get("link") is not None:
                 continue                        # 该 widget 已被转成连线 ⇒ 值以连线为准
-            target = ports.get(index)
-            if target is None:
-                continue
-            flat_id = idmap.get(str(target[0]))
-            body_node = self.nodes.get(flat_id) if flat_id else None
-            if body_node is None:
-                continue
-            body_inputs = body_node.get("inputs") or []
-            name = ""
-            if target[1] < len(body_inputs) and isinstance(body_inputs[target[1]], dict):
-                name = str(body_inputs[target[1]].get("name") or "")
-            if not name:
-                name = str(item.get("name") or item["widget"].get("name") or "").strip()
-            if name:
-                self.overlay.setdefault(flat_id or "", {})[name] = value  # flat_id 为 None 时上方已 continue
+            for target_id, target_slot in ports.get(index, []):
+                flat_id = idmap.get(target_id)
+                if flat_id is None:
+                    continue
+                body_inputs = self.nodes[flat_id].get("inputs") or []
+                name = ""
+                if target_slot < len(body_inputs) and isinstance(body_inputs[target_slot], dict):
+                    name = str(body_inputs[target_slot].get("name") or "")
+                if not name:
+                    name = str(item.get("name") or item["widget"].get("name") or "").strip()
+                if name:
+                    source = str(item.get("name") or item["widget"].get("name") or "")
+                    if source:
+                        logical_key = f"{instance_node['id']}.{source}"
+                        self.widget_targets.setdefault(logical_key, []).append((flat_id, name))
+                    if has_value:
+                        self.overlay.setdefault(flat_id, {})[name] = value
 
     def linearize_set_get(self) -> None:
         """rgthree Set/Get → 把 Set/Get 的下游直连到该变量的真实源头。
@@ -274,6 +364,7 @@ class _Graph:
 def _flat_def(subgraph: dict, subs: dict, stack: tuple) -> tuple[list, list, dict]:
     """递归展平一个 subgraph 定义 → (nodes, links, overlay)；端口仍保留 -10/-20 符号。"""
     graph = _Graph(subgraph.get("nodes") or [], subgraph.get("links") or [])
+    graph.apply_subgraph_modes(subs)
     for node_id, node in list(graph.nodes.items()):
         node_type = str(node.get("type"))
         inner = subs.get(node_type)
@@ -284,7 +375,7 @@ def _flat_def(subgraph: dict, subs: dict, stack: tuple) -> tuple[list, list, dic
     return list(graph.nodes.values()), list(graph.links.values()), dict(graph.overlay)
 
 
-def flatten(workflow: dict) -> tuple[dict, dict]:
+def flatten(workflow: dict, *, widget_targets: dict[str, list[tuple[str, str]]] | None = None) -> tuple[dict, dict]:
     """UI 工作流 → ``(扁平 UI 工作流, 提升 widget overlay)``。
 
     不含前端结构时原样返回（同一对象、overlay 为空），调用方输出逐字节不变。
@@ -295,6 +386,7 @@ def flatten(workflow: dict) -> tuple[dict, dict]:
             for item in (workflow.get("definitions") or {}).get("subgraphs") or []
             if isinstance(item, dict)}
     graph = _Graph(workflow.get("nodes") or [], workflow.get("links") or [])
+    graph.apply_subgraph_modes(subs)
     for instance_id, instance_node in list(graph.nodes.items()):
         subgraph = subs.get(str(instance_node.get("type")))
         if subgraph is None:
@@ -310,4 +402,6 @@ def flatten(workflow: dict) -> tuple[dict, dict]:
     result["nodes"] = flat["nodes"]
     result["links"] = flat["links"]
     result["definitions"] = {"subgraphs": []}
+    if widget_targets is not None:
+        widget_targets.update(graph.widget_targets)
     return result, graph.overlay

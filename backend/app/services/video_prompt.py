@@ -383,7 +383,7 @@ _DEFAULT_BEAT_LABELS: tuple[str, str, str] = ("开场定格", "剧情演变", "�
 # zh 包用**本模块既有常量/字面量就地构造**——zh 输出与改前字节等价由构造保证；
 # en/ja/ko 在 `video_prompt_lang.py`（同一措辞红线：肯定式 Static Shot、无切镜触发词）。
 # 故事原文摘录/引语/对白永远逐字保留（引语逐字命中机制依赖），不进语言包。
-from app.services.video_prompt_lang import PACKS as _VIDEO_PACKS, VideoLangPack  # noqa: E402
+from app.services.video_prompt_lang import KLING_PACKS, PACKS as _VIDEO_PACKS, VideoLangPack  # noqa: E402
 
 _ZH_PACK = VideoLangPack(
     title_meta="元信息", title_binding="参考绑定", title_subject="主体/场景",
@@ -438,6 +438,17 @@ _ZH_PACK = VideoLangPack(
     b_role_ref_note_anchors="{name} 的角色参考图（只锁身份、五官、发型与体型；"
                             "当下衣着、姿势与所在场景以首尾帧画面为准）",
     b_role_ref_header="视频角色参考：{parts}",
+    # W1（2026-12-04）：多套服装横拼图。{count}套、{order}逐格从左往右、{used}本镜用第几套。
+    wardrobe_sheet_line=(
+        "{name} 的角色参考图是 {count} 套服装的横向拼图，"
+        "从左往右依次为：{order}；本镜只用第 {used} 套（{used_text}），"
+        "其余格只作对照、不要同时出现在画面里，也不得把多套衣服混搭成一套"
+    ),
+    # W3（2026-12-04）：超出参考位预算的角色降级为文本。
+    role_ref_downgraded=(
+        "{names} 不占参考图位：只按正文与外观文字呈现，"
+        "不要套用参考图里任何一张脸，也不得把他们画成主要角色的复制体"
+    ),
     b_image1_actors="图片1中心的角色为{actors}",
     b_climax_establish_late=(
         "图片1=本镜第 {second} 秒的画面"
@@ -2445,13 +2456,16 @@ def compile_climax_video_prompt(
     blocks[SECTION_META] = f"[{sk.title(SECTION_META, pk.title_meta)}]：{meta}{frame_note}{note}"
     blocks[SECTION_BINDING] = (
         f"[{sk.title(SECTION_BINDING, pk.title_binding)}]："
-        f"{_reference_binding_climax(first_frame_desc, spec, will_have_frame, lang)}"
+        + ("；".join(_scene_linked_bindings(spec, lang).values()) if spec.get("scene_linked")
+           else _reference_binding_climax(first_frame_desc, spec, will_have_frame, lang))
     )
     subject = _subject_scene(spec)
     if subject:
+        if spec.get("scene_linked") and spec.get("scene_layout"):
+            subject = "；".join([subject, *spec["scene_layout"]])
         blocks[SECTION_SUBJECT] = f"[{sk.title(SECTION_SUBJECT, pk.title_subject)}]：{subject}"
     segments = (
-        _shot_beats_segments(spec) if spec.get("shot_video_beats")
+        _shot_beats_segments(spec, lang=lang) if spec.get("shot_video_beats")
         else _climax_time_segments(spec, duration_hint, sk, will_have_frame, ctr)
     )
     blocks[SECTION_SEGMENTS] = (
@@ -2773,7 +2787,7 @@ def _shot_viewpoint_plan(spec: dict[str, Any]) -> tuple[str, list[str]]:
     image_view = "pov" if _first_person_view(spec) else "observer"
     if not beats:
         return image_view, []
-    image_index = _image_beat_index(spec, beats)
+    image_index = -1 if spec.get("scene_linked") else _image_beat_index(spec, beats)
     # 空镜（无出场角色）⇒ 图片不含视角信息 ⇒ 不参与锁定。
     image_has_subject = bool(
         [name for name in (spec.get("actors") or []) if str(name).strip()]
@@ -2781,7 +2795,7 @@ def _shot_viewpoint_plan(spec: dict[str, Any]) -> tuple[str, list[str]]:
     effective: list[str] = []
     for index, beat in enumerate(beats):
         viewpoint = _beat_viewpoint(beat) or image_view
-        if index == image_index and image_has_subject:
+        if index == image_index and (image_has_subject or spec.get("initial_frame") or spec.get("reference_frame_only")):
             viewpoint = image_view
         effective.append(viewpoint)
     if all(viewpoint == "pov" for viewpoint in effective):
@@ -2903,13 +2917,13 @@ def video_action_beat_report(beats: object) -> dict[str, Any]:
     }
 
 
-def _shot_beats_segments(spec: dict[str, Any]) -> str:
+def _shot_beats_segments(spec: dict[str, Any], *, lang: str = "zh") -> str:
     """关键帧内部时间轴：段间硬切、段内按该段机位；近景不再单独出图。"""
     beats = spec.get("shot_video_beats") or []
     mode, viewpoints = _shot_viewpoint_plan(spec)
     narrator = str(spec.get("narrator") or "").strip()
     image_pose = str(spec.get("image_pose") or "").strip()
-    image_index = _image_beat_index(
+    image_index = -1 if spec.get("scene_linked") else _image_beat_index(
         spec, [beat for beat in beats if isinstance(beat, dict)],
     )
     lines: list[str] = []
@@ -2927,12 +2941,14 @@ def _shot_beats_segments(spec: dict[str, Any]) -> str:
             parts.append("硬切")
         if mode == "mixed":
             parts.append("第一人称" if viewpoint == "pov" else "第三人称")
-        # 图片锁在第 N 秒：只有图片所在拍写「起帧对齐图片1」；
-        # 判据/本地模型写在别的拍上的同句一律剥掉，避免整支护词每拍都重对齐。
+        # 只在图片所在拍声明对齐，中段参考图用相应秒数。
         if index == image_index:
-            parts.append(_IMAGE_ALIGN_PREFIX)
+            mid_reference = bool(spec.get("reference_frame_only"))
+            parts.append(f"第 {start} 秒对齐图片1" if mid_reference else _IMAGE_ALIGN_PREFIX)
             if image_pose:
-                parts.append(f"起帧：{image_pose}姿")
+                parts.append(f"{'参考画面' if mid_reference else '起帧'}：{image_pose}姿")
+        if spec.get("scene_linked"):
+            parts.extend(_scene_linked_wardrobe_at_beat(spec, beat))
         for key in ("framing", "camera_position", "camera_motion", "subject_motion", "description"):
             # T179：动作叙述槽（description 位）video_action 优先、description 兜底；
             # ⛔ 不把两份都拼进去。图片链不受影响（它继续吃 description）。
@@ -2954,6 +2970,20 @@ def _shot_beats_segments(spec: dict[str, Any]) -> str:
                 value = _silent_speech_text(value)
             if value:
                 parts.append(value)
+        focus = str(beat.get("focus") or "").strip()
+        if focus:
+            if viewpoint == "pov":
+                focus = _pov_rewrite_beat_text(_pov_replace_narrator(focus, narrator))
+            if focus not in "；".join(parts):
+                parts.append(f"看清：{focus}")
+        if beat.get("visible_result"):
+            labels = KLING_PACKS.get(lang, KLING_PACKS["zh"])
+            for label, key in ((labels.environment, "environment"), (labels.result, "visible_result")):
+                text = _kling_segment_text(beat.get(key))
+                if viewpoint == "pov":
+                    text = _pov_rewrite_beat_text(_pov_replace_narrator(text, narrator))
+                if text:
+                    parts.append(f"{label}：{_silent_speech_text(text)}")
         sound = str(beat.get("sound_cue") or "").strip()
         if sound:
             parts.append(f"声音：{sound}")
@@ -3022,6 +3052,122 @@ def _shot_role_ref_groups(
     return [(start_index + index, name) for index, name in enumerate(names[:limit])]
 
 
+def _secondary_cast_notes(spec: dict[str, Any], lang: str = "zh") -> tuple[str, ...]:
+    """W3（2026-12-04）：出场角色超过参考位预算 ⇒ 次要角色降级为**文本描述**。
+
+    为什么：多图参考模型会**平均所有人脸**。三个以上角色都占参考位时，主角的脸会被
+    其他人拉平；而次要角色往往只在背景/边缘，本来就该由文字交代。
+
+    判据（确定性、零 LLM）：`shot_characters` 的顺序就是出场与重要度顺序，取前
+    `role_ref_budget` 名走参考位，其余进本段文字。⛔ 不新造取舍规则：顺序由
+    `shot_plan.shot_cast_names` 给，本模块只做切分。
+    """
+    downgraded = spec.get("role_ref_downgraded")
+    if not isinstance(downgraded, (list, tuple)) or not downgraded:
+        return ()
+    names = [str(item).strip() for item in downgraded if str(item).strip()]
+    if not names:
+        return ()
+    pk = pack_for(lang)
+    return (pk.role_ref_downgraded.format(names="、".join(names)),)
+
+
+def _wardrobe_sheet_notes(spec: dict[str, Any], lang: str = "zh") -> tuple[str, ...]:
+    """W1（2026-12-04）：多套服装横拼图的逐格说明。
+
+    用户定案（逐字）：「如果是多个图的情况你视频提示词还要讲清楚这个场景用图片角色的
+    从左往右的第几个服装」。
+
+    为什么必须写、且必须逐格列名：拼图里是**同一名角色的 N 套衣服**，模型第一反应会把它
+    当成「好几个人」或直接平均出一套不存在的中间形态。编号（1/2/3）只是给模型一个可指代
+    的把手，真正拦住误读的是「第 N 格＝第 N 套＝哪件衣服」这句逐格对应，加上「本镜只用
+    其中第 X 套」。
+
+    ⛔ 只在真有拼图（`is_sheet`）时输出；单套角色不写 —— 旧稿逐字节不变。
+    """
+    sheets = spec.get("wardrobe_sheets")
+    if not isinstance(sheets, (list, tuple)) or not sheets:
+        return ()
+    pk = pack_for(lang)
+    lines: list[str] = []
+    for raw in sheets:
+        if not isinstance(raw, dict) or not raw.get("is_sheet"):
+            continue
+        name = str(raw.get("name") or "").strip()
+        variants = [item for item in (raw.get("variants") or []) if isinstance(item, dict)]
+        if not name or len(variants) < 2:
+            continue
+        if spec.get("scene_linked"):
+            labels = "；".join(
+                f"第 {item['index']} 套={item.get('source_text') or item['key']}" for item in variants
+            )
+            lines.append(f"图片{raw['image_index']}各格都是同一人{name}，从左往右：{labels}。"
+                         "同一时刻只呈现该角色指定的一套，换装前后按时间分镜。")
+            continue
+        try:
+            used = int(raw.get("used_index") or 1)
+        except (TypeError, ValueError):
+            used = 1
+        used = max(1, min(used, len(variants)))
+        order = "；".join(
+            str(item.get("source_text") or item.get("key") or "").strip()
+            for item in variants
+        )
+        used_text = str(
+            (variants[used - 1].get("source_text") or variants[used - 1].get("key") or "")
+        ).strip()
+        lines.append(pk.wardrobe_sheet_line.format(
+            name=name, count=len(variants), order=order,
+            used=used, used_text=used_text,
+        ))
+    return tuple(lines)
+
+
+def _scene_linked_wardrobe_at_beat(spec: dict[str, Any], beat: dict) -> list[str]:
+    """Project verified outfit names onto the sheet actually attached to the video."""
+    sheets = {sheet["name"]: sheet for sheet in spec.get("wardrobe_sheets") or []}
+    notes: list[str] = []
+    for role in beat.get("wardrobe_refs") or []:
+        name, uses = role["name"], role["uses"]
+        sheet = sheets.get(name)
+        cells = {item["source_text"]: item["index"] for item in sheet["variants"]} if sheet else {}
+        for position, use in enumerate(uses):
+            outfit = use["outfit"]
+            phase = {
+                "start": "本拍开始时" if len(uses) > 1 else "",
+                "after_change": "再次换装后" if position > 1 else "换装后",
+                "later": "随后画面中",
+            }[use["phase"]]
+            if sheet and outfit in cells:
+                notes.append(f"{name}{phase}用图片{sheet['image_index']}从左往右第 {cells[outfit]} 套（{outfit}）")
+            else:
+                notes.append(f"{name}{phase}穿{outfit}")
+    return notes
+
+
+def _scene_linked_bindings(spec: dict[str, Any], lang: str) -> dict[str, str]:
+    if not spec.get("scene_reference_image"):
+        return {}
+    locale = str(spec.get("locale") or "")
+    layouts = {
+        "zh": f"空间参考（{locale or '本场'}）：各拍沿用房间布局、固定陈设和位置关系",
+        "en": f"location reference ({locale or 'the scene'}): preserve the layout and fixed props across shots",
+        "ja": f"空間資料（{locale or '本場面'}）：各カットで間取りと固定物の位置を維持",
+        "ko": f"공간 참고 ({locale or '현재 장면'}): 각 숏에서 공간 구성과 고정 소품 위치를 유지",
+    }
+    binding = {"图片1": f"图片1={layouts.get(lang, layouts['zh'])}"}
+    roles = {
+        "zh": "{name} 的角色状态参考图，沿用人物外貌与所选服装",
+        "en": "{name}'s character-state reference: use this appearance and the specified outfit",
+        "ja": "{name} の人物資料：外見と指定された衣装を参照",
+        "ko": "{name} 인물 참고 이미지: 외형과 지정 의상에 사용",
+    }
+    for index, name in _shot_role_ref_groups(spec):
+        role = roles.get(lang, roles["zh"]).format(name=name)
+        binding[f"图片{index}"] = f"图片{index}={role}"
+    return binding
+
+
 def _shot_role_ref_notes(spec: dict[str, Any], start_index: int = 2,
                          lang: str = "zh") -> tuple[str, ...]:
     """分镜视频的角色参考图绑定：图片1=本镜画面，图片2 起=角色底图。"""
@@ -3051,13 +3197,16 @@ def _shot_beats_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCamera
     """
     pk = pack_for(lang)
     segments = pk.title_segments
-    if spec.get("establish"):
+    scene_linked = bool(spec.get("scene_linked"))
+    if scene_linked:
+        first_note = ""
+    elif spec.get("establish"):
         first_note = pk.beats_first_establish.format(segments=segments)
     elif _shot_role_ref_groups(spec):
         first_note = pk.beats_first_roles.format(segments=segments)
     else:
         first_note = pk.beats_first_plain.format(segments=segments)
-    notes: list[str] = [first_note]
+    notes: list[str] = [first_note] if first_note else []
     # 视角按这一支视频的逐拍计划走：图片所在拍的视角与图片一致；
     # 其余拍吃判据的 viewpoint，没标再从机位句反推。
     # - pov：全局 POV 声明（多拍/硬切不再锁图片1视点）；
@@ -3066,15 +3215,20 @@ def _shot_beats_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCamera
     viewpoint_mode, _viewpoints = _shot_viewpoint_plan(spec)
     if viewpoint_mode == "pov":
         notes.extend(_pov_shot_notes(
-            spec, anchored=True, cuts=_beats_have_cuts(spec), force=True, lang=lang,
+            spec, anchored=not scene_linked, cuts=_beats_have_cuts(spec), force=True, lang=lang,
         ))
     elif viewpoint_mode == "mixed":
         notes.append(pk.pov_view_mixed)
         notes.extend(_pov_limb_notes(spec, lang))
     else:
         notes.append(pk.observer_view_note.format(segments=segments))
-    notes.extend(_image_timing_notes(spec, lang))
-    notes.extend(_shot_role_ref_notes(spec, 2, lang))
+    if not scene_linked:
+        notes.extend(_image_timing_notes(spec, lang))
+        notes.extend(_shot_role_ref_notes(spec, 2, lang))
+    # W1：多套服装拼图 ⇒ 说明从左往右第几套、本镜用第几套。
+    notes.extend(_wardrobe_sheet_notes(spec, lang))
+    # W3：超出参考位预算的角色降级为文本。
+    notes.extend(_secondary_cast_notes(spec, lang))
     sound = str(spec.get("shot_sound_cue") or "").strip()
     if sound:
         notes.append(pk.frame_sound_label.format(value=sound))
@@ -3109,6 +3263,8 @@ def _shot_hold_contract(spec: dict[str, Any], has_frame: bool,
         camera=pk.hold_camera_frame if has_frame else pk.hold_camera_noframe,
         notes=(pk.hold_meta, *_pov_shot_notes(spec, anchored=has_frame, lang=lang),
                *_image_timing_notes(spec, lang), *_shot_role_ref_notes(spec, 2, lang),
+               *_wardrobe_sheet_notes(spec, lang),
+               *_secondary_cast_notes(spec, lang),
                pk.hold_motion, _hold_rhythm(spec, lang), *_shot_motion_notes(spec, lang)),
         # 2026-11-09 用户定案：「能量爆发式特效」对分镜没有意义，cut 不写特效句。
         beat_fx="", beat_sync="",
@@ -3127,6 +3283,8 @@ def _shot_establish_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCa
             camera=pk.shot_move_camera,
             notes=(meta.format(path=path), *_image_timing_notes(spec, lang),
                    *_shot_role_ref_notes(spec, 2, lang),
+                   *_wardrobe_sheet_notes(spec, lang),
+                   *_secondary_cast_notes(spec, lang),
                    *_shot_motion_notes(spec, lang), pk.establish_world),
             beat_fx="", beat_sync="",
         )
@@ -3136,6 +3294,8 @@ def _shot_establish_contract(spec: dict[str, Any], lang: str = "zh") -> ClimaxCa
         camera=pk.hold_camera_frame,
         notes=(meta, *_image_timing_notes(spec, lang),
                *_shot_role_ref_notes(spec, 2, lang),
+               *_wardrobe_sheet_notes(spec, lang),
+               *_secondary_cast_notes(spec, lang),
                *_shot_motion_notes(spec, lang), pk.hold_motion, _hold_rhythm(spec, lang)),
         beat_fx="", beat_sync="",
     )
@@ -3151,6 +3311,8 @@ def _shot_move_single_contract(spec: dict[str, Any], lang: str = "zh") -> Climax
         camera=pk.shot_move_camera,
         notes=(pk.shot_move_meta.format(path=path), *_pov_shot_notes(spec, anchored=False, lang=lang),
                *_image_timing_notes(spec, lang), *_shot_role_ref_notes(spec, 2, lang),
+               *_wardrobe_sheet_notes(spec, lang),
+               *_secondary_cast_notes(spec, lang),
                pk.reveal_world, *_shot_motion_notes(spec, lang)),
         beat_fx="", beat_sync=_climax_beat_sync(motion),
     )
@@ -3168,6 +3330,8 @@ _SPARSE_ACTION_CUES = (
     "晃", "抖", "颤", "蹭", "贴", "压", "抽", "掀", "盖", "穿", "脱", "解", "扣",
     "迈", "跑", "踢", "抓", "扶", "撑", "俯", "仰", "倾", "摆", "卷",
     "挂", "鼓", "飘", "吹", "垂", "扬", "拍", "揉", "摸", "碰",
+    "滑", "掠", "擦", "抹", "拂", "扫", "拭", "触", "摇", "挥", "递", "接",
+    "点", "弹", "敲", "拧", "扳", "拽", "扯", "捏", "夹", "搓", "磨",
 )
 # 特写/近景/局部本来就不需要交代环境与光线；不能拿环境词表误判为稀疏。
 _SPARSE_CLOSEUP_CUES = (
@@ -3185,15 +3349,19 @@ def _sparse_beat_warnings(spec: dict[str, Any]) -> list[str]:
     for index, beat in enumerate(beats, start=1):
         description = str(beat.get("description") or "").strip()
         subject = str(beat.get("subject_motion") or "").strip()
+        action, action_source = _beat_action_text(beat)
+        visible_result = str(beat.get("visible_result") or "").strip()
+        environment = str(beat.get("environment") or "").strip()
+        focus = str(beat.get("focus") or "").strip()
         camera = str(beat.get("camera_position") or "").strip()
         framing = str(beat.get("framing") or "").strip()
-        if not description and not subject:
+        if not description and not subject and not action and not visible_result:
             issues.append(f"第{index}段无画面/动作")
             continue
         missing: list[str] = []
-        if len(description) < 40:
+        if action_source == "description" and len(description) < 40:
             missing.append(f"description仅{len(description)}字")
-        combined = f"{framing}{camera}{subject}{description}"
+        combined = f"{framing}{camera}{subject}{description}{action}{visible_result}{environment}{focus}"
         closeup = any(cue in framing for cue in _SPARSE_CLOSEUP_CUES)
         if not closeup and not any(cue in combined for cue in _SPARSE_ENV_CUES):
             missing.append("缺环境/道具/光线")
@@ -3209,6 +3377,79 @@ def _sparse_beat_warnings(spec: dict[str, Any]) -> list[str]:
         "④ 分镜信息过稀：" + "；".join(issues)
         + "；视频模型只能自行补全（按合同写足 60–120 字可见画面）"
     ]
+
+
+def kling_profile_fallback(spec: dict[str, Any], *, has_first_frame: bool) -> str:
+    """The current storyboard adapter can bind only one opening image for this profile."""
+    if spec.get("scene_linked"):
+        return "scene_reference"
+    if (not has_first_frame or spec.get("shot_image_timing") not in ("first", "start", None, "")
+            or spec.get("image_time_s") not in (None, 0)):
+        return "opening_frame_unavailable"
+    if spec.get("role_refs") or spec.get("role_ref_bindings"):
+        return "additional_reference_images"
+    beats = spec.get("shot_video_beats") or []
+    if not beats or any(not isinstance(beat, dict) or not beat.get("visible_result") for beat in beats):
+        return "incomplete_directed_beats"
+    if sum(_beat_seconds(beat) for beat in beats) != spec.get("shot_duration_s"):
+        return "timeline_mismatch"
+    return ""
+
+
+def _kling_segment_text(value: object) -> str:
+    """Strip sentence-ending punctuation before the profile adds its own separator."""
+    return re.sub(r"[\s。．.!！?？；;：:,，]+$", "", str(value or "").strip())
+
+
+def _compile_kling_45_prompt(spec: dict[str, Any], lang: str) -> tuple[str, list[str]]:
+    """Render already-grounded execution beats from the anonymized video view."""
+    labels = KLING_PACKS.get(lang, KLING_PACKS["zh"])
+    mode, viewpoints = _shot_viewpoint_plan(spec)
+    narrator = str(spec.get("narrator") or "")
+    rows = [labels.reference]
+    sections = [labels.sections[0]]
+    raw_beats = spec["shot_video_beats"]
+    continuity = _kling_segment_text(raw_beats[0].get("continuity"))
+    first_beat_details = [_kling_segment_text(raw_beats[0].get(key)) for key in (
+        "focus", "video_action", "visible_result", "environment",
+    )]
+    if continuity and not any(continuity.casefold() in text.casefold() for text in first_beat_details):
+        rows.append(f"{labels.continuity}: {continuity}{labels.period}")
+        sections.append(labels.continuity)
+    cursor = 0
+    for index, beat in enumerate(raw_beats):
+        end = cursor + _beat_seconds(beat)
+        viewpoint = viewpoints[index] if index < len(viewpoints) else "observer"
+        camera = [_kling_segment_text(beat.get(key))
+                  for key in ("framing", "camera_position", "camera_motion")]
+        action = _kling_segment_text(_IMAGE_ALIGN_RE.sub("", _beat_action_text(beat)[0]))
+        result = _kling_segment_text(beat["visible_result"])
+        focus = _kling_segment_text(beat.get("focus"))
+        environment = _kling_segment_text(beat.get("environment"))
+        if viewpoint == "pov":
+            camera = [_pov_safe_framing(camera[0]), _pov_safe_camera_position(camera[1]), camera[2]]
+            camera = [_pov_replace_narrator(value, narrator) for value in camera]
+            action, result, focus, environment = (_kling_segment_text(
+                _pov_rewrite_beat_text(_pov_replace_narrator(value, narrator)))
+                for value in (action, result, focus, environment))
+        parts = [labels.cut] if index and beat.get("cut") else []
+        if mode in ("mixed", "pov"):
+            parts.append(labels.pov if viewpoint == "pov" else labels.observer)
+        if any(camera):
+            parts.append(f"{labels.camera}: {', '.join(filter(None, camera))}")
+        if focus:
+            parts.append(f"{labels.focus}: {focus}")
+        parts.append(f"{labels.action}: {_silent_speech_text(action)}")
+        if environment:
+            parts.append(f"{labels.environment}: {environment}")
+        parts.append(f"{labels.result}: {_silent_speech_text(result)}")
+        if beat.get("sound_cue"):
+            parts.append(f"{labels.sound}: {_kling_segment_text(beat['sound_cue'])}")
+        interval = f"{cursor}–{end}s"
+        sections.append(interval)
+        rows.append(f"{interval} | " + labels.separator.join(parts) + labels.period)
+        cursor = end
+    return "\n".join([*rows, labels.ending]), [*sections, labels.sections[1]]
 
 
 def build_video_request(
@@ -3227,6 +3468,7 @@ def build_video_request(
     skeleton: "VideoSkeleton | None" = None,
     caps: dict[str, Any] | None = None,
     lang: str = "zh",
+    kling_profile: bool = False,
 ) -> dict[str, Any]:
     """组装「上交给视频模型的参数」（dry-run，不提交）。
 
@@ -3260,6 +3502,13 @@ def build_video_request(
       ① 的秒数、④ 的拍界与 `submit.duration` 必须同源（第 106 刀 · 实稿发现 1/2）。
     """
     preset = preset or {}
+    scene_linked = bool(spec.get("scene_linked"))
+    scene_linked_images: list[str] = []
+    if scene_linked and (scene_image := str(spec.get("scene_reference_image") or "")):
+        scene_linked_images.append(scene_image)
+        scene_linked_images.extend(dict.fromkeys(
+            str(ref["base_image"]) for ref in spec.get("role_ref_bindings") or []
+        ))
     spec = _clean_spec(spec or {})
     if mode in (
         "shot_cut", "shot_move_single", "shot_establish",
@@ -3277,7 +3526,7 @@ def build_video_request(
         spec = model_scene
     # 分镜角色参考图：图片1=本镜画面，图片2 起=角色底图；所有镜型同一编号。
     # 槽数以模板能力为天花板：多声明一张前端不会上传的图，比少一张更坏（第 106 刀同源）。
-    if mode in ("shot_cut", "shot_move_single", "shot_establish", "shot_establish_move"):
+    if not scene_linked and mode in ("shot_cut", "shot_move_single", "shot_establish", "shot_establish_move"):
         ref_limit = _caps_reference_slots(caps)
         role_groups = _shot_role_ref_groups(spec, limit=ref_limit)
         role_refs = [
@@ -3320,7 +3569,16 @@ def build_video_request(
     # ④ 台词预算统计（第 105 刀）：仅 firstlast 的拍计划产出。
     quote_stats: dict[str, int] = {}
 
-    if mode == "firstlast":
+    if scene_linked:
+        ctr = _shot_beats_contract(spec, lang)
+        shot_intent = {"intent": ctr.intent, "reason": "scene_linked"}
+        prompt = compile_climax_video_prompt(
+            spec, duration_hint=_shot_seconds(spec, duration_hint, caps),
+            model_name=model, size=size, skeleton=skeleton, contract=ctr, lang=lang,
+        )
+        images = scene_linked_images
+        binding = _scene_linked_bindings(spec, lang)
+    elif mode == "firstlast":
         # 批 1：生产链在成帧**之前**编译（图地址此时必为空），但首尾帧随后由前端链
         # 成对挂上 ⇒ pending_frame 视为「图会到」，② 不再写「无参考图」。
         # 第 106 刀（实稿发现 1/2）：模板能力是天花板——模板没有尾帧槽就没有「图片2」，
@@ -3510,7 +3768,7 @@ def build_video_request(
         "firstlast" if mode == "shot_move"
         else ("establish" if mode in ("shot_establish", "shot_establish_move") else mode)
     )
-    warnings = _missing_frame_warnings(
+    warnings = ([] if scene_linked_images else ["场景参考图未就绪"]) if scene_linked else _missing_frame_warnings(
         warning_mode, first_frame, last_frame, pending_frame,
         allows_last=_caps_allows_last_frame(caps),
     )
@@ -3536,6 +3794,13 @@ def build_video_request(
     else:
         seconds = duration_hint
 
+    if kling_profile:
+        prompt, prompt_sections = _compile_kling_45_prompt(spec, lang)
+        labels = KLING_PACKS.get(lang, KLING_PACKS["zh"])
+        binding = {"图片1": _binding_entry(labels.reference, first_frame, pending_frame)}
+    else:
+        prompt_sections = _section_names(mode, skeleton)
+
     return {
         "mode": mode,
         "submit": {
@@ -3549,7 +3814,7 @@ def build_video_request(
             "content_type": "multipart/form-data" if images else "application/json",
         },
         "reference_binding": binding,
-        "prompt_sections": _section_names(mode, skeleton),
+        "prompt_sections": prompt_sections,
         "shot_intent": shot_intent,
         # 对白时间轴（firstlast 且本轮有 TTS 台词才有；climax/transition 恒 None）
         "dialogue": dialogue,

@@ -2,6 +2,16 @@
 
 from app.services import scene_card
 
+
+def test_room_reference_keeps_the_carpet_path_and_entrance_separate():
+    card = scene_card.extract_scene_card("旧仓库里，红毯从侧门一直铺到中央高台的木阶。", locale="旧仓库")
+    props = {item["item"]: item["position"] for item in card["fixed_props"]}
+    architecture = {item["item"]: item["position"] for item in card["architecture"]}
+    assert architecture["side door"] == "entrance"
+    assert "steps" in architecture
+    assert props["red carpet"] == "from the side door to the steps of the central platform"
+    assert "red carpet from the side door to the steps of the central platform" in scene_card.build_scene_prompt(card)
+
 WAREHOUSE = (
     "旧仓库的木门前铺着红毯，门框缠着白纱，红毯一直铺到仓库中央的木板台子。\n"
     "腓特烈从侧门走进来，白色婚纱拖在红毯上。\n"
@@ -86,8 +96,9 @@ def test_build_scene_prompt_asks_for_room_panorama():
     prompt = scene_card.build_scene_prompt(card)
 
     assert "wide-angle interior panorama" in prompt
-    assert "from a corner inside the room" in prompt
-    assert "entire room layout visible" in prompt
+    assert "from high near a room corner" in prompt
+    assert "approximately 20 degrees below horizontal" in prompt
+    assert "the ground plan and vertical structures are visible together" in prompt
     assert "16:9 landscape composition" in prompt
     assert "foreground: wooden door" not in prompt
 
@@ -128,8 +139,7 @@ def test_extract_scene_card_promotes_landmark_fixtures():
     assert "台前" not in architecture
 
 
-def test_extract_scene_card_records_door_condition_and_platform_steps():
-    """正文写「木门被拆掉了一半」「木板垫高的台子」：门要有破损状态，台要有台阶。"""
+def test_extract_scene_card_records_door_condition():
     card = scene_card.extract_scene_card(
         "旧仓库的木门被拆掉了一半，剩下的门框上缠着白纱。"
         "红毯一直铺到仓库中央的木板台子。"
@@ -142,32 +152,44 @@ def test_extract_scene_card_records_door_condition_and_platform_steps():
 
     prompt = scene_card.build_scene_prompt(card)
     assert "broken doorway with half a wooden door leaf" in prompt
-    assert "the half-dismantled door leaf is broken and half missing" in prompt
-    assert "jagged planks, torn hinges, a large open gap" in prompt
-    assert "wooden steps at the middle of the platform front edge" in prompt
-    assert "red carpet leads up those steps onto the platform" in prompt
+    assert "torn hinges" not in prompt
+    assert "steps" not in prompt
 
 
-def test_build_scene_prompt_keeps_door_off_platform_and_carpet_origin():
-    """门不能长在台上；红毯进入房间的那一端必须看得见侧门。"""
+def test_build_scene_prompt_honors_the_stated_route_and_door_state():
     card = scene_card.extract_scene_card(
-        "旧仓库的木门前铺着红毯。红毯一直铺到仓库中央的木板台子。；同场景地标：侧门"
+        "旧仓库右侧的侧门紧闭。红毯从侧门一直铺到中央高台的木阶。"
     )
 
     prompt = scene_card.build_scene_prompt(card)
 
-    assert "no door stands on the platform" in prompt
-    assert "doors are set into the surrounding walls" in prompt
-    assert "one single continuous straight red carpet" in prompt
-    assert "side door in the foreground left wall, open and clearly visible" in prompt
-    assert (
-        "red carpet runs in a straight diagonal line from that side door "
-        "to the middle of the platform front edge"
-    ) in prompt
-    assert "wooden steps at the middle of the platform front edge" in prompt
-    assert "red carpet leads up those steps onto the platform" in prompt
-    assert "red carpet does not split, branch, bend, or run around the platform" in prompt
-    assert "the other door is closed and has no carpet" in prompt
+    assert "side door (closed)" in prompt
+    assert "red carpet from the side door to the steps of the central platform" in prompt
+    assert "both endpoints of each route visible together" in prompt
+    assert "left wall" not in prompt and "onto the platform" not in prompt
+
+
+def test_natural_scene_scope_and_unknown_space_avoid_invented_room_layout():
+    outside = scene_card.extract_scene_card("沿河岸的石滩通向瀑布。", locale="瀑布外")
+    inside = scene_card.extract_scene_card("洞内的铁板桥跨过石隙。", locale="岩洞")
+    assert "exterior panorama" in scene_card.build_scene_prompt(outside)
+    inside_prompt = scene_card.build_scene_prompt(inside)
+    assert "naturally formed rock floor" in inside_prompt and "iron plate footbridge" in inside_prompt
+    assert "room corner" not in inside_prompt
+    assert "interior" not in scene_card.build_scene_prompt({})
+
+
+def test_fixed_objects_keep_their_named_reference_instead_of_becoming_room_zones():
+    card = scene_card.extract_scene_card(
+        "洞内正当中立着石碣。石碣右侧有石床。锅灶傍崖存火迹。樽罍靠案见殽渣。"
+    )
+    assert card["layout"] == {"center": "upright stone tablet"}
+    layout = scene_card.spatial_layout(card)
+    assert "stone bed to the right of the upright stone tablet" in layout
+    assert "hearth against the cliff face" in layout
+    assert "ceramic vessels against the worktable" in layout
+    prompt = scene_card.build_scene_prompt(card)
+    assert prompt.index("hearth against the cliff face") < prompt.index("single elevated oblique panorama")
 
 
 def test_build_scene_prompt_uses_exterior_panorama_for_courtyard():
@@ -189,15 +211,66 @@ def test_build_scene_prompt_expands_half_withered_tree():
 
     prompt = scene_card.build_scene_prompt(card)
 
-    assert "one side of the tree is bare and dead" in prompt
+    assert "one side bare" in prompt
     assert "sparse withered leaves" in prompt
 
 
 def test_build_scene_prompt_keeps_camera_inside_room():
-    prompt = scene_card.build_scene_prompt({"space_type": "bedroom"})
+    prompt = scene_card.build_scene_prompt({"space_type": "bedroom", "camera": {"angle": "low angle"}})
 
-    assert "camera stands inside the room, no doorway frame in the foreground" in prompt
-    assert "any door is on the side or back wall, not in the foreground" in prompt
+    assert "from high near a room corner" in prompt
+    assert "deep focus across the entire set" in prompt and "low angle" not in prompt
+
+
+def test_wedding_set_dressing_fills_edges_without_changing_the_carpet_route():
+    context = "旧仓库布置成婚礼会场。红毯从侧门一直铺到中央高台的木阶。"
+    card = scene_card.extract_scene_card(context, locale="旧仓库")
+    prompt = scene_card.build_scene_prompt(card)
+    route = "red carpet from the side door to the steps of the central platform"
+    assert route in prompt
+    assert prompt.index(route) < prompt.index("supporting set dressing")
+    assert "one continuous run of red carpet with exactly two ends" in prompt
+    assert "wedding floral arrangements" in prompt and "wedding fabric hangings" in prompt
+    assert "leave the established routes, steps, sightlines and landmarks clear" in prompt
+    assert all("wedding floral" not in item for item in card["do_not_change"])
+
+    plain = scene_card.extract_scene_card(context + "会场没有任何装饰。", locale="旧仓库")
+    plain["set_dressing"] = [{"text": "floral arches", "cue": "婚礼"}]
+    assert "supporting set dressing" not in scene_card.build_scene_prompt(plain)
+
+
+def test_exterior_reference_uses_the_same_oblique_view_and_covers_elevation():
+    prompt = scene_card.build_scene_prompt({
+        "space_type": "desert dunes",
+        "relations": [{"text": "an unbroken slope descends from the ridge to the basin"}],
+    })
+    assert "wide-angle exterior panorama" in prompt
+    assert "approximately 20 degrees below horizontal" in prompt
+    assert "an unbroken slope descends from the ridge to the basin" in prompt
+
+
+def test_scene_rule_fallback_keeps_unfamiliar_key_object_shapes():
+    room = scene_card.extract_scene_card("草地上立着半圆形镜面。", locale="野外")
+    sea = scene_card.extract_scene_card("海面有一艘救生艇和一块临时救生筏。", locale="海面")
+    assert "upright semicircular glass display" in scene_card.build_scene_prompt(room)
+    prompt = scene_card.build_scene_prompt(sea)
+    assert "lifeboat with a long open hull" in prompt
+    assert "small makeshift flotation raft" in prompt
+
+
+def test_scene_rule_fallback_keeps_full_office_when_one_desk_has_the_action():
+    card = scene_card.extract_scene_card(
+        "会计办公室占据整层楼面。蓝灰色布面隔板组成成排工位。近处工位有一把滚轮椅，桌上放着键盘。"
+        "两组工位之间有一条长过道。各张桌面各有不同，旁边的桌面摞着账单和文件架。",
+        locale="办公室", room_scoped=True,
+    )
+    prompt = scene_card.build_scene_prompt(card)
+    assert "full open-plan office floor" in prompt
+    assert "both sides of a continuous main aisle" in prompt
+    assert "fabric cubicle partitions" in prompt
+    assert "varied everyday desk arrangements" in prompt
+    assert "paper bills" in prompt and "document trays" in prompt
+    assert prompt.index("full open-plan office floor") < prompt.index("keyboards")
 
 
 def test_build_scene_prompt_includes_inferred_structural_details():
@@ -218,7 +291,7 @@ def test_build_scene_prompt_is_empty_scene_without_characters():
     assert "warehouse" in prompt
     assert "red carpet" in prompt
     assert "from entrance to center" in prompt
-    assert "raised wooden platform at center" in prompt
+    assert "raised wooden platform at the center" in prompt
     assert "flat anime illustration" in prompt
     assert "腓特烈" not in prompt
 

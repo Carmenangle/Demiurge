@@ -53,6 +53,9 @@ _DENY_PREFIXES = (
     "/api/node-manager",
     "/api/models",
     "/api/gguf",
+    # Listing and testing stdio servers are part of the PC configuration surface.
+    "/api/mcp",
+    "/api/plugins/gateway-key",
     "/api/visual-ci",
     # 离线资源同步：导出会把 PC 的模型密钥、作品与素材打进 zip，属 PC 独占能力。
     "/api/config",

@@ -90,6 +90,7 @@ export interface OrchestrationDeps {
   templates: Template[];
   chat: Chat;
   comfyuiUrl: string;
+  executionUrl?: string;
   /** 会话 id：后台编排任务归属。为空（home 草稿区）时退回同步等待。 */
   threadId?: string;
   imageStyle?: string;  // 用户选的提示词风格 ""/sd/gpt/banana，透传给 workflowPorts
@@ -106,7 +107,7 @@ export interface OrchestrationDeps {
    * 不再要求他再打一条 `/s`——多一步只会让人以为「应用完了就没了」。
    * 由 useChatSession 注入（它持有 submitGraph 与轮询链），本模块不直接发请求。
    */
-  runWorkflowNow?: (cardId: string) => void | Promise<void>;
+  runWorkflowNow?: (cardId: string, executionUrl: string) => void | Promise<void>;
 }
 
 // 工作流输入口编排：读节点结构 → AI 出计划 → 写画布/capturedGraph。
@@ -561,7 +562,9 @@ export function useWorkflowOrchestration(deps: OrchestrationDeps) {
   //
   // 可重入（2026-11-30）：同一计划卡允许反复点「（重新）应用到画布」。卡片标「已应用」
   // 只代表外层派发过，不等于真的写进去了；失败时用户应当能原地重试，而不必重打需求。
-  const applyWorkflowOps = async (planMsgId: string): Promise<boolean> => {
+  const applyWorkflowOps = async (
+    planMsgId: string, { submitAfterApply = true, executionUrl = deps.executionUrl ?? comfyuiUrl } = {},
+  ): Promise<boolean> => {
     const planMsg = messages.find((m) => m.id === planMsgId);
     const plan = planMsg?.portsPlan;
     if (!plan) return false;
@@ -573,7 +576,7 @@ export function useWorkflowOrchestration(deps: OrchestrationDeps) {
     pendingApplyFallbacks.delete(planMsgId);
 
     if (card.workflow.done) {
-      return applyOpsToCaptured(planMsgId, plan, card);
+      return applyOpsToCaptured(planMsgId, plan, card, executionUrl, submitAfterApply);
     }
     await applyOpsToCanvas(planMsgId, plan, card);
     return true;
@@ -654,6 +657,8 @@ export function useWorkflowOrchestration(deps: OrchestrationDeps) {
     planMsgId: string,
     plan: NonNullable<ChatMessage["portsPlan"]>,
     card: ChatMessage,
+    executionUrl: string,
+    submitAfterApply: boolean,
   ): Promise<boolean> => {
     const graph: any = JSON.parse(JSON.stringify(card.workflow!.capturedGraph));
     const results: any[] = [];
@@ -686,10 +691,15 @@ export function useWorkflowOrchestration(deps: OrchestrationDeps) {
           if (src) {
             try {
               const file = await srcToFile(src, `laf_${Date.now()}_${op.image_index}`);
-              name = (await uploadImage(file, comfyuiUrl)).name;
+              name = (await uploadImage(file, executionUrl)).name;
               uploaded[op.image_index] = name;
             } catch (e) { r.msg = `图上传失败：${(e as Error).message}`; results.push(r); continue; }
           }
+        }
+        if (!name) {
+          r.msg = "参考图缺失，未写入输入节点";
+          results.push(r);
+          continue;
         }
         const cur = node.inputs[op.input];
         if (Array.isArray(cur) && graph[cur[0]]?.class_type === "LoadImage") {
@@ -726,11 +736,13 @@ export function useWorkflowOrchestration(deps: OrchestrationDeps) {
     //
     // 用户的预期是「AI 编排 = 输入参数 + 提交执行」，不该再手动打一条 /s。
     // 只在全部 op 成功时才自动跑：部分失败时提交等于用错误参数出图。
-    if (allOk && runWorkflowNow) {
+    if (allOk && !submitAfterApply) {
+      notify(`已更新参数 ${okN}/${results.length} 项，正在提交执行…`);
+    } else if (allOk && runWorkflowNow) {
       notify(`已更新参数 ${okN}/${results.length} 项，正在提交执行…`);
       // 等一拍再提交：setMessages 的图要先进 state，runWorkflow 读的才是新图
       // （这正是本模块与 useChatSession 之间那个"提交旧图"事故的同源风险，别重犯）。
-      window.setTimeout(() => { void runWorkflowNow(card.id); }, 0);
+      window.setTimeout(() => { void runWorkflowNow(card.id, executionUrl); }, 0);
     } else {
       // 走到这里的两种情形都要说清下一步：
       // ① 有 op 失败 ⇒ 没自动跑，修好后手动 /s；

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,39 @@ from pathlib import Path
 from app.config import DATA_DIR
 from app.services.agent_contracts import CtxLike
 from app.services import chat_snapshot, chat_story_context, run_trace
+from app.services.narrative_world_state import DialogueResult, normalize_dialogue_result
+
+
+def parse_dialogue_result(raw: str) -> DialogueResult | None:
+    """解析聊天模型可选的结构化结果，不识别旧纯文本为写回指令。"""
+    text = raw.strip()
+    fence = re.match(r"^```(?:json)?\s*", text, re.IGNORECASE)
+    if fence:
+        text = text[fence.end():].removesuffix("```").strip()
+    envelope = re.search(r'\{[\s\S]*?"(?:reply|thought|relation_delta|memory_event|next_intent|silent)"\s*:', text)
+    if not envelope:
+        return None
+    if not text.startswith("{"):
+        return DialogueResult()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return DialogueResult()
+    if not isinstance(value, dict) or "reply" not in value:
+        return DialogueResult()
+    return normalize_dialogue_result(value)
+
+
+def dialogue_fields(result: DialogueResult | None, text: str, recipient: str) -> dict | None:
+    """候选记忆必须能在这条可见气泡中逐字找到。"""
+    if result is None or result.silent or not text.strip():
+        return None
+    memory = result.memory_event
+    if len(memory) > 96 or memory not in text:
+        memory = ""
+    if not result.relation_delta and not memory:
+        return None
+    return {"recipient": recipient, "relation_delta": result.relation_delta, "memory_candidate": memory}
 
 #: 好感度门槛（-100..100 连续标量）：30 ≈ 明显友好，但还不是恋人级。
 _AFFINITY_THRESHOLD = 30.0
@@ -149,7 +183,7 @@ def affinity_for(ctx: CtxLike, speaker: str) -> float | None:
 def _minutes_to_seconds(value: object, default_minutes: float) -> float:
     """设置里的分钟值 → 秒；非法/缺省用内置默认，0 表示取消该门槛。"""
     try:
-        minutes = float(value)
+        minutes = float(value) if isinstance(value, (int, float, str)) else default_minutes
     except (TypeError, ValueError):
         minutes = float(default_minutes)
     return max(0.0, minutes) * 60.0
@@ -170,12 +204,31 @@ def decide(
         return False, "no_thread"
     if not chat_story_context.has_story_material(ctx):
         return False, "no_story_material"
+    from app.services import character_state
+
+    base = str(ctx.get("output_dir") or "").strip()
+    repo_id = str(ctx.get("repo_id") or "").strip()
+    if base and repo_id and speaker:
+        try:
+            state = character_state.load_state(base, repo_id, speaker)
+            blocked = {"0", "false", "no", "否", "不可行动", "不可用"}
+            labels = ("可行动", "可用", "行动状态")
+            keys = [f"{speaker}·{label}" for label in labels]
+            if state.card_name == speaker:
+                keys.extend(labels)
+            values = (state.叙事[key].value for key in keys if key in state.叙事)
+            if any(str(value).strip().casefold() in blocked for value in values):
+                return False, "participant_unavailable"
+        except (OSError, ValueError) as exc:
+            run_trace.emit(ctx, "chat.initiative_availability_error", error=str(exc)[:200])
     affinity = affinity_for(ctx, speaker)
     if affinity is None:
         return False, "no_affinity"
     min_affinity = _AFFINITY_THRESHOLD
+    affinity_setting = ctx.get("chat_min_affinity")
     try:
-        min_affinity = float(ctx.get("chat_min_affinity"))
+        if affinity_setting is not None:
+            min_affinity = float(affinity_setting)
     except (TypeError, ValueError):
         pass
     if affinity < min_affinity:
@@ -199,8 +252,10 @@ def decide(
         return False, "cooldown"
     # 每日上限：闲置/冷却都设 0 时仍兜住刷屏与 token 成本（0=不限）。
     daily_max = _DAILY_MAX
+    daily_max_setting = ctx.get("chat_initiative_daily_max")
     try:
-        daily_max = int(ctx.get("chat_initiative_daily_max"))
+        if daily_max_setting is not None:
+            daily_max = int(daily_max_setting)
     except (TypeError, ValueError):
         pass
     if daily_max > 0:

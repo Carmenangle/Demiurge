@@ -3,8 +3,15 @@
 // PC 构建不设 ⇒ 开关全关、零行为变化。
 import { apiUrl } from "../api/client";
 import { loadMobileRemote } from "../api/mobileRemote";
+import { isLoopbackHost } from "./loopbackUrl";
 
 export const MOBILE_PROFILE = import.meta.env.VITE_MOBILE_PROFILE === "1";
+
+/** 本机设置的界面入口。远程写入仍由后端权限校验负责。 */
+export function showLocalDesktopSettings(location: Location): boolean {
+  return !MOBILE_PROFILE && isLoopbackHost(location.hostname) &&
+    isLoopbackHost(new URL(apiUrl("/user-state"), location.href).hostname);
+}
 
 /** 联机同库是否开着（store 水合前问一句「谁是真值」）。
  *  查不到配置时按「联机中」处理：宁可少写一次，也不拿本机快照覆盖电脑的仓库/模型。 */

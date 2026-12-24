@@ -1,4 +1,21 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { PortsPlan } from "../src/api/ai/workflowPorts";
+
+const planSubmit = "**/api/ai/workflow-ports/async";
+const planStatus = "**/api/ai/workflow-ports/task/e2e-plan";
+
+async function mockPlanTask(page: Page, result: () =>
+  { status: "running" } | { status: "done"; plan: PortsPlan } | { status: "failed"; error: string }) {
+  const requests: Array<Record<string, unknown>> = [];
+  await page.route(planSubmit, async (route) => {
+    requests.push(route.request().postDataJSON());
+    await route.fulfill({ json: { task_id: "e2e-plan", status: "running" } });
+  });
+  await page.route(planStatus, (route) => route.fulfill({
+    json: { task_id: "e2e-plan", plan: null, error: "", ...result() },
+  }));
+  return requests;
+}
 
 async function selectWork(page: Page) {
   const pickers = page.locator(".repo-picker select");
@@ -22,33 +39,22 @@ test("AI 编排明确提示发送，并展示规划中到计划卡的完整反�
   await expect(input).toBeVisible();
   await page.screenshot({ path: "../_tmp/e2e-workflow-orchestration/01-clicked.png" });
 
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let requestBody: any;
-  await page.route("**/api/ai/workflow-ports", async (route) => {
-    requestBody = route.request().postDataJSON();
-    await gate;
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        summary: "已规划夜景提示词",
-        ops: [{ node_id: "6", input: "text", action: "set_widget", value: "夜景提示词" }],
-      }),
-    });
-  });
+  let done = false;
+  const requests = await mockPlanTask(page, () => done ? { status: "done", plan: {
+    summary: "已规划夜景提示词",
+    ops: [{ node_id: "6", input: "text", action: "set_widget", value: "夜景提示词" }],
+  } } : { status: "running" });
 
   await input.fill("/a 编排测试流 写一个夜景");
   await input.press("Enter");
   await expect(page.getByText("正在编排工作流输入口…")).toBeVisible();
-  await expect.poll(() => requestBody?.scene).toBe("写一个夜景");
-  expect(requestBody.force).toBe(true);
-  expect(requestBody.node_schema).toEqual(expect.arrayContaining([
-    expect.objectContaining({ id: "6", type: "CLIPTextEncode" }),
-  ]));
+  await expect.poll(() => requests[0]).toMatchObject({
+    scene: "写一个夜景", force: true, card_id: "workflow-scene",
+    node_schema: expect.arrayContaining([expect.objectContaining({ id: "6", type: "CLIPTextEncode" })]),
+  });
   await page.screenshot({ path: "../_tmp/e2e-workflow-orchestration/02-planning.png" });
 
-  release();
+  done = true;
   await expect(page.getByText("已规划夜景提示词")).toBeVisible();
   await expect(page.getByText("正在编排工作流输入口…")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "应用到画布" })).toBeVisible();
@@ -60,7 +66,6 @@ test("对话忙时 /a 仍走编排，不落入多 Agent 队列", async ({ page }
   let releaseAgent!: () => void;
   const agentGate = new Promise<void>((resolve) => { releaseAgent = resolve; });
   let enqueueCount = 0;
-  let planBody: any;
   await page.route("**/api/ai/multi-agent", async (route) => {
     await agentGate;
     await route.fulfill({
@@ -73,17 +78,12 @@ test("对话忙时 /a 仍走编排，不落入多 Agent 队列", async ({ page }
     enqueueCount += 1;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ task: { id: "queued-a" } }) });
   });
-  await page.route("**/api/ai/workflow-ports", async (route) => {
-    planBody = route.request().postDataJSON();
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(planBody.scene === "写一个夜景" ? {
-        summary: "忙时已编排",
-        ops: [{ node_id: "6", input: "text", action: "set_widget", value: "夜景提示词" }],
-      } : { is_orchestration: false, summary: "", ops: [] }),
-    });
-  });
+  await page.route("**/api/ai/workflow-ports", (route) =>
+    route.fulfill({ json: { is_orchestration: false, summary: "", ops: [] } }));
+  const requests = await mockPlanTask(page, () => ({ status: "done", plan: {
+    summary: "忙时已编排",
+    ops: [{ node_id: "6", input: "text", action: "set_widget", value: "夜景提示词" }],
+  } }));
 
   await page.goto("/#/story");
   await selectWork(page);
@@ -97,7 +97,7 @@ test("对话忙时 /a 仍走编排，不落入多 Agent 队列", async ({ page }
   await expect(page.getByText("忙时已编排").last()).toBeVisible();
   await expect(page.getByRole("button", { name: "应用到画布" })).toBeVisible();
   expect(enqueueCount).toBe(0);
-  expect(planBody).toMatchObject({ scene: "写一个夜景", force: true });
+  expect(requests).toEqual([expect.objectContaining({ scene: "写一个夜景", force: true })]);
 
   await input.fill("这句普通对话仍需排队");
   await input.press("Enter");
@@ -203,10 +203,9 @@ test("自然语言运行消费前文编译代码块，并写入模板真实提�
   expect(agentCalls).toBe(0);
 });
 
-test("已选工作流下编写提示词强制出节点计划，应用后运行提交新参数", async ({ page }) => {
-  let plannerBody: any;
+async function verifyPlannedSubmission(page: Page, method: "自然语言运行" | "应用到画布") {
   let agentCalls = 0;
-  let submitBody: any;
+  const submissions: Array<{ workflow: Record<string, { inputs: Record<string, unknown> }> }> = [];
   const graph = { "329": { class_type: "PrimitiveStringMultiline", inputs: { value: "旧提示词" } } };
   const items = [{
     id: "workflow-scene", role: "assistant", text: "",
@@ -228,14 +227,10 @@ test("已选工作流下编写提示词强制出节点计划，应用后运行�
     contentType: "application/json",
     body: JSON.stringify({ exposed_ids: ["329"], workflow: { nodes: [{ id: 329, type: "PrimitiveStringMultiline", widgets_values: ["旧提示词"] }], links: [] } }),
   }));
-  await page.route("**/api/ai/workflow-ports", async (route) => {
-    plannerBody = route.request().postDataJSON();
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ summary: "已编译到提示词口", ops: [{ node_id: "329", input: "value", action: "set_widget", value: "planned prompt" }] }),
-    });
-  });
+  const requests = await mockPlanTask(page, () => ({ status: "done", plan: {
+    summary: "已编译到提示词口",
+    ops: [{ node_id: "329", input: "value", action: "set_widget", value: "planned prompt" }],
+  } }));
   await page.route("**/api/ai/multi-agent", async (route) => {
     agentCalls += 1;
     await route.fulfill({ status: 200, contentType: "text/event-stream", body: 'data: {"type":"done"}\n\n' });
@@ -244,7 +239,7 @@ test("已选工作流下编写提示词强制出节点计划，应用后运行�
     status: 200, contentType: "application/json", body: JSON.stringify({ running: true }),
   }));
   await page.route("**/api/comfyui/submit_graph", async (route) => {
-    submitBody = route.request().postDataJSON();
+    submissions.push(route.request().postDataJSON());
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ prompt_id: "e2e-planned-prompt", node_count: 1 }) });
   });
 
@@ -254,23 +249,30 @@ test("已选工作流下编写提示词强制出节点计划，应用后运行�
   await input.fill("请把这段内容编译成工作流提示词");
   await input.press("Enter");
   await page.getByText("已编译到提示词口").waitFor();
-  expect(plannerBody).toMatchObject({ scene: "请把这段内容编译成工作流提示词", force: true });
+  expect(requests).toEqual([expect.objectContaining({ scene: "请把这段内容编译成工作流提示词", force: true })]);
   expect(agentCalls).toBe(0);
 
-  await input.fill("帮我提交到工作流并运行工作流");
-  await input.press("Enter");
+  if (method === "自然语言运行") {
+    await input.fill("帮我提交到工作流并运行工作流");
+    await input.press("Enter");
+  } else {
+    await page.getByRole("button", { name: "应用到画布", exact: true }).click();
+  }
   await expect(page.getByText(/已更新参数 1\/1 项/)).toBeVisible();
   await expect(page.getByText(/已提交到 ComfyUI 生成（prompt_id: e2e-planned-prompt/)).toBeVisible();
-  expect(submitBody.workflow["329"].inputs.value).toBe("planned prompt");
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0].workflow["329"].inputs.value).toBe("planned prompt");
   expect(agentCalls).toBe(0);
-});
+}
+
+for (const method of ["自然语言运行", "应用到画布"] as const) {
+  test(`已选工作流编排后通过「${method}」只提交一次新参数`, async ({ page }) => {
+    await verifyPlannedSubmission(page, method);
+  });
+}
 
 test("AI 编排失败时替换占位并透出模型错误", async ({ page }) => {
-  await page.route("**/api/ai/workflow-ports", (route) => route.fulfill({
-    status: 502,
-    contentType: "application/json",
-    body: JSON.stringify({ detail: "对话模型未配置" }),
-  }));
+  await mockPlanTask(page, () => ({ status: "failed", error: "对话模型未配置" }));
   await page.goto("/#/story");
   await selectWork(page);
   await page.locator('[data-message-id="workflow-scene"]').getByRole("button", { name: "AI 编排" }).click();
@@ -293,14 +295,14 @@ test("刷新后恢复的编排占位被终结为中断提示，不冒充仍在�
     if (route.request().method() === "POST") saved.push(route.request().postDataJSON());
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items }) });
   });
-  await page.route("**/api/ai/workflow-ports", async (route) => {
+  await page.route(planSubmit, async (route) => {
     plannerCalls += 1;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ops: [] }) });
   });
 
   await page.goto("/#/story");
   await selectWork(page);
-  await expect(page.getByText(/编排已中断（页面重新加载或后端重启）/)).toBeVisible();
+  await expect(page.getByText(/编排已中断（后端重启或页面刷新）/)).toBeVisible();
   await expect(page.getByText("正在编排工作流输入口…")).toHaveCount(0);
   await expect.poll(() => saved.some((body) => body.messages?.some((message: any) => (
     message.id === "interrupted-planning" && message.text.includes("编排已中断")

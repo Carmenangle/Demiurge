@@ -169,6 +169,10 @@ def _app() -> FastAPI:
     def echo() -> dict:
         return {"local": True}  # 联机启用时这条应被代理走，不返回本地值
 
+    @app.get("/api/plugins/views")
+    def local_plugin_views() -> dict:
+        return {"device": "phone"}
+
     mobile_remote.install(app)
     return app
 
@@ -257,6 +261,26 @@ def test_本机端点与健康探针不走代理(fake_pc: dict):
     assert client.get("/api/health").json() == {"status": "local", "running_jobs": 0}
     assert client.get("/api/mobile/remote").json() == {"local": True}
     assert pc.requests == []
+
+
+def test_freepool_source_is_explicit_and_local_auth_still_covers_both(fake_pc: dict):
+    pc = fake_pc["pc"]
+    url = f"http://127.0.0.1:{pc.port}"
+    _write_config(fake_pc["tmp"], url)
+    app = _app()
+    local_auth.install(app, PHONE_TOKEN)
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    headers = {"X-Demiurge-Token": PHONE_TOKEN}
+    assert client.get("/api/mobile/local-freepool/views").status_code == 401
+    assert client.get("/api/mobile/local-freepool/views", headers=headers).json() == {"device": "phone"}
+    assert client.get("/api/mobile/pc-freepool/providers/unrelated/status", headers=headers).status_code == 404
+    assert pc.paths() == []
+    result = client.get("/api/mobile/pc-freepool/views", headers=headers).json()
+    assert result["path"] == "/api/plugins/views" and result["token"] == PC_TOKEN
+    _write_config(fake_pc["tmp"], url, enabled=False)
+    assert client.get("/api/mobile/pc-freepool/views", headers=headers).status_code == 409
+    assert client.get("/api/mobile/local-freepool/views", headers=headers).status_code == 200
+    assert pc.paths() == ["/api/plugins/views"]
 
 
 def test_手机令牌闸在最外层_未认证不触达PC(fake_pc: dict):

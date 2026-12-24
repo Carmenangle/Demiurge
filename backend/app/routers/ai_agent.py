@@ -1,7 +1,7 @@
 """图像智能体端点：SSE 流式生成 + 后台运行状态 + 打断。
 生成跑在后台线程（agent_runner），与 HTTP 连接解耦。
 """
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Any, Literal
@@ -140,21 +140,33 @@ if _missing_wire_fields:
     raise RuntimeError(f"MultiAgentRequest 缺少共享 wire 字段：{sorted(_missing_wire_fields)}")
 
 
+def _can_use_local_video_director(req: MultiAgentRequest, request: Request) -> bool:
+    from app.services.lan_pairing import paired
+    from app.services.request_guard import is_loopback_client
+
+    return bool(req.video_mode == "shots" and req.comfy_illustrate and req.forced_route != "delegate"
+                and request.client and is_loopback_client(request.client.host) and not paired(request.scope))
+
+
 @router.post("/multi-agent")
-def multi_agent(req: MultiAgentRequest) -> StreamingResponse:
+def multi_agent(req: MultiAgentRequest, request: Request) -> StreamingResponse:
     """Supervisor 多 Agent（LangGraph）：默认普通对话，明确执行时分派图片/视频/工具专家。SSE 流式，
     透出节点流转({trace})供前端展示协作过程。生成同样跑在 agent_runner 后台线程里。"""
-    from app.services import agent_runner
-    from app.services.agent_request_context import from_payload
+    from app.services import agent_delegation, agent_runner
+    from app.services.agent_request_context import LOCAL_VIDEO_DIRECTOR, from_payload
 
-    if not req.message.strip() and not req.images and not req.image_mask:
+    if req.forced_route != "delegate" and not req.message.strip() and not req.images and not req.image_mask:
         raise HTTPException(status_code=400, detail="内容为空")
 
     context = from_payload(req.model_dump())
+    if _can_use_local_video_director(req, request):
+        context[LOCAL_VIDEO_DIRECTOR] = True
     try:
         q = agent_runner.run_multi_stream(context)
     except agent_runner.RunAlreadyActive as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except agent_delegation.DelegationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return sse_response(lambda: agent_runner.drain(q))
 
 
@@ -502,7 +514,10 @@ class RegenerateImageRequest(BaseModel):
 @router.post("/regenerate-image")
 def regenerate_image(req: RegenerateImageRequest) -> dict[str, object]:
     """按结果消息保存的不可变参数直接重放，不经过 Supervisor 或提示词改写。"""
-    from app.services import generation_store, image_gen
+    from app.services import generation_store, image_gen, repo_meta
+
+    if (err := repo_meta.works_root_violation(req.output_dir)):
+        raise HTTPException(status_code=400, detail=err)
 
     regeneration = {
         "kind": "ai-image", "prompt": req.prompt, "images": list(req.images),
@@ -537,9 +552,6 @@ def regenerate_image(req: RegenerateImageRequest) -> dict[str, object]:
             persist_kw["gen_proxy"] = req.gen_proxy_url
         if req.target_message_id and req.target_slot_id:
             persist_kw["write_snapshot"] = False
-        from app.services import repo_meta as _rm
-        if (err := _rm.works_root_violation(req.output_dir)):
-            raise HTTPException(status_code=400, detail=err)
         rec = generation_store.persist_image(
             req.thread_id, req.repo_id, req.prompt, url, req.output_dir,
             req.embed_base_url, req.embed_api_key, req.embed_model,
@@ -616,8 +628,9 @@ def image_agent_running(thread_id: str = "home") -> dict[str, object]:
 @router.get("/image-agent/running-threads")
 def image_agent_running_threads() -> dict[str, object]:
     """当前有后台生成任务在跑的所有 thread（仓库 id），供后台活动面板列出。"""
-    from app.services import thread_admission
-    return {"threads": thread_admission.active_threads()}
+    from app.services import agent_delegation, thread_admission
+    return {"threads": [thread for thread in thread_admission.active_threads()
+                        if not agent_delegation.is_task_thread(thread)]}
 
 
 class ChatQueueEnqueueRequest(MultiAgentRequest):
@@ -625,10 +638,15 @@ class ChatQueueEnqueueRequest(MultiAgentRequest):
 
 
 @router.post("/chat-queue/enqueue")
-def chat_queue_enqueue(req: ChatQueueEnqueueRequest) -> dict[str, object]:
+def chat_queue_enqueue(req: ChatQueueEnqueueRequest, request: Request) -> dict[str, object]:
     """把一条忙时排队消息落后端队列；worker 在前一条结束后串行认领执行（刷新/重开仍继续）。"""
     from app.services import chat_agent_queue
+    from app.services.agent_request_context import LOCAL_VIDEO_DIRECTOR
+    if req.forced_route == "delegate":
+        raise HTTPException(status_code=400, detail="请在委派弹窗直接发起只读委派")
     payload = req.model_dump()
+    if _can_use_local_video_director(req, request):
+        payload[LOCAL_VIDEO_DIRECTOR] = True
     if req.image_mask:
         payload["image_mask"] = req.image_mask.model_dump()
     task = chat_agent_queue.enqueue(payload)

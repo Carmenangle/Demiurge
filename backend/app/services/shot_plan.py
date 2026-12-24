@@ -125,7 +125,7 @@ def _beat_index_at(beats: list[dict], second: int) -> int:
 
 
 def _pick_image_beat(start_anchor: str, beats: list[dict],
-                     image_timing: str) -> tuple[int, int, str]:
+                     image_timing: str, image_source: str | None = None) -> tuple[int, int, str]:
     """图片锁定在哪一拍：返回 (拍下标, 秒数, timing)。
 
     ⚠ 这是「图片＝视频第 N 秒」的**唯一选拍口**：`resolve_image_position`（元信息秒数）
@@ -133,6 +133,13 @@ def _pick_image_beat(start_anchor: str, beats: list[dict],
     """
     total = sum(_beat_seconds(beat) for beat in beats)
     timing = str(image_timing or "start").strip().lower()
+    if timing == "scene":
+        return 0, 0, timing
+    if timing == "first":
+        return 0, 0, "start"
+    if image_source is not None:
+        index = scene_illustration.storyboard_reference_index(beats, image_source) or 0
+        return index, sum(_beat_seconds(beat) for beat in beats[:index]), "at" if index else "start"
     if timing == "end":
         return max(0, len(beats) - 1), total, "end"
     if timing == "mid":
@@ -158,17 +165,12 @@ def _pick_image_beat(start_anchor: str, beats: list[dict],
 
 
 def resolve_image_position(item: "ShotPlanItem") -> tuple[int, str]:
-    """图片在本镜里的**实际秒数**与位置。
-
-    判据只给 start/mid/end，但图片是按锚点句生成的：若锚点落在第 2 段，
-    图片就不是首帧（用户 2026-11-10 实锤：镜0 的图是 3–6s 的人物入场，
-    不能塞进视频的第 1 段）。这里用锚点与 beats 的二元组匹配选段：
-    - end ⇒ 末段；mid ⇒ 中点；start ⇒ 与锚点最匹配的那一段（通常是第 2 段）。
-    """
+    """显式 at 从有效出处选拍，旧 start/mid/end 仍按原口径计算。"""
     beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
     if not beats:
-        return image_time_second(item.duration_s, item.image_timing), item.image_timing
-    _index, second, timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+        timing = "start" if item.initial_frame or item.image_source is not None else item.image_timing
+        return image_time_second(item.duration_s, timing), timing
+    _index, second, timing = _pick_image_beat(item.start_anchor, beats, item.image_selection_timing, item.image_source)
     return second, timing
 
 
@@ -181,7 +183,7 @@ def image_beat(item: "ShotPlanItem") -> dict | None:
     beats = [beat for beat in (item.video_beats or []) if isinstance(beat, dict)]
     if not beats:
         return None
-    index, _second, _timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+    index, _second, _timing = _pick_image_beat(item.start_anchor, beats, item.image_selection_timing, item.image_source)
     if index < 0 or index >= len(beats):
         return None
     return beats[index]
@@ -206,7 +208,7 @@ def framing_core(text: str) -> str:
 def image_beat_framing(item: "ShotPlanItem") -> str:
     """图片所在拍**应当生效**的景别（空＝不覆盖锚点整镜 framing）。
 
-    ⚠ 只在「该拍与整镜的核心景别不同」时返回——同一景别的措辞细化（`中景，侧身偏头` →
+    显式中段图按所选拍取景。旧锚点仅在「该拍与整镜的核心景别不同」时返回——同一景别的措辞细化（`中景，侧身偏头` →
       `中景，侧身`、`中景` → `中景，两人交叠姿势`）不覆盖：那串里混的是姿态/光源，不是
       景别，拿它当构图会把「两人交叠姿势」写进构图槽。锚点没有景别词时照常采用该拍值。
     """
@@ -214,8 +216,8 @@ def image_beat_framing(item: "ShotPlanItem") -> str:
     if not isinstance(beat, dict):
         return ""
     value = str(beat.get("framing") or "").strip()
-    if not value:
-        return ""
+    if not value or (item.image_source and item.image_time_s > 0):
+        return value
     anchor_core = framing_core(getattr(item, "framing", ""))
     beat_core = framing_core(value)
     if anchor_core and beat_core and anchor_core == beat_core:
@@ -253,7 +255,7 @@ def frame_scope_for_item(item: "ShotPlanItem") -> dict:
             "beat_start_s": 0,
             "beat_end_s": max(1, int(item.duration_s or 1)),
         }
-    index, _second, timing = _pick_image_beat(item.start_anchor, beats, item.image_timing)
+    index, _second, timing = _pick_image_beat(item.start_anchor, beats, item.image_selection_timing, item.image_source)
     start = sum(_beat_seconds(beat) for beat in beats[:index])
     return {
         "source": "beat",
@@ -455,6 +457,8 @@ def image_position_for_anchor(anchor: dict) -> tuple[int, str]:
         end_anchor="", transition_desc="", duration_s=0,
         video_mode="", image_key="", end_image_key="",
         image_timing=str(anchor.get("image_timing") or "start"),
+        initial_frame=anchor.get("image_timing") == "first",
+        image_source=str(anchor.get("image_source") or "") if anchor.get("image_timing") == "at" else None,
         video_beats=[
             beat for beat in (anchor.get("video_beats") or []) if isinstance(beat, dict)
         ],
@@ -928,6 +932,166 @@ def with_frame_focus(
     return f"{scope}\n{focus}" if scope else focus
 
 
+_FIRST_INSERT_RE = re.compile(r"(?:扎(?:在|入|进)|插(?:入|进)|刺(?:入|进)|嵌入|\b(?:drives?|inserts?|pushes?)\b.{0,32}\binto\b)", re.I)
+_FIRST_CLOSE_RE = re.compile(r"(?:合上门|关上门|把门合上|拉门框|\b(?:pulls?|pushes?|closes?)\b.{0,22}\bdoor\b)", re.I)
+_LATER_DISPLAY_RE = re.compile(r"(?:(?:屏幕|显示屏).{0,26}(?:显示|出现|给出)|在显示屏上给出|\bscreen\b.{0,24}\b(?:displays?|shows?|appears?)\b)", re.I)
+_DISPLAY_SURFACE_RE = re.compile(r"屏幕|显示屏|\b(?:screen|monitor|display)\b", re.I)
+_EMBEDDED_FACT_RE = re.compile(r"\b(?:(?:is|are|already)\s+)*(?:embedded|inserted|lodged)\s+(?:in|into)\s+", re.I)
+_CLOSING_DOOR_FACT_RE = re.compile(r"\bdoor\s+being\s+(?:pulled|pushed)\s+(?:shut|closed)\b(?:\s+by\s+[^,.;]+)?", re.I)
+_DOOR_CONTACT_FACT_RE = re.compile(r"\b(door(?: panel| edge)?)\s+(?:(?:is|remains|already)\s+)*(?:pressed|pressing|resting)\s+against\s+", re.I)
+_SCREEN_CONTENT_FACT_RE = re.compile(r"\b(screen|display|monitor)\s+(?:(?:is|already)\s+)*(?:displaying|showing)\s+[^,.;]+", re.I)
+_SCREEN_GLYPH_COMPARISON_RE = re.compile(r"(?:先前|之前|上一(?:个|次))[^，。！？；]{0,12}(?:字形|符号)[^，。！？；]{0,18}(?:相似|相同|笔画)")
+
+
+def _storyboard_initial_transitions(facts: list[str], anchor: dict) -> list[str]:
+    """回退能从节拍逐字辨认的状态变化。沿用事实中的实体和空间。"""
+    beats = anchor.get("video_beats") or []
+    if not beats:
+        return facts
+    evidence = [" ".join(scene_illustration.beat_sources(beat)) or str(beat.get("video_action") or "")
+                for beat in beats]
+    if _FIRST_INSERT_RE.search(evidence[0]) and sum(bool(_EMBEDDED_FACT_RE.search(fact)) for fact in facts) == 1:
+        facts = [_EMBEDDED_FACT_RE.sub("poised just outside ", fact) for fact in facts]
+    if _FIRST_CLOSE_RE.search(evidence[0]) and sum(bool(_CLOSING_DOOR_FACT_RE.search(fact)) for fact in facts) == 1:
+        facts = [_CLOSING_DOOR_FACT_RE.sub("door open", fact) for fact in facts]
+    if _FIRST_CLOSE_RE.search(evidence[0]) and sum(bool(_DOOR_CONTACT_FACT_RE.search(fact)) for fact in facts) == 1:
+        facts = [_DOOR_CONTACT_FACT_RE.sub(r"\1 still separated from ", fact) for fact in facts]
+    if not _DISPLAY_SURFACE_RE.search(evidence[0]) and any(_LATER_DISPLAY_RE.search(source) for source in evidence[1:]):
+        facts = [_SCREEN_CONTENT_FACT_RE.sub(r"\1", fact) for fact in facts]
+    return list(dict.fromkeys(facts))
+
+
+def _show_screen_comparison(beats: list[dict], window: str, *, image_source: str = "") -> None:
+    """两次屏显是辨认原文符号变化的证据，沿用同一取景来交代。"""
+    if len(beats) < 2:
+        return
+    ending = beats[-1]
+    source = " ".join(scene_illustration.beat_sources(ending))
+    if not _SCREEN_GLYPH_COMPARISON_RE.search(source):
+        return
+    display_sources = [sentence[0].strip() for sentence in re.finditer(r"[^。！？\n]+[。！？]?", window)
+                       if _LATER_DISPLAY_RE.search(sentence[0])]
+    if len(display_sources) < 2:
+        return
+    first_source, next_source = display_sources[0], display_sources[-1]
+    first_display = next((beat for beat in beats[:-1] if any(
+        first_source in part or (_LATER_DISPLAY_RE.search(part) and part in first_source)
+        for part in scene_illustration.beat_sources(beat)
+    )), None)
+    if first_display is None and len(beats) == 4:
+        opening, next_display = beats[0], beats[-2]
+        if image_source and any(image_source in part for beat in (next_display, ending)
+                                for part in scene_illustration.beat_sources(beat)):
+            return
+        opening_sources = scene_illustration.beat_sources(opening)
+        following_sources = scene_illustration.beat_sources(beats[1])
+        first_position = window.find(first_source)
+        if not (opening_sources and following_sources
+                and 0 <= window.find(opening_sources[-1]) < first_position < window.find(following_sources[0])
+                and any(part in next_source for part in scene_illustration.beat_sources(next_display))
+                and (next_display.get("viewpoint") or "observer") == (ending.get("viewpoint") or "observer")
+                and int(opening["duration_s"]) >= 2
+                and int(next_display["duration_s"]) + int(ending["duration_s"]) <= 8):
+            return
+        first_display = {"source": first_source, "video_action": first_source, "duration_s": 2 if opening["duration_s"] >= 3 else 1,
+                         "viewpoint": next_display.get("viewpoint") or "observer"}
+        opening["duration_s"] -= first_display["duration_s"]
+        opening["video_action"] = " ".join(opening_sources)
+        ending["duration_s"] += next_display["duration_s"]
+        ending["sources"] = [*scene_illustration.beat_sources(next_display), *scene_illustration.beat_sources(ending)]
+        ending.pop("source", None)
+        source = " ".join(ending["sources"])
+        ending["sound_cue"] = str(next_display.get("sound_cue") or "")
+        beats[-2:-1] = []
+        beats.insert(1, first_display)
+    if first_display is None:
+        return
+    for beat in (first_display, ending):
+        beat.update(cut=True, framing="显示屏特写", camera_position="正对显示屏", camera_motion="固定机位")
+    ending["subject_motion"] = ""
+    ending["video_action"] = (
+        "屏幕留在新字形，用与先前字形相同的取景，能看清两者相似的笔画"
+        + ("，原先分开的部分已融合在新字形里" if re.search(r"融合|融在一起|合为一体", source) else "")
+    )
+    if not re.search(r"说|发声|声音|响|喊|低语|念出|叫", source):
+        ending["sound_cue"] = ""
+
+
+def apply_storyboard_reference_frame(scene: dict, anchor: dict, *, fallback_evidence: str = "") -> bool:
+    """画面提取与本段正文分流。旧锚点或没有独立画面事实仍走原取材路径。"""
+    if not scene_illustration.storyboard_reference_plan(anchor):
+        return False
+    initial = anchor.get("image_timing") == "first"
+    opening_facts = scene_illustration._normalize_image_facts(scene.get("image_facts"))
+    if initial:
+        opening_facts = _storyboard_initial_transitions(opening_facts, anchor)
+    facts, _conflicts = scene_illustration.storyboard_opening_facts(opening_facts, anchor.get("result_facts"))
+    if not facts and not fallback_evidence:
+        return False
+    opening = "\n".join(facts) or fallback_evidence
+    scene.update(initial_frame=initial, image_facts=facts, narrative=opening, protected_narrative=opening)
+    for key in ("draft_prompt", "visual_facts", "scene_anchor", "action_sequence", "encounter"):
+        scene.pop(key, None)
+    return True
+
+
+_STORYBOARD_DIALOGUE_RE = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"')
+
+
+def resolve_storyboard_viewpoint(anchor: dict, window: str, *, narrator: str = "", preference: str = "") -> dict:
+    """按本段本拍明确的观看动作分配眼位。输出拍与参考图共用这一份结论。"""
+    if not scene_illustration.storyboard_reference_plan(anchor):
+        return anchor
+    opening, closing = str(anchor.get("anchor") or ""), str(anchor.get("clip_end") or "")
+    end_offset = anchor.get("anchor_offset")
+    start = _anchor_start(window, opening, end_offset) if isinstance(end_offset, int) else window.find(opening)
+    end = window.find(closing, start) if closing and start is not None and start >= 0 else -1
+    window = window[start:end + len(closing)] if start is not None and start >= 0 and end >= 0 else ""
+    unquoted = _STORYBOARD_DIALOGUE_RE.sub(lambda match: " " * len(match[0]), window)
+    actor = "|".join(re.escape(name) for name in (narrator.strip(), "我") if name)
+    gaze = re.compile(
+        rf"(?:^|[。！？；，、\n]\s*)(?:在)?(?:{actor})(?:的视野中|眼前|(?:抬眼|低头|转头|回头|转身)?"
+        r"(?:终于|这才|才|就|便|清楚地|突然|猛然|只)?(?:看见|看到|看向|望向|望见|瞥见|目光落在|视线落在))"
+    )
+    eye_view = re.compile(rf"^\s*(?:在)?(?:{actor})(?:的视野[中里]|的眼前[，,：:]|眼前[，,：:])")
+    hidden = re.compile(r"(?:并未|没能|没有|没|未曾|无法|不能)看见|看不见|未察觉|毫无察觉|浑然不觉")
+    previous_view = ""
+    beat_offset = 0
+    beats: list[dict] = []
+    for raw in anchor.get("video_beats") or []:
+        beat = dict(raw)
+        evidence = str(beat.get("pov_source") or "").strip()
+        sources = scene_illustration.beat_sources(beat)
+        local_sources = [unquoted[position:position + len(source)] for source in sources
+                         if (position := window.find(source, beat_offset)) >= 0]
+        evidence_is_local = bool(evidence) and any(evidence in source for source in local_sources)
+        eye_view_source = next((source for source in local_sources if eye_view.search(source)
+                                and not hidden.search(source)), "")
+        pov = (
+            preference != "third_person" and (
+                eye_view_source or (beat.get("viewpoint") == "pov" and evidence_is_local
+                                      and bool(gaze.search(evidence)) and not hidden.search(evidence))
+            )
+        )
+        view = "pov" if pov else "observer"
+        if view == "observer" and (beat.get("viewpoint") == "pov" or video_prompt._beat_viewpoint(beat) == "pov"):
+            for key in ("camera_position", "framing"):
+                beat[key] = ""
+        elif view == "pov" and beat.get("viewpoint") != "pov":
+            beat.update(camera_position="", framing="", subject_motion="",
+                        video_action=eye_view.sub("", eye_view_source).lstrip("，,：: "))
+        if previous_view and previous_view != view:
+            beat["cut"] = True
+        beat["viewpoint"] = view
+        for source in sources:
+            offset = window.find(source, beat_offset)
+            if offset >= 0:
+                beat_offset = offset + len(source)
+        beats.append(beat)
+        previous_view = view
+    return {**anchor, "video_beats": beats}
+
+
 @dataclass
 class ShotPlanItem:
     """一个镜头 = 从某个锚点出发的一段视频。"""
@@ -955,6 +1119,12 @@ class ShotPlanItem:
     scene_key: str = ""          # 同场景分组键（scene-0/scene-1…）
     scene_anchor: str = ""       # 同场景共用的空间/陈设锚点（自动派生，非手工）
     scope_end_offset: int | None = None
+    initial_frame: bool = False
+    image_source: str | None = None  # None 为旧选拍；空串为显式 at 出处无效
+
+    @property
+    def image_selection_timing(self) -> str:
+        return "first" if self.initial_frame else self.image_timing
 
 
 @dataclass
@@ -1205,6 +1375,7 @@ def _strip_markup(value: str) -> str:
 
 def _scene_window(
     text: str, start: int | None, next_start: int | None, *, boundary: int | None = None,
+    start_bound: int | None = None,
 ) -> str:
     """取该镜所在自然段的**空间描述**；对白与「本帧落点」不算场景事实。
 
@@ -1233,6 +1404,8 @@ def _scene_window(
                 begin = boundary + (cut + 1 if cut >= 0 else pos)
             else:
                 begin = max(paragraph_start, boundary)
+    if start_bound is not None:
+        begin = max(begin, start_bound)
     paragraph_end = (text or "").find("\n\n", start)
     if paragraph_end < 0:
         paragraph_end = len(text or "")
@@ -1279,6 +1452,7 @@ def _scene_landmarks(items: list[dict], group: list[int], window: str) -> list[s
 
 def assign_scene_anchors(
     items: list[dict], text: str, *, warnings: list[str] | None = None,
+    continuity_locale: str | None = None,
 ) -> list[dict]:
     """给每个锚点写 `scene_key` / `scene_anchor`（同场景共用一个空间锚点）。
 
@@ -1343,22 +1517,42 @@ def assign_scene_anchors(
         for item in items
     ]
     groups: list[list[int]] = []
+    previous_locale = continuity_locale or ""
     for index, item in enumerate(items):
+        same = not groups or not _scene_shift_between(text, offsets[index - 1], offsets[index])
+        if continuity_locale is not None:
+            begin = (offsets[index - 1] or 0) if groups else 0
+            evidence = text[begin:offsets[index]]
+            if not same or (not groups and _scene_shift_between(text, 0, offsets[index])):
+                previous_locale = ""
+            if item.get("scene_source_span"):
+                item["scene_locale"] = str(item.get("locale") or previous_locale)
+            else:
+                item["scene_locale"] = scene_card.resolve_scene_locale(
+                    str(item.get("locale") or ""), evidence, previous_locale,
+                    require_room_evidence=scene_illustration.storyboard_reference_plan(item),
+                )
+            if (not item.get("scene_source_span") and item["scene_locale"] == previous_locale
+                    and _space_exit_cue(str(item.get("anchor") or ""))):
+                item["scene_locale"] = ""
+            previous_locale = item["scene_locale"]
         if not groups:
             groups.append([index])
             continue
         previous = items[index - 1]
-        same = not _scene_shift_between(text, offsets[index - 1], offsets[index])
         # ⚠ 同一锚点（正文偏移相同）**不可能换场**：判据常给同一句两次（一次特写一次中近景），
         # 而 locale 会各猜一个（「畜栏」「室内」「卧室」）⇒ 旧逻辑据此切场，把本该合成
         # 「一图多拍」的同句拆成两支视频（2026-11-20 堕落全文覆盖实测：镜 16/17、30/31）。
-        if same and offsets[index] != offsets[index - 1] and not _locale_similar(
-            str(previous.get("locale") or ""), str(item.get("locale") or ""),
-        ):
-            same = False
+        if same and offsets[index] != offsets[index - 1]:
+            if continuity_locale is None:
+                same = _locale_similar(str(previous.get("locale") or ""), str(item.get("locale") or ""))
+            else:
+                left = scene_card.scene_location_identity(previous["scene_locale"])
+                right = scene_card.scene_location_identity(item["scene_locale"])
+                same = not (right and left != right and (left or previous["scene_locale"]))
         # 隐含换场（2026-11-23）：本锚点写明「位移到另一个空间」（停在铁门外面）⇒ 切场。
         # ⚠ 只在偏移不同（不是同句多景别）且 `_SPACE_EXIT_RE` 命中时才切；零命中零回归。
-        if same and offsets[index] != offsets[index - 1] and _space_exit_cue(
+        if same and not item.get("scene_source_span") and offsets[index] != offsets[index - 1] and _space_exit_cue(
             str(item.get("anchor") or "")
         ):
             same = False
@@ -1366,6 +1560,14 @@ def assign_scene_anchors(
             groups[-1].append(index)
         else:
             groups.append([index])
+    room_boundaries: dict[int, int] = {}
+    if continuity_locale is not None:
+        for group in groups[1:]:
+            first = group[0]
+            previous_end, start = offsets[first - 1], starts[first]
+            if previous_end is not None and start is not None and previous_end <= start:
+                boundary = scene_card.room_entry_offset(text[previous_end:start], items[first]["scene_locale"])
+                room_boundaries[first] = previous_end + boundary if boundary is not None else start
     for scene_index, group in enumerate(groups):
         candidates = [
             index for index in group
@@ -1381,10 +1583,11 @@ def assign_scene_anchors(
         )
         next_start = starts[chosen + 1] if chosen + 1 < len(items) else None
         first = group[0]
+        after_first = room_boundaries.get(first + 1, starts[first + 1] if first + 1 < len(items) else None)
         anchor_text = _scene_window(
-            text, starts[first],
-            starts[first + 1] if first + 1 < len(items) else None,
-            boundary=offsets[first - 1] if first > 0 else None,
+            text, starts[first], after_first,
+            boundary=offsets[first - 1] if first > 0 and first not in room_boundaries else None,
+            start_bound=room_boundaries.get(first),
         )
         if not anchor_text:
             anchor_text = _scene_window(text, starts[chosen], next_start)
@@ -1392,14 +1595,35 @@ def assign_scene_anchors(
             anchor_text = str(items[chosen].get("anchor") or "").strip()
         # 兜底路径（直接取锚点句）同样要剥标记：`_scene_window` 已剥，这里防漏。
         anchor_text = _strip_markup(anchor_text).strip(" ，。；;、")
+        window = anchor_text
+        if continuity_locale is not None:
+            windows = [anchor_text]
+            for index in group[1:]:
+                end = room_boundaries.get(index + 1, starts[index + 1] if index + 1 < len(items) else None)
+                part = _scene_window(text, starts[index], end, start_bound=offsets[index - 1])
+                if part and part not in windows:
+                    windows.append(part)
+            window = "。".join(windows)
+        if all(items[index].get("scene_source_span") for index in group):
+            begin = items[first]["scene_source_span"][0]
+            end = items[group[-1]]["scene_source_span"][1]
+            window = _strip_markup(scene_card.without_scene_dialogue(text[begin:end])).strip()
+        elif items[first].get("image_timing") == "scene":
+            # 场景图给整间房间复用，收进两次换房间的正文，包含镜头之间的环境段。
+            begin = room_boundaries.get(first, (starts[first] or 0) if first else 0)
+            next_group = groups[scene_index + 1] if scene_index + 1 < len(groups) else []
+            end = room_boundaries.get(next_group[0], starts[next_group[0]]) if next_group else len(text)
+            window = _strip_markup(scene_card.without_scene_dialogue(text[begin:end])).strip() or window
         landmarks = _scene_landmarks(items, group, anchor_text)
         if landmarks:
-            anchor_text = f"{anchor_text}；同场景地标：{'、'.join(landmarks)}"
+            tail = f"；同场景地标：{'、'.join(landmarks)}"
+            anchor_text += tail
+            window += tail
         for index in group:
             items[index]["scene_key"] = f"scene-{scene_index}"
             items[index]["scene_anchor"] = anchor_text[:240]
             # 场景卡用完整窗口（含同场景地标后缀）；scene_anchor 只保留前 240 字给提示词。
-            items[index]["scene_window"] = anchor_text[:1200]
+            items[index]["scene_window"] = window[:1200]
     return items
 
 
@@ -1574,7 +1798,7 @@ def _can_merge_closeup(previous: dict, item: dict) -> bool:
     )
 
 
-def _merge_closeups_into_keyframes(items: list[dict]) -> list[dict]:
+def _merge_closeups_into_keyframes(items: list[dict], *, room_scoped: bool = False) -> list[dict]:
     """相邻近景不单独出图：合并进上一条主画面关键帧的 video_beats（2026-11-09 用户定案）。
 
     - 只在上一帧不是 `move` / `move_single`（连续运镜）或 `establish`（环境）时合并；
@@ -1589,7 +1813,7 @@ def _merge_closeups_into_keyframes(items: list[dict]) -> list[dict]:
             merged.append(item)
             continue
         previous = merged[-1]
-        if not _can_merge_closeup(previous, item):
+        if (room_scoped and previous.get("scene_key") != item.get("scene_key")) or not _can_merge_closeup(previous, item):
             merged.append(item)
             continue
         if not previous.get("video_beats"):
@@ -1625,7 +1849,22 @@ def _sentence_with_cue(segment: str, cues: tuple[str, ...]) -> str:
     return ""
 
 
-def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15) -> list[dict]:
+def _beat_content_key(beat: dict, *, legacy_prefix: bool = False, preserve_sources: bool = False) -> tuple:
+    description = str(beat.get("description") or "")
+    motion = str(beat.get("subject_motion") or "")
+    if legacy_prefix:
+        description, motion = description[:40], motion[:40]
+    return (
+        description, motion, str(beat.get("video_action") or ""),
+        str(beat.get("sound_cue") or ""), bool(beat.get("cut")),
+        *(str(beat.get(key) or "") for key in ("framing", "camera_position", "camera_motion", "viewpoint", "focus")),
+        tuple(scene_illustration.beat_sources(beat)) if preserve_sources else (),
+        tuple(tuple(entry.values()) for entry in scene_illustration.beat_wardrobe(beat)) if preserve_sources else (),
+    )
+
+
+def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15,
+                    preserve_sources: bool = False) -> list[dict]:
     """关键帧内部时间轴：最多 4 段，单段 1–8s，总量夹到 3–15s。
 
     近景/硬切都在这里表达，**不再为每个近景单独生图**（2026-11-09 用户定案）。
@@ -1662,11 +1901,15 @@ def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15) -
             beat["source"] = sources[0]
         elif sources:
             beat["sources"] = sources
+        if preserve_sources and item.get("focus"):
+            beat["focus"] = str(item["focus"]).strip()[:100]
+        if preserve_sources and (wardrobe := scene_illustration.beat_wardrobe(item)):
+            beat["wardrobe"] = wardrobe
         # 与上一拍**完全相同**（画面+动作都同）⇒ 不新增，时长并入上一拍
         # （判据常把同一格写两条；留着会变成「四拍一模一样」，2026-11-20 堕落镜 16/22 实测）。
-        if beats and (
-            beats[-1]["description"], beats[-1]["subject_motion"],
-        ) == (beat["description"], beat["subject_motion"]):
+        if beats and _beat_content_key(beats[-1], preserve_sources=preserve_sources) == _beat_content_key(
+            beat, preserve_sources=preserve_sources,
+        ):
             beats[-1]["duration_s"] = min(
                 8,
                 int(str(beats[-1]["duration_s"])) + int(str(beat["duration_s"])),
@@ -1690,11 +1933,11 @@ def fit_video_beats(value: object, *, min_total: int = 3, max_total: int = 15) -
     # 全镜去重：判据常把**同一格**写成多条（不一定相邻、末尾偶尔多一句），
     # 相邻去重挡不住 ⇒ 这里按（画面, 动作）整体去重，时长并入首次出现的那一拍。
     deduped: list[dict] = []
-    seen: dict[tuple[str, str], dict] = {}
+    seen: dict[tuple, dict] = {}
     for beat in beats:
         # ⚠ 用前 40 字比较：判据常把同一格写两条、只在末尾多一小句（「…胸部起伏」/「…胸部起伏，
         # 然后转头」），全等比较挡不住 ⇒ 会出现「四拍几乎一模一样」（堕落镜 22 实测）。
-        key = (str(beat["description"])[:40], str(beat["subject_motion"])[:40])
+        key = _beat_content_key(beat, legacy_prefix=True, preserve_sources=preserve_sources)
         if key in seen:
             kept = seen[key]
             kept["duration_s"] = min(
@@ -1840,6 +2083,8 @@ def _replace_dialogue_anchors(items: list[dict], text: str) -> list[dict]:
     同族处理——优先按账本段定位回落视觉句，避免窗口落到下一段。
     """
     for item in items:
+        if item.get("scene_source_span"):
+            continue
         anchor = str(item.get("anchor") or "").strip()
         first_line = anchor.splitlines()[0] if anchor else ""
         degenerate = bool(first_line) and not re.search(
@@ -1944,17 +2189,14 @@ def _anchor_as_beat(anchor: dict) -> dict:
 def _merge_anchor_into(previous: dict, current: dict) -> None:
     beats = [beat for beat in (previous.get("video_beats") or []) if isinstance(beat, dict)]
 
-    def _key(beat: dict) -> tuple[str, str]:
-        return (str(beat.get("description") or ""), str(beat.get("subject_motion") or ""))
-
-    seen = {_key(beat): beat for beat in beats}
+    seen = {_beat_content_key(beat): beat for beat in beats}
     additions = [
         beat for beat in (current.get("video_beats") or []) if isinstance(beat, dict)
     ] or [_anchor_as_beat(current)]
     for beat in additions:
         # ⚠ 同一句锚点被连续合并时（`_same_anchor_scene` 命中），current 的拍会被反复追加
         # ⇒ 出现「四拍完全一样」（2026-11-20 堕落镜 22 实测）。完全相同的拍只保留一次。
-        key = _key(beat)
+        key = _beat_content_key(beat)
         if key in seen:
             kept = seen[key]
             sources = list(dict.fromkeys([
@@ -2003,6 +2245,7 @@ _CARRY_PROP_TERMS = (
     "榨乳器", "瓶子", "床头柜", "床", "榻", "床单", "枕头", "被褥", "毯子",
     "台", "木台", "铁桶", "白花", "红毯", "花束", "梯子", "横梁", "扫帚",
     "门", "门框", "窗", "墙", "墙角", "柱", "铁栏", "铁架", "铁管", "绳索",
+    "铜盆", "杯子", "水槽", "水龙头",
     "桌", "石案", "椅", "帘", "灯", "蜡烛", "月光", "日光", "探照灯",
     "蛮啾", "手机", "喇叭",
 )
@@ -2028,7 +2271,7 @@ def _anchor_visible_text(anchor: dict) -> str:
     return " ".join(parts)
 
 
-def carry_entities(anchor: dict) -> set[str]:
+def carry_entities(anchor: dict, *, include_beats: bool = False) -> set[str]:
     """这一张图**能承载**的实体：画面里看得到的人 + 道具/服装/家具。
 
     ⚠ 用途＝合并判据：后续拍只要不引入**这张图里没有的实体**，同一张图就能演出来
@@ -2037,7 +2280,10 @@ def carry_entities(anchor: dict) -> set[str]:
       （里面的中文名词仍会被词表命中），不单独进集合。判据把道具写进 `anchor` 本身
       时命中率最高——这也是合同要求「写到道具/服装/关键部位一级」的原因。
     """
-    text = _anchor_visible_text(anchor)
+    text = _anchor_visible_text(anchor) if include_beats else " ".join((
+        str(anchor.get("anchor") or ""), str(anchor.get("composition") or ""),
+        *(str(item) for item in (anchor.get("image_facts") or [])),
+    ))
     entities = {
         str(name).strip() for name in (anchor.get("subjects") or []) if str(name).strip()
     }
@@ -2047,7 +2293,7 @@ def carry_entities(anchor: dict) -> set[str]:
 
 def can_carry(previous: dict, current: dict) -> bool:
     """上一镜那张图能否承载当前这一拍（不引入任何新实体）。"""
-    need = carry_entities(current)
+    need = carry_entities(current, include_beats=True)
     if not need:
         return False
     return need <= carry_entities(previous)
@@ -2118,9 +2364,10 @@ def merge_fragmented_anchors(anchors: list[dict], *, max_seconds: int = MAIN_SHO
         #      静止图能被 I2V 演成走/转身/说话，演不了的是「画面里根本没出现的东西」——
         #      蛮啾跳上桌、纸张飘落、拿出项圈，都是新实体 ⇒ 必须独立成镜。
         # 依据不足（判据没给 image_facts、锚点没写道具）时 c 会判 False ⇒ 退化成保守合并。
-        carryable = (
+        explicit = scene_illustration.storyboard_reference_plan(previous) or scene_illustration.storyboard_reference_plan(current)
+        carryable = not explicit and (
             _same_anchor_scene(previous, current)
-            or _is_closeup_anchor(current)
+            or (_is_closeup_anchor(current) and not (carry_entities(current) - carry_entities(previous)))
             or can_carry(previous, current)
         )
         if (
@@ -2134,9 +2381,65 @@ def merge_fragmented_anchors(anchors: list[dict], *, max_seconds: int = MAIN_SHO
     return merged
 
 
+def _split_scene_linked_clip(item: dict, text: str) -> list[dict]:
+    """A scene-linked clip has one location image, so valid new-space beats start a new clip."""
+    beats = item.get("video_beats") or []
+    if item.get("image_timing") != "scene" or not any(beat.get("locale") for beat in beats):
+        return [item]
+    opening, closing = str(item.get("anchor") or ""), str(item.get("clip_end") or "")
+    start = text.find(opening) if opening else -1
+    end = text.find(closing, start) if start >= 0 and closing else -1
+    if end < 0:
+        return [item]
+    window = text[start:end + len(closing)]
+    cursor = 0
+    locale = str(item.get("locale") or "")
+    groups: list[tuple[str, list[dict], int, int]] = []
+    for beat in beats:
+        sources = scene_illustration.beat_sources(beat)
+        first = -1
+        for source in sources:
+            offset = window.find(source, cursor)
+            if offset < 0:
+                return [item]
+            if first < 0:
+                first = offset
+            cursor = offset + len(source)
+        if first < 0:
+            return [item]
+        label = str(beat.get("locale") or "").strip()
+        if label:
+            locale = scene_card.resolve_scene_locale(
+                label, scene_card.without_scene_dialogue(window[first:cursor]), locale,
+                require_room_evidence=True,
+            ) or locale
+        if groups and groups[-1][0] == locale:
+            _, group_beats, begin, _ = groups[-1]
+            groups[-1] = locale, [*group_beats, beat], begin, cursor
+        else:
+            groups.append((locale, [beat], first, cursor))
+    if len(groups) == 1:
+        return [{**item, "locale": groups[0][0]}]
+    result = []
+    for index, (label, group, begin, finish) in enumerate(groups):
+        current = {key: value for key, value in item.items() if key not in (
+            "anchor_offset", "scene_key", "scene_locale", "scene_window", "scene_anchor",
+        )}
+        current.update(
+            anchor=opening if index == 0 and len(opening) <= finish else window[begin:finish][:36],
+            clip_end=closing if index == len(groups) - 1 else window[begin:finish][-36:],
+            locale=label, video_beats=group,
+        )
+        if index:
+            current.update(shot_type="cut", transition_desc="", framing=group[0].get("framing") or "")
+        result.append(current)
+    return result
+
+
 def prepare_storyboard_anchors(
     anchors: list[dict], text: str, main_actors: list[str] | set[str] | None = None,
     *, max_shot_seconds: int = 0, warnings: list[str] | None = None,
+    continuity_locale: str | None = None,
 ) -> list[dict]:
     """覆盖式分镜的第一道闸：保证开场环境镜 + 人物入场拍，首镜标为 establish。
 
@@ -2151,6 +2454,10 @@ def prepare_storyboard_anchors(
     ]
     if not items:
         return []
+    items = [part for item in items for part in _split_scene_linked_clip(item, text)]
+    planned_clips = any(scene_illustration.storyboard_reference_plan(item) for item in items)
+    if planned_clips and continuity_locale is None:
+        continuity_locale = ""
     # 对白不能当画面起始锚点：先换成前一句动作句（用户 2026-11-10 实锤）。
     items = _replace_dialogue_anchors(items, text)
     first = items[0]
@@ -2202,17 +2509,21 @@ def prepare_storyboard_anchors(
                 if sentence and sentence in (text or "") and not mentions_main:
                     first_original = first.get("original_index", 0)
                     items = [_establish_anchor(sentence, first_original - 1), *items]
-    items = _ensure_entrance_shot(items, text)
+    if not planned_clips:
+        items = _ensure_entrance_shot(items, text)
     # 覆盖账本：判据漏写段号时按锚点逐字落段；近景合并/去重前先补齐，
     # 被合并的段号才能随 `merge_paragraph_ledger` 带进主帧。
     items = [_infer_anchor_paragraphs(text, item) for item in items]
     # 相邻近景合并进主画面关键帧：不再为胸/背/腰/脚单独出图（用户定案）。
-    items = _merge_closeups_into_keyframes(items)
+    if continuity_locale is None:
+        items = _merge_closeups_into_keyframes(items)
     # 全自动连续锚点：同场景各镜共用空间锚点，生产/离线模拟都从这里取，不再手工写死。
-    items = assign_scene_anchors(items, text, warnings=warnings)
+    items = assign_scene_anchors(items, text, warnings=warnings, continuity_locale=continuity_locale)
+    if continuity_locale is not None and not planned_clips:
+        items = _merge_closeups_into_keyframes(items, room_scoped=True)
     # 碎片镜头合并（2026-11-20）：同场景相邻 cut 锚点并成「一图多拍」。
     # 必须放在 `assign_scene_anchors` 之后（合并要靠 `scene_key` 判同场景）。
-    if max_shot_seconds > 0:
+    if max_shot_seconds > 0 and not any(item.get("scene_source_span") for item in items):
         items = merge_fragmented_anchors(items, max_seconds=max_shot_seconds)
     return items
 
@@ -2346,7 +2657,7 @@ def build_shot_plan(
     total_s: int = 0, caps_duration: int = 0,
     main_actors: list[str] | set[str] | None = None,
     present: str = "", wardrobe_by_actor: dict[str, str] | None = None,
-    max_shot_seconds: int = 0,
+    max_shot_seconds: int = 0, continuity_locale: str | None = None,
 ) -> ShotPlan:
     """锚点数组 → 镜头清单（正文序、每锚点一支镜头、move 消费下一锚点正文但只用单图）。
 
@@ -2359,13 +2670,14 @@ def build_shot_plan(
     anchors = normalize_anchor_subjects(anchors, main_actors, warnings=warnings)
     anchors = prepare_storyboard_anchors(
         anchors, text, main_actors, max_shot_seconds=max_shot_seconds,
-        warnings=warnings,
+        warnings=warnings, continuity_locale=continuity_locale,
     )
     seq = sequence_id or "shots"
     items: list[ShotPlanItem] = []
     scene_windows: dict[str, str] = {}
     scene_locales: dict[str, str] = {}
     scene_framings: dict[str, str] = {}
+    scene_spaces: dict[str, dict] = {}
     count = len(anchors)
     for index, raw in enumerate(anchors):
         anchor = str(raw.get("anchor") or "").strip()
@@ -2395,6 +2707,8 @@ def build_shot_plan(
                 reason = "缺少 transition_desc"
             elif next_original != current_original + 1:
                 reason = "下一锚点在批量选择中被裁掉，不再相邻"
+            elif continuity_locale is not None and raw.get("scene_key") != nxt.get("scene_key"):
+                reason = "下一锚点属于不同的空间"
             elif not same_scene(
                 {"anchor_offset": start_offset}, {"anchor_offset": next_offset}, text,
             ):
@@ -2435,11 +2749,45 @@ def build_shot_plan(
                 scope_end = _locate(text, str(nxt.get("anchor") or ""))
         if scope_end is not None and nxt is not None:
             scope_end = max(0, int(scope_end) - len(str(nxt.get("anchor") or "")))
+        clip_end = str(raw.get("clip_end") or "")
+        if raw.get("scene_source_span"):
+            scope_end = raw["scene_source_span"][1]
+        elif clip_end and start_offset is not None:
+            opening = _anchor_start(text, anchor, start_offset)
+            if opening is not None:
+                endpoint = text.find(clip_end, opening, scope_end)
+                if endpoint >= 0:
+                    scope_end = endpoint + len(clip_end)
+                else:
+                    warnings.append(f"第 {index} 视频段末尾出处超出本段：{clip_end[:36]}")
+        image_source = str(raw.get("image_source") or "") if raw.get("image_timing") == "at" else None
         raw_beats = raw.get("video_beats")
-        beats = fit_video_beats(raw_beats)
-        if isinstance(raw_beats, list) and len(raw_beats) > 4:
+        if image_source and scene_illustration.storyboard_reference_index(
+            [beat for beat in (raw_beats or []) if isinstance(beat, dict)], image_source,
+        ) is None:
+            image_source = ""
+        beats = fit_video_beats(raw_beats, preserve_sources=scene_illustration.storyboard_reference_plan(raw))
+        if scene_illustration.storyboard_reference_plan(raw) and start_offset is not None:
+            window = text[max(0, start_offset - len(anchor)):scope_end]
+            for beat in beats:
+                sources = scene_illustration.beat_sources(beat)
+                if not sources or any(source not in window for source in sources):
+                    beat.pop("focus", None)
+            if image_source is not None and scene_illustration.storyboard_reference_index(
+                beats, image_source, window=window,
+            ) is None:
+                image_source = ""
+            if raw.get("image_timing") != "scene":
+                _show_screen_comparison(beats, window, image_source=image_source or "")
+        elif image_source is not None:
+            image_source = ""
+        if image_source == "":
+            warnings.append(f"第 {index} 镜中段参考图出处无效，回落开场画面")
+        raw_count = sum(isinstance(beat, dict) for beat in raw_beats) if isinstance(raw_beats, list) else 0
+        if raw_count > MAIN_SHOT_MAX_BEATS:
             warnings.append(
-                f"第 {index} 关键帧 video_beats {len(raw_beats)} 段超过上限 4，已截断",
+                f"第 {index} 关键帧 video_beats {raw_count} 段超过上限 {MAIN_SHOT_MAX_BEATS}，"
+                f"已按顺序合并，整理后共 {len(beats)} 段",
             )
         source_scope = beat_source_report(text, ShotPlanItem(
             shot_index=index, shot_type=shot_type, start_anchor=anchor, end_anchor=end_anchor,
@@ -2512,8 +2860,10 @@ def build_shot_plan(
             scene_windows[scene_key] = str(
                 raw.get("scene_window") or raw.get("scene_anchor") or anchor
             ).strip()[:1200]
-            scene_locales[scene_key] = str(raw.get("locale") or "").strip()[:80]
+            scene_locales[scene_key] = str(raw.get("scene_locale", raw.get("locale")) or "").strip()[:80]
             scene_framings[scene_key] = str(raw.get("framing") or "").strip()[:40]
+            if raw.get("scene_source_span") and isinstance(raw.get("scene_space"), dict):
+                scene_spaces[scene_key] = raw["scene_space"]
         items.append(ShotPlanItem(
             shot_index=index, shot_type=shot_type,
             start_anchor=anchor, end_anchor=end_anchor,
@@ -2526,12 +2876,14 @@ def build_shot_plan(
             subject_motion=str(raw.get("subject_motion") or "").strip()[:80],
             sound_cue=str(raw.get("sound_cue") or "").strip()[:40],
             image_timing=str(raw.get("image_timing") or "start").strip()[:8] or "start",
-            locale=str(raw.get("locale") or "").strip()[:80],
+            locale=str(raw.get("scene_locale", raw.get("locale")) or "").strip()[:80],
             paragraphs=list(raw.get("paragraphs") or []),
             video_beats=beats,
             scene_key=scene_key,
             scene_anchor=str(raw.get("scene_anchor") or "").strip()[:240],
             scope_end_offset=scope_end,
+            initial_frame=raw.get("image_timing") == "first",
+            image_source=image_source,
         ))
     durations, actual_total, duration_warnings = plan_shot_durations(
         items, text, total_s, caps_duration=caps_duration,
@@ -2582,9 +2934,16 @@ def build_shot_plan(
             framing=scene_framings.get(key, ""),
             known_actors=actor_names,
             scene_subjects=scene_subjects.get(key, []),
+            room_scoped=continuity_locale is not None,
         )
         for key, window in scene_windows.items()
     }
+    if continuity_locale is not None:
+        for key, card in scene_cards.items():
+            card["location_identity"] = scene_card.scene_location_identity(scene_locales[key])
+            if space := scene_spaces.get(key):
+                scene_card.apply_space_context(card, space)
+            card["reference_scope"] = f"{seq}:{key}"
     return ShotPlan(
         sequence_id=seq, total_shots=len(items),
         total_duration_s=actual_total, items=items, warnings=warnings,

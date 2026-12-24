@@ -246,12 +246,13 @@ def _await_prompt_accepted(url: str, prompt_id: str) -> bool:
 
 
 def submit_prompt(url: str, api: dict, client_id: str = "") -> str | None:
-    """POST /prompt，返回 prompt_id。HTTPError 透出 ComfyUI 校验详情。
+    """POST /prompt，返回确认已接收的 prompt_id。HTTPError 透出 ComfyUI 校验详情。
 
-    客户端预生成 prompt_id 随请求带上：响应超时 ≠ 提交失败——大型工作流冷启动时
-    节点校验/模型加载可能慢于客户端超时，请求已到 ComfyUI 却在返回 prompt_id 前
-    被掐断。此时查队列与历史确认任务是否已接收，在则救回 prompt_id，避免前端放弃
-    一个实际正在生成的任务（2026-08-29 验收「提交了任务、ComfyUI 出了图、对话无回填」）。
+    客户端预生成 prompt_id 随请求带上：响应超时或空回执（HTTP 200 但无有效
+    prompt_id）≠ 提交成功——大型工作流冷启动时节点校验/模型加载可能慢于客户端
+    超时，或响应丢失。此时查队列与历史确认任务是否已接收，在则救回 prompt_id；
+    查不到则明确报告提交未确认。全程只 POST 一次，未确认时禁止自动重提，避免
+    重复生成或计费。
     """
     prompt_id = str(uuid.uuid4())  # ComfyUI 校验 prompt_id 必须是标准带横线 UUID
     payload: dict[str, object] = {"prompt": api, "prompt_id": prompt_id}
@@ -263,7 +264,6 @@ def submit_prompt(url: str, api: dict, client_id: str = "") -> str | None:
     try:
         with urlopen(rq, timeout=30) as r:
             res = json.loads(r.read())
-        return res.get("prompt_id") or prompt_id
     except HTTPError as e:
         try:
             detail = e.read().decode("utf-8", "replace")
@@ -274,7 +274,19 @@ def submit_prompt(url: str, api: dict, client_id: str = "") -> str | None:
     except Exception as e:
         if _await_prompt_accepted(url, prompt_id):
             return prompt_id
-        raise ComfyError(str(e), 500)
+        raise ComfyError(
+            f"ComfyUI 提交未确认：{e}；队列与历史均未找到任务（未自动重复提交）",
+            500,
+        )
+    server_id = res.get("prompt_id") if isinstance(res, dict) else None
+    if isinstance(server_id, str) and server_id.strip():
+        return server_id
+    if _await_prompt_accepted(url, prompt_id):
+        return prompt_id
+    raise ComfyError(
+        "ComfyUI 提交未确认：响应未返回有效 prompt_id，队列与历史均未找到任务（未自动重复提交）",
+        500,
+    )
 
 
 def _queue_prompt_ids(queue: dict, key: str) -> list[str]:
@@ -489,6 +501,43 @@ def probe_view(url: str, filename: str, type: str = "output", subfolder: str = "
         if resp.status_code == 200:
             return "ok"
         return "missing" if resp.status_code == 404 else "unreachable"
+
+
+def cancel_plan_prompts(url: str, *, prompt_ids: set[str], client_ids: set[str]) -> bool:
+    """只删除指定计划的待执行项、定向中断正在执行项。传输失败不得报成功。"""
+    if not prompt_ids and not client_ids:
+        return True
+    def queue() -> dict:
+        with urlopen(base + "/queue", timeout=5) as response:
+            return json.load(response)
+
+    def owned(entries: list) -> list[str]:
+        return [item[1] for item in entries if len(item) >= 4 and (
+            item[1] in prompt_ids or (isinstance(item[3], dict) and item[3].get("client_id") in client_ids))]
+
+    try:
+        base = _base(url)
+        pending = owned(queue()["queue_pending"])
+        if pending:
+            _DIRECT_SESSION.post(base + "/queue", json={"delete": pending}, timeout=5).raise_for_status()
+        # 删除与调度可能交错；重新读取后只中断本计划的运行项。
+        current = queue()
+        running = owned(current["queue_running"])
+        for prompt_id in running:
+            _DIRECT_SESSION.post(base + "/interrupt", json={"prompt_id": prompt_id}, timeout=5).raise_for_status()
+        if not running:
+            return not owned(current["queue_pending"])
+        deadline = time.monotonic() + 2
+        while True:
+            current = queue()
+            if not owned(current["queue_running"]) and not owned(current["queue_pending"]):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+    except (ComfyError, OSError, ValueError, KeyError, TypeError, requests.RequestException) as exc:
+        _LOG.warning("计划队列取消失败：%s", type(exc).__name__)
+        return False
 
 
 def interrupt(url: str, prompt_id: str = "") -> dict:

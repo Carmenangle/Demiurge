@@ -6,6 +6,7 @@ import random
 from app.services import agency, character_state
 from app.services import roleplay_agency as ra
 from app.services.scene_illustration import SceneRequest
+from app.services.narrative_world_state import StoryDirectorDecision
 
 
 def _deps(tmp_path, renderer=None, seed=0):
@@ -212,6 +213,49 @@ def test_门控开时提案被仲裁(tmp_path):
     verdicts = ra.consult_world(deps, chat_base="", chat_key="", chat_model="",
                                 core="core", scene="舞会", affinity=90)
     assert len(verdicts) == 1 and verdicts[0].actor == "奥瑞利亚"
+
+
+def test_导演决策作为显式输入过滤世界提案并扣批量额度(tmp_path):
+    proposal_json = (
+        '[{"kind":"npc","actor":"甲","intent":"敲门","basis":"在场且可行动"},'
+        ' {"kind":"npc","actor":"乙","intent":"离开","basis":"不应入选"}]'
+    )
+    decision = StoryDirectorDecision(
+        action_budget=1, eligible_actors=("甲",),
+        blocked_actors=(("乙", "unavailable"),),
+    )
+    deps = ra.AgencyDeps(
+        chat_fn=lambda *a, **k: proposal_json, rng=random.Random(1),
+        state_base=str(tmp_path), gate_base_rate=1.0,
+        story_director_decision=decision,
+    )
+
+    verdicts = ra.consult_world(
+        deps, chat_base="", chat_key="", chat_model="",
+        core="core", scene="scene", affinity=0,
+    )
+
+    assert [verdict.actor for verdict in verdicts] == ["甲"]
+
+
+def test_导演同分候选允许唯一符合情节的提案(tmp_path):
+    deps = ra.AgencyDeps(
+        chat_fn=lambda *a, **k: (
+            '[{"kind":"npc","actor":"甲","intent":"守门",'
+            '"basis":"甲与本轮情节直接相关"}]'
+        ),
+        rng=random.Random(1), state_base=str(tmp_path), gate_base_rate=1.0,
+        story_director_decision=StoryDirectorDecision(
+            action_budget=1, eligible_actors=("甲", "乙"),
+        ),
+    )
+
+    verdicts = ra.consult_world(
+        deps, chat_base="", chat_key="", chat_model="",
+        core="甲乙的角色 core", scene="守门场景", affinity=0,
+    )
+
+    assert [verdict.actor for verdict in verdicts] == ["甲"]
 
 
 def test_首轮无好感记录仍调用世界agent(tmp_path):

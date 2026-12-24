@@ -13,7 +13,8 @@
  * **绝不因为插件让应用起不来**（与后端「单插件失败不阻断核心」同一条不变量）。
  */
 import { registerPluginNavSection, resetPluginNavSections } from "./viewRouting";
-import { listPluginViews } from "../api/plugins";
+import { listPluginViews, pluginApi } from "../api/plugins";
+import { MOBILE_PROFILE } from "./mobileProfile";
 import type { PluginView } from "../types";
 
 /** 注册结果，供启动日志/测试观察（不面向用户）。 */
@@ -24,6 +25,17 @@ export type PluginViewRegistration = {
 };
 
 const EMPTY: PluginViewRegistration = { added: [], updated: [], rejected: [] };
+let pluginViewSync = 0;
+
+async function visibleViews(): Promise<PluginView[]> {
+  if (!MOBILE_PROFILE) return listPluginViews();
+  const [pc, local] = await Promise.allSettled([
+    listPluginViews(5000), pluginApi("local").listPluginViews(5000),
+  ]);
+  const views = pc.status === "fulfilled" ? pc.value : [];
+  const localPool = local.status === "fulfilled" ? local.value.filter((view) => view.section === "freepool") : [];
+  return [...views.filter((view) => view.section !== "freepool" || !localPool.length), ...localPool];
+}
 
 /**
  * 把一组视图声明注册进导航。纯函数式（不联网），便于直接单测。
@@ -65,15 +77,15 @@ export function registerPluginViews(views: PluginView[]): PluginViewRegistration
  * ——后端 `/views` 已经返回空数组，前端却还留着上次注册的那一格
  * （2026-12-01 用户在设置里禁用了插件，侧栏仍挂着「账号池」）。
  *
- * 这里每次都先 `resetPluginNavSections()` 清掉插件项（内置项不受影响），
- * 再按**这一次**的声明重建。这样导航始终等于后端事实，而不是历史累积。
+ * 请求完成后同步替换注册表。等待期间保留已挂载的栏目，避免桌面账号池
+ * 误判成「正在载入」占位页并卸载当前界面。
  */
 export async function syncPluginViews(): Promise<PluginViewRegistration> {
-  // 先清：即使下面的请求失败，也要反映"当前没有插件视图"这个事实，
-  // 而不是把上一次的结果继续挂着。
+  const version = ++pluginViewSync;
+  const views = await visibleViews().catch(() => []);
+  if (version !== pluginViewSync) return EMPTY;
   resetPluginNavSections();
   try {
-    const views = await listPluginViews();
     return registerPluginViews(views);
   } catch {
     return EMPTY;
@@ -85,7 +97,7 @@ export async function syncPluginViews(): Promise<PluginViewRegistration> {
  */
 export async function bootstrapPluginViews(): Promise<PluginViewRegistration> {
   try {
-    const views = await listPluginViews();
+    const views = await visibleViews();
     return registerPluginViews(views);
   } catch {
     return EMPTY;

@@ -16,15 +16,14 @@
  * 每次拿到"当前可用的插件网关 + 它们的模型清单"时：
  *
  * 1. **没同步过** → 建一张卡（`source: "api"`，`baseUrl` = 网关地址）；
- * 2. **卡已存在但模型清单变了** → 更新它的 `models` 目录（不换选中）；
+ * 2. **卡已存在但模型清单变了** → 更新它的 `models` 目录；
  * 3. **网关不在了**（插件禁用/卸载）→ **不删卡**。
  *
  * 🔴 第 3 点很重要：卡里可能存着用户的 key、也可能正被某个会话引用。
  * 自动删除是破坏性行为。禁用一个插件不该顺手删掉用户的模型配置 ——
  * 卡还在，只是上层会因为它连不上而报错，用户可以自己决定删不删。
  *
- * 🔴 也不动 `modelName`（当前选中的那个）：用户可能正在用某个模型，
- * 自动同步把他切走是意外行为。新卡才会设初值。
+ * FreePool 保留有效的当前模型，失效时改选清单首项。
  */
 
 import type { ChatModel } from "../stores/settings";
@@ -84,9 +83,7 @@ export function normalizeUrl(raw: string | undefined): string {
 /**
  * 建一个「模型名 → 渠道名」查询函数。
  *
- * 🔴 同一个模型可能在多个渠道下都有（号池里 TRAE 和 WorkBuddy 都有
- * `deepseek-v4.1-flash`）。这里**保留先到的渠道** —— 与后端
- * `provider_channels` 的口径一致；上游只认模型名，渠道只用于展示。
+ * 新号池用各自的调用 ID 区分同名模型。旧网关的重复裸 ID 沿用首个渠道。
  */
 export function channelLookup(
   channels: { id: string; name: string; models: string[] }[] | undefined,
@@ -110,16 +107,20 @@ export function syncPluginGateways(input: SyncInput): SyncResult {
 
   for (const gateway of input.gateways) {
     if (!normalizeUrl(gateway.base_url)) continue;
-    // 没有模型清单就跳过：宁可不同步，也不要把已有清单清空。
     const models = input.modelsByGateway[gateway.id];
-    if (!models || models.length === 0) continue;
+    const pool = gateway.id === "freepool";
+    if (!models || (!pool && models.length === 0)) continue;
 
     const existing = next.find((card) => cardMatchesGateway(card, gateway));
     const channelOf = channelLookup(input.channelsByGateway?.[gateway.id]);
+    const previousEntries = new Map(existing?.models?.map((entry) => [entry.id, entry]) ?? []);
+    const vendorId = (id: string) => id.replace(/^freepool\/[^/]+\//, "");
     const buildCatalog = () => models.map((id) => {
       // 每条带上渠道名：`groupChatModels` 据此分成「TRAE / WorkBuddy 国际版」。
       const channel = channelOf(id);
-      return channel ? { id, channel } : { id };
+      const prior = previousEntries.get(id) ?? (pool ? previousEntries.get(vendorId(id)) : undefined);
+      const label = prior && (prior.id === id || prior.channel === channel) ? prior.label : undefined;
+      return { id, ...(channel && { channel }), ...(label && { label }) };
     });
     if (existing) {
       // 🔴 变更检测要比**完整目录**（id + 渠道），不能只比 id 列表。
@@ -137,8 +138,14 @@ export function syncPluginGateways(input: SyncInput): SyncResult {
       const after = built
         .map((one) => `${one.id}\u0001${one.channel || ""}`)
         .join("\u0000");
-      if (before !== after) {
+      const oldModel = existing.modelName;
+      const oldChannel = previousEntries.get(oldModel)?.channel;
+      const sameChannel = oldChannel && built.find((entry) =>
+        entry.channel === oldChannel && vendorId(entry.id) === vendorId(oldModel));
+      const selection = pool && !models.includes(oldModel) ? (sameChannel || built[0])?.id ?? "" : oldModel;
+      if (before !== after || selection !== existing.modelName) {
         existing.models = built;
+        existing.modelName = selection;
         updated += 1;
       }
       continue;
@@ -146,13 +153,15 @@ export function syncPluginGateways(input: SyncInput): SyncResult {
 
     // 新建：`modelName` 取第一个模型（否则卡是空的名，对话发不出去）。
     const first = models[0];
+    if (!first) continue;
     next.push({
       id: crypto.randomUUID(),
       source: "api",
       baseUrl: gateway.base_url.trim(),
       // key 由核心在探测/调用时代取（本地回环网关），这里留空。
       apiKey: "",
-      modelName: gateway.default_model?.trim() || first,
+      modelName: pool && !models.includes(gateway.default_model?.trim() ?? "")
+        ? first : gateway.default_model?.trim() || first,
       models: buildCatalog(),
       proxyMode: "off",
       providerProfile: "openai_compatible",

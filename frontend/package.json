@@ -11,12 +11,14 @@
   "dependencies": {
     "@xyflow/react": "^12.11.3",
     "buffer": "^6.0.3",
-    "dompurify": "^3.4.12",
+    "dompurify": "^3.5.1",
     "fflate": "^0.8.2",
     "jpeg-js": "^0.4.4",
+    "jsqr": "^1.4.0",
     "lucide-react": "1.21.0",
     "marked": "^14.1.4",
     "opencc-js": "^1.0.5",
+    "qrcode": "^1.5.4",
     "react": "19.2.7",
     "react-dom": "19.2.7"
   },
@@ -27,7 +29,7 @@
     "@vitejs/plugin-react": "6.0.3",
     "jsdom": "^30.0.1",
     "typescript": "6.0.3",
-    "vite": "8.3.5",
+    "vite": "^8.4.4",
     "vitest": "^4.1.9"
   }
 }

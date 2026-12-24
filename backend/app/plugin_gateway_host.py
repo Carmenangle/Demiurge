@@ -24,10 +24,13 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
+import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import quote
@@ -36,7 +39,7 @@ from typing import Any
 
 import requests
 
-from app import plugin_runtime
+from app import plugin_gateway_keys, plugin_runtime
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -56,6 +59,26 @@ _STATE: dict[str, dict[str, Any]] = {}
 #: 用户点"停止"后界面又变回"运行中"，而进程其实已经死了。
 #: 有了代号，线程在每次写状态前先确认"我还是当前这一轮吗"，过期就闭嘴退出。
 _GEN: dict[str, int] = {}
+
+#: 进程内网关：provider_id → 已在跑的 server 对象（Android 专用，见 `_start_inproc`）。
+_INPROC: dict[str, Any] = {}
+#: 进程内网关的模块：provider_id → 插件的 `serve` 模块（停止时要 `_STOP_EVENT.set()`）。
+_INPROC_MODULES: dict[str, Any] = {}
+
+
+def _is_android() -> bool:
+    """Chaquopy 才有的 API。桌面端恒 False ⇒ 进程内分支在桌面上永远走不到。"""
+    return hasattr(sys, "getandroidapilevel")
+
+
+def _inproc_allowed(plugin_id: str) -> bool:
+    """进程内宿主**只对随包出厂的插件**放行（2026-12-06 用户拍板的口径）。
+
+    红线原文是「外部插件代码不在核心进程内执行」——指用户自行安装的第三方包。
+    随 APK 出厂、与 App 同一签名的包是另一档信任，由 `plugin_runtime.seed_bundled_plugins`
+    写进 `.bundled.json` 登记表；用户自己装一份同名插件拿不到这条登记。
+    """
+    return _is_android() and plugin_runtime.is_bundled(plugin_id)
 
 
 def _plugin_dir(plugin_id: str) -> Path:
@@ -154,6 +177,14 @@ def status(provider_id: str) -> dict[str, Any]:
     with _LOCK:
         state = dict(_STATE.get(provider_id) or {})
         proc = _PROCS.get(provider_id)
+        inproc = _INPROC.get(provider_id)
+    if inproc is not None:
+        # 进程内网关：server 还挂在本进程里就是运行中（`serve_forever` 只在 shutdown 时退出，
+        # 没有"进程已退出"这种中间态可观察）。
+        state.setdefault("state", "running")
+        state["state"] = "running"
+        state["inproc"] = True
+        return state
     current = state.get("state")
     if proc is not None:
         code = proc.poll()
@@ -221,6 +252,104 @@ def _wait_ready(provider_id: str, ready_url: str, proc: subprocess.Popen,
         }
 
 
+def _load_serve_module(plugin_id: str, script: Path) -> Any:
+    """按**文件路径**加载插件的 `serve.py`（不写 import 语句，目录名与包名无需耦合）。
+
+    `serve.py` 自己会把所在目录插进 `sys.path`（它第 30 行就是这么干的），所以
+    `import gateway` / `import pool` 这类同目录导入照常工作。
+    """
+    module_name = f"demiurge_plugin_{plugin_id}_serve"
+    spec = importlib.util.spec_from_file_location(module_name, script)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载插件入口：{script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _bind_from_provider(provider: dict[str, Any]) -> tuple[str, int]:
+    """从 `ready_url` / `args` 取 host 与 port（两者都没有时退回回环 + 默认端口）。"""
+    from urllib.parse import urlsplit
+
+    host, port = "127.0.0.1", 18326
+    ready = str(provider.get("ready_url") or "")
+    if ready:
+        parsed = urlsplit(ready)
+        host = parsed.hostname or host
+        port = parsed.port or port
+    args = [str(item) for item in (provider.get("args") or [])]
+    for index, token in enumerate(args):
+        if token == "--port" and index + 1 < len(args):
+            try:
+                port = int(args[index + 1])
+            except ValueError:
+                pass
+        elif token == "--host" and index + 1 < len(args):
+            host = args[index + 1]
+    return host, port
+
+
+def _start_inproc(provider_id: str, provider: dict[str, Any]) -> dict[str, Any]:
+    """在**本进程**里起插件网关（Android 专用）。
+
+    为什么需要：APK 里只有 `libpython3.13.so`、没有可执行的 python CLI，
+    `subprocess.Popen([sys.executable, ...])` 在手机上没有可执行文件可指。
+    放行口径见 `_inproc_allowed`：只对随包出厂、经 `.bundled.json` 登记的插件。
+
+    与子进程形态的差异（如实登记，不假装等价）：
+    - **没有进程隔离**：插件代码跑在核心进程里，崩了就是核心崩（这是手机端必须付的代价）；
+    - 绑定是同步的 ⇒ 返回即就绪，不需要 45s 轮询；
+    - `stop()` 用 `shutdown()` 收线程，不杀进程。
+    """
+    plugin_id = str(provider.get("plugin_id") or "")
+    if not _inproc_allowed(plugin_id):
+        return {"ok": False,
+                "reason": "该插件不是随包出厂的那一份，进程内宿主不放行（仅 Android + 出厂插件）"}
+    root = _plugin_dir(plugin_id)
+    command = str(provider.get("command") or "")
+    script = (root / command).resolve() if command else None
+    if script is None or not script.is_file() or root.resolve() not in script.parents:
+        return {"ok": False, "reason": f"插件入口不在插件目录内：{command}"}
+    try:
+        module = _load_serve_module(plugin_id, script)
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 插件自身坏掉不能拖垮核心
+        return {"ok": False, "reason": f"加载插件入口失败：{exc}"}
+    build = getattr(module, "build_server", None)
+    if not callable(build):
+        return {"ok": False, "reason": "插件没有提供进程内入口 build_server()"}
+    host, port = _bind_from_provider(provider)
+    admin_key = secrets.token_urlsafe(32) if plugin_id == "freepool" else ""
+    try:
+        if admin_key:
+            server = build(host=host, port=port, admin_key=admin_key)
+            try:
+                plugin_gateway_keys.register_admin(provider_id, str(provider["base_url"]), admin_key)
+            except ValueError:
+                server.server_close()
+                raise
+        else:
+            server = build(host=host, port=port)
+    except Exception as exc:  # noqa: BLE001 [EXC-留痕] 端口占用/插件初始化失败都如实报
+        return {"ok": False, "reason": f"进程内启动失败：{exc}"}
+    threading.Thread(
+        target=server.serve_forever,
+        name=f"plugin-gateway-inproc-{provider_id}",
+        daemon=True,
+    ).start()
+    with _LOCK:
+        _INPROC[provider_id] = server
+        _INPROC_MODULES[provider_id] = module
+        _GEN[provider_id] = _GEN.get(provider_id, 0) + 1
+        _STATE[provider_id] = {
+            "state": "running",
+            "ready_url": str(provider.get("ready_url") or ""),
+            "owned": True,
+            "inproc": True,
+        }
+    _LOG.warning("插件网关 %s 已在核心进程内启动：http://%s:%s", provider_id, host, port)
+    return {"ok": True, "reason": "", "inproc": True, "host": host, "port": port}
+
+
 def ensure_running(provider_id: str) -> dict[str, Any]:
     """确保该插件的网关进程在跑；已在跑就直接返回。**永不抛错**。"""
     provider = next(
@@ -231,6 +360,14 @@ def ensure_running(provider_id: str) -> dict[str, Any]:
         return {"ok": False, "reason": f"没有这个插件网关：{provider_id}"}
     if not str(provider.get("command") or "").strip():
         return {"ok": False, "reason": "该网关没有声明自带进程（command），无需拉起"}
+
+    # Android：没有可执行的 python CLI，子进程形态在这里必然失败 ⇒ 走进程内宿主。
+    # 桌面上 `_is_android()` 恒 False，这条分支永远走不到（行为逐字不变）。
+    if _is_android():
+        with _LOCK:
+            if provider_id in _INPROC:
+                return {"ok": True, "reason": "", "already": True, "inproc": True}
+        return _start_inproc(provider_id, provider)
 
     with _LOCK:
         proc = _PROCS.get(provider_id)
@@ -244,7 +381,12 @@ def ensure_running(provider_id: str) -> dict[str, Any]:
         return {"ok": False, "reason": problem}
 
     root = _plugin_dir(str(provider["plugin_id"]))
+    process_env = None
+    admin_key = secrets.token_urlsafe(32) if provider.get("plugin_id") == "freepool" else ""
     try:
+        if admin_key:
+            plugin_gateway_keys.register_admin(provider_id, str(provider["base_url"]), admin_key)
+            process_env = {**os.environ, "DEMIURGE_FREEPOOL_ADMIN_KEY": admin_key}
         # Windows 下不弹控制台窗口；日志交给 LOG 而不是黑框。
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         proc = subprocess.Popen(  # noqa: S603 [SEC-受控] argv 已过目录约束校验
@@ -253,8 +395,11 @@ def ensure_running(provider_id: str) -> dict[str, Any]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
+            env=process_env,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
+        if admin_key:
+            plugin_gateway_keys.unregister_admin(provider_id)
         with _LOCK:
             _STATE[provider_id] = {"state": "failed", "reason": f"拉起失败：{exc}"}
         return {"ok": False, "reason": f"拉起失败：{exc}"}
@@ -281,8 +426,22 @@ def stop(provider_id: str) -> dict[str, Any]:
     """
     with _LOCK:
         _GEN[provider_id] = _GEN.get(provider_id, 0) + 1
+        plugin_gateway_keys.unregister_admin(provider_id)
         proc = _PROCS.pop(provider_id, None)
+        server = _INPROC.pop(provider_id, None)
+        module = _INPROC_MODULES.pop(provider_id, None)
         _STATE.pop(provider_id, None)
+    if server is not None:
+        # 进程内网关：停 serve_forever 循环，不杀进程（杀了就是杀核心）。
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 已停/已坏都不该挡住停止本身
+            _LOG.warning("进程内网关 %s 停止时异常：%s", provider_id, exc)
+        event = getattr(module, "_STOP_EVENT", None)
+        if event is not None:
+            event.set()   # 让插件里的每日刷新线程立刻醒来退出
+        return {"ok": True, "reason": "", "stopped": True, "inproc": True}
     if proc is None:
         return {"ok": True, "reason": "", "stopped": False}
     if proc.poll() is None:
@@ -320,6 +479,7 @@ def refresh_models(provider_id: str, channel: str = "") -> dict[str, Any]:
     session.trust_env = False  # 插件在本机，不走系统代理
     try:
         response = session.post(url, timeout=180, allow_redirects=False,
+                                headers=plugin_gateway_keys.admin_headers(url, provider_id=provider_id),
                                 json={"channel": channel} if channel else {})
     except requests.RequestException as exc:
         return {"ok": False, "reason": f"插件网关不可达：{str(exc)[:160]}"}
@@ -353,8 +513,17 @@ def _wait_ready_blocking(ready_url: str, timeout: float | None = None) -> bool:
     return False
 
 
+_NO_REPLAY_ADMIN = frozenset({
+    "/admin/refresh-credentials", "/admin/claim-quota", "/admin/account-claim", "/admin/routing-policy",
+})
+
+
+class _AdminOutcomeUnknown(Exception):
+    """The request may already have been processed."""
+
+
 def _admin_post_once(admin: str, path: str, body: dict[str, Any], *,
-                     wait_ready: bool = False) -> Any | None:
+                     wait_ready: bool = False, provider_id: str = "") -> Any | None:
     """向插件管理面发一次 POST。**连接层失败返回 None**（调用方据此决定要不要拉起）。
 
     与"插件返回了错误"严格区分：返回 None 只表示"没连上"，
@@ -365,9 +534,21 @@ def _admin_post_once(admin: str, path: str, body: dict[str, Any], *,
     session = requests.Session()
     session.trust_env = False  # 插件在本机，不走系统代理
     try:
-        return session.post(f"{admin}{path}", timeout=30 if not wait_ready else 60,
+        timeout = (3, 180) if path in _NO_REPLAY_ADMIN else (30 if not wait_ready else 60)
+        url = f"{admin}{path}"
+        return session.post(url, timeout=timeout, headers=plugin_gateway_keys.admin_headers(url, provider_id=provider_id),
                             json=body, allow_redirects=False)
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        if path in _NO_REPLAY_ADMIN:
+            # A refused/never-established connection is safe to retry after startup.
+            # A read timeout, reset, or disconnect after POST is not.
+            cause = exc.args[0] if exc.args else None
+            from urllib3.exceptions import NewConnectionError
+
+            if not isinstance(exc, requests.ConnectTimeout) and not isinstance(
+                getattr(cause, "reason", None), NewConnectionError
+            ):
+                raise _AdminOutcomeUnknown from exc
         return None
     finally:
         session.close()
@@ -398,7 +579,10 @@ def _post_admin(provider_id: str, path: str, body: dict[str, Any]) -> dict[str, 
     base = str(provider.get("base_url") or "").rstrip("/")
     admin = base[:-3] if base.endswith("/v1") else base
 
-    response = _admin_post_once(admin, path, body)
+    try:
+        response = _admin_post_once(admin, path, body, provider_id=provider_id)
+    except _AdminOutcomeUnknown:
+        return {"ok": False, "reason": "未确认操作结果，未自动重试；请先刷新账号状态"}
     if response is None:
         # 连接层失败：尝试拉起，等就绪后再发一次。
         started = ensure_running(provider_id)
@@ -411,7 +595,10 @@ def _post_admin(provider_id: str, path: str, body: dict[str, Any]) -> dict[str, 
         if ready_url and not _wait_ready_blocking(ready_url):
             return {"ok": False,
                     "reason": "插件网关已在启动，但等待就绪超时；请稍后重试或查看设置里的进程状态"}
-        response = _admin_post_once(admin, path, body, wait_ready=True)
+        try:
+            response = _admin_post_once(admin, path, body, wait_ready=True, provider_id=provider_id)
+        except _AdminOutcomeUnknown:
+            return {"ok": False, "reason": "未确认操作结果，未自动重试；请先刷新账号状态"}
         if response is None:
             return {"ok": False,
                     "reason": "插件网关已在启动中，但还没就绪；请几秒后重试"}
@@ -435,6 +622,13 @@ def start_login(provider_id: str, channel: str) -> dict[str, Any]:
     return _post_admin(provider_id, "/admin/login/start", {"channel": channel})
 
 
+def has_pending_inproc_login() -> bool:
+    """Let the Android shell stay awake during browser/WeChat handoff."""
+    with _LOCK:
+        modules = list(_INPROC_MODULES.values())
+    return any(getattr(module, "has_pending_login", lambda: False)() for module in modules)
+
+
 def login_status(provider_id: str, session: str) -> dict[str, Any]:
     """渠道登录第二步：查结果。"""
     import requests
@@ -450,20 +644,22 @@ def login_status(provider_id: str, session: str) -> dict[str, Any]:
     session_http = requests.Session()
     session_http.trust_env = False
     try:
+        url = f"{admin}/admin/login/status"
         response = session_http.get(
-            f"{admin}/admin/login/status", params={"session": session},
+            url, params={"session": session}, headers=plugin_gateway_keys.admin_headers(url, provider_id=provider_id),
             timeout=20, allow_redirects=False,
         )
     except requests.RequestException as exc:
-        return {"ok": False, "status": "unknown", "reason": f"插件不可达：{str(exc)[:160]}"}
+        return {"ok": False, "status": "unavailable", "reason": f"暂时无法查询登录状态（{type(exc).__name__}）"}
     finally:
         session_http.close()
     if response.status_code >= 400:
-        return {"ok": False, "status": "unknown", "reason": f"插件返回 HTTP {response.status_code}"}
+        return {"ok": False, "status": "unavailable" if response.status_code >= 500 else "unknown",
+                "reason": f"插件返回 HTTP {response.status_code}"}
     try:
         data = response.json()
     except ValueError:
-        return {"ok": False, "status": "unknown", "reason": "插件返回的不是 JSON"}
+        return {"ok": False, "status": "unavailable", "reason": "暂时读不到插件的登录状态"}
     return data if isinstance(data, dict) else {"ok": False, "status": "unknown"}
 
 
@@ -589,6 +785,23 @@ def claim_account(provider_id: str, account_id: str) -> dict[str, Any]:
                        {"account_id": account_id})
 
 
+def freepool_routing_policy(body: dict[str, Any]) -> dict[str, Any]:
+    return _post_admin("freepool", "/admin/routing-policy", body)
+
+
+def set_proxy_mode(provider_id: str, mode: str, url: str = "") -> dict[str, Any]:
+    """设置上游代理模式（2026-12-06 用户要求「连接代理的下拉式选项」）。
+
+    值域 `direct` / `system` / `proxy`，默认 `direct`（用户定案）。
+    核心只转发，具体含义由插件决定（号池写进自己的 `proxy.json`）。
+    """
+    normalized = (mode or "").strip().lower()
+    if normalized not in {"direct", "system", "proxy"}:
+        return {"ok": False, "reason": f"不认识的代理模式：{mode}"}
+    return _post_admin(provider_id, "/admin/proxy-mode",
+                       {"mode": normalized, "url": (url or "").strip()})
+
+
 def probe_models(provider_id: str, models: list[str] | None = None) -> dict[str, Any]:
     """探测模型**当前**可用性（2026-12-01）：核心只转发，探测由插件真跑。
 
@@ -633,9 +846,9 @@ def login_step(provider_id: str, session: str, step: str, value: str,
 
 
 def stop_all() -> None:
-    """核心退出时调用：把自己拉起的插件网关都关掉，不留孤儿进程。"""
+    """核心退出时调用：把自己拉起的插件网关都关掉，不留孤儿进程（进程内的一并收线程）。"""
     with _LOCK:
-        ids = list(_PROCS)
+        ids = sorted(set(_PROCS) | set(_INPROC))
     for provider_id in ids:
         try:
             stop(provider_id)
@@ -645,6 +858,10 @@ def stop_all() -> None:
 
 def reset_for_tests() -> None:
     with _LOCK:
+        for provider_id in set(_PROCS) | set(_INPROC):
+            plugin_gateway_keys.unregister_admin(provider_id)
         _PROCS.clear()
+        _INPROC.clear()
+        _INPROC_MODULES.clear()
         _STATE.clear()
         _GEN.clear()

@@ -85,6 +85,25 @@ describe("syncPluginGateways — 首次同步建卡", () => {
 });
 
 describe("syncPluginGateways — 已存在时更新目录", () => {
+  it("拆分同名模型时保留此前显示的渠道和用户标签", () => {
+    const old = "deepseek-v4.1-flash";
+    const trae = `freepool/trae/${old}`;
+    const buddy = `freepool/workbuddy/${old}`;
+    const result = syncPluginGateways({
+      chatModels: [card({ modelName: old, models: [{ id: old, channel: "TRAE", label: "我的 TRAE 模型" }] })],
+      gateways: [gateway()],
+      modelsByGateway: { freepool: [buddy, trae] },
+      channelsByGateway: { freepool: [
+        { id: "workbuddy", name: "WorkBuddy", models: [buddy] },
+        { id: "trae", name: "TRAE", models: [trae] },
+      ] },
+    });
+    expect(result.chatModels[0].modelName).toBe(trae);
+    expect(result.chatModels[0].models).toEqual([
+      { id: buddy, channel: "WorkBuddy" }, { id: trae, channel: "TRAE", label: "我的 TRAE 模型" },
+    ]);
+  });
+
   it("模型清单变了 → 更新，不新建", () => {
     const result = syncPluginGateways({
       chatModels: [card({ models: [{ id: "old" }] })],
@@ -97,18 +116,22 @@ describe("syncPluginGateways — 已存在时更新目录", () => {
     expect((result.chatModels[0].models || []).map((one) => one.id)).toEqual(["new1", "new2"]);
   });
 
-  it("🔴 不改当前选中的模型", () => {
-    // 用户可能正在用 old，自动同步把他切走是意外行为。
+  it("停用的当前模型改选第一项，空目录清空当前模型", () => {
     const result = syncPluginGateways({
       chatModels: [card({ modelName: "old", models: [{ id: "old" }] })],
       gateways: [gateway()],
       modelsByGateway: { freepool: ["new1"] },
     });
-    expect(result.chatModels[0].modelName).toBe("old");
+    expect(result.chatModels[0].modelName).toBe("new1");
+    const disabled = syncPluginGateways({
+      chatModels: result.chatModels, gateways: [gateway()], modelsByGateway: { freepool: [] },
+    });
+    expect(disabled.chatModels[0]).toMatchObject({ models: [], modelName: "" });
+    expect(disabled.updated).toBe(1);
   });
 
   it("清单没变 → 什么都不做（幂等）", () => {
-    const unchanged = card({ models: [{ id: "m1" }, { id: "m2" }] });
+    const unchanged = card({ modelName: "m1", models: [{ id: "m1" }, { id: "m2" }] });
     const result = syncPluginGateways({
       chatModels: [unchanged],
       gateways: [gateway()],

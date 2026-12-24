@@ -128,7 +128,7 @@ export function AgentPanel({ draft, setDraft }: PanelProps) {
         <h4>固化流程预设（智能编造）</h4>
         <p className="field-hint" style={{ marginTop: 4 }}>
           自由循环成功跑通的流程会先存为草稿，在对话里点「保留」（或在此处保留）后进入清单；
-          之后对话里出现同类目标时优先整条重放，省去逐步探索的 token（durable/expensive 步骤照常走审批与配额）。
+          只有可整条重放的机械流程才会直接复用，审批与配额不变。
           点「展开步骤」可查看每步工具与参数；「可整条重放」才会被硬重放，「仅骨架复用」只借结构、内容按本次素材重新生成。
         </p>
         {recipes.length === 0 ? (

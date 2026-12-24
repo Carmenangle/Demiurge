@@ -71,6 +71,19 @@ function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
 }
 
 describe("一键停用按钮", () => {
+  it("TRAE 批量繁忙按渠道 ID 锁定，不能重复领取", () => {
+    const panel = {
+      ...PANEL,
+      widgets: [{ type: "list", groups: [{
+        title: "TRAE", channel: "trae", count: 7, items: [],
+        groupActions: [{ action: "channel.claim", label: "一键领取" }],
+      }] }],
+    } as unknown as PluginPanel;
+    const host = mount(<PluginPanelsView panels={[panel]} activeId="pool"
+      onPick={() => {}} onGroupAction={() => {}} busyId="group:trae" />);
+    expect(buttonByText(host, "进行中…").disabled).toBe(true);
+    expect(host.querySelector(".plugin-list-group-header")).not.toBeNull();
+  });
   it("给了 onGroupAction 时可点且回调渠道 id", () => {
     const calls: [string, string][] = [];
     const host = mount(

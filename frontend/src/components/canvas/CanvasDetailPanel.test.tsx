@@ -272,13 +272,13 @@ describe("CanvasDetailPanel 关闭行为", () => {
 // ───────────── 逐字搬移锁 + 源码形态锁 ─────────────
 describe("逐字搬移锁（T2.1-D2 详情面板）", () => {
   const MOVED: [string, number][] = [
-    ['width: detailNode.type === "story" ? "92vw" : 760,', 1],
+    ['canvas-detail-modal${detailNode.type === "story" ? " is-story" : ""}', 1],
     ["runScripts(detailNode.storyText, Placement.AI_OUTPUT, displayRegex, { isMarkdown: true, depth: 0 })", 1],
     ["本楼层无配图 / 视频 / 音频", 1],
     ["genMediaUrl(detail.gens[0])", 1],
     ["原图尺寸", 1],
     ["requestDelete([detailNode.id]);", 1],
-    ["first.templateName || \"\"", 1],
+    ['["工作流模板", first?.templateName]', 1],
     ["Array.isArray(first.loraNames) ? first.loraNames : []", 1],
     ["detailNode.storyAudioLines?.length ? detailNode.storyAudioLines : (detailNode.storyAudio ? [{ speaker: \"\", url: detailNode.storyAudio }] : [])", 1],
   ];

@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from app.db import get_connection
 from app.services import agent_runner, chat_snapshot, thread_admission
-from app.services.agent_request_context import from_payload
+from app.services.agent_request_context import LOCAL_VIDEO_DIRECTOR, from_payload
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -183,6 +183,8 @@ def _execute(payload: dict) -> None:
     if latest_history is not None:
         live_payload["history"] = latest_history
     context = from_payload(live_payload)
+    if live_payload.get(LOCAL_VIDEO_DIRECTOR) is True:
+        context[LOCAL_VIDEO_DIRECTOR] = True
     q = agent_runner.run_multi_stream(context)
     for _ in agent_runner.drain(q):
         pass  # headless：事件丢弃，落盘由 agent_runner worker 内部完成

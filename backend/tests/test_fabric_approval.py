@@ -92,6 +92,63 @@ def test_fabric_loop_审批后断点续跑(tmp_path):
     assert len(out2.steps) == 1, "断点续跑只执行被拦步骤，不重复已执行步骤"
 
 
+@pytest.mark.parametrize(("instruction", "name", "operation", "params", "initial", "expected"), [
+    ("请写一份使用文档，说明怎么打开模型设置", "readme.md",
+     "file.write_text", {"content": "打开设置中的模型页。"}, None, "打开设置中的模型页。"),
+    ("请修改项目文件 report.py，把标题改成日报", "report.py",
+     "file.edit", {"old_str": "旧报", "new_str": "日报"}, 'title = "旧报"', 'title = "日报"'),
+])
+def test_工作区文件从普通对话进入真实写工具并按动作审批(
+        tmp_path, monkeypatch, instruction, name, operation, params, initial, expected):
+    from app.services import repo_meta
+
+    monkeypatch.setattr(plan_tasks, "_agent_access_mode", lambda: capability_sandbox.ACCESS_APPROVAL)
+    library = tmp_path / "library"
+    work = library / "Sample"
+    work.mkdir(parents=True)
+    outside = library / "outside.txt"
+    outside.write_text("其他作品", encoding="utf-8")
+    target = work / name
+    if initial is not None:
+        target.write_text(initial, encoding="utf-8")
+    monkeypatch.setattr(repo_meta, "_load_state", lambda: {
+        "settings": {"outputDir": str(library)}, "repos": [{"id": "work", "name": work.name}],
+    })
+    change = {"tool": operation, "params": {**params, "path": str(target)}}
+    ctx = {
+        "chat_base": "b", "chat_key": "k", "chat_model": "m",
+        "workspace_mode": "story", "message": instruction, "history": [],
+        "output_dir": str(library), "repo_id": "work", "thread_id": "file-test",
+        "chat_fn": _fake_chat([
+            {"tool": "file.read_text", "params": {"path": str(outside)}},
+            {"tool": "project.run_shell", "params": {"cwd": str(work), "command": "echo shell"}},
+            change, change, {"done": True, "reply": "文件已写入。"},
+        ]),
+    }
+    state = {"user_text": instruction, "images": [], "_ctx": ctx}
+    assert ag.supervisor_node(state)["route"] == "plan"
+    result = ag.plan_compiler_node(state)
+    assert "需要批准" in result["result_text"]
+    pending, = fabric_checkpoint.pending(output_dir=str(library))
+    assert pending["pending_tool"] == operation
+    assert pending["pending_params"]["path"] == str(target)
+    assert pending["pending_action_hash"]
+    assert [step["ok"] for step in pending["steps"]] == [False, False]
+    if initial is None:
+        assert not target.exists()
+    else:
+        assert target.read_text(encoding="utf-8") == initial
+
+    ctx["message"] = "批准"
+    state["user_text"] = "批准"
+    assert ag.supervisor_node(state)["route"] == "plan"
+    resumed = ag.plan_compiler_node(state)
+    assert "文件已写入" in resumed["result_text"]
+    assert target.read_text(encoding="utf-8") == expected
+    assert outside.read_text(encoding="utf-8") == "其他作品"
+    assert not fabric_checkpoint.pending(output_dir=str(library))
+
+
 def test_plan_compiler_approval内容型走自由循环并落checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(plan_tasks, "_agent_access_mode",
                         lambda: capability_sandbox.ACCESS_APPROVAL)
@@ -126,12 +183,12 @@ def test_plan_compiler_approval内容型走自由循环并落checkpoint(tmp_path
     pend = fabric_checkpoint.pending(output_dir=str(work))
     assert pend and pend[0]["pending_tool"] == "file.write_text"
 
-    # 对话审批词「批准」→ 追加授权 → 断点续跑 → 完成
+    # 批准后能写文件，但便条不是合集卡；保持断点，不能宣称交付完成。
     res2 = ag._fabric_approval_word("批准", ctx, str(work), [])
     assert res2 is not None
-    assert "合集卡已整理完成" in res2["result_text"]
+    assert "未核验到本次合集卡" in res2["result_text"]
     assert target.is_file(), "批准后续跑应完成写入"
-    assert not fabric_checkpoint.pending(output_dir=str(work)), "完成后 checkpoint 应删除"
+    assert fabric_checkpoint.pending(output_dir=str(work))[0]["status"] == "running"
 
     capability_sandbox._reset_for_tests()
 
@@ -368,9 +425,9 @@ def test_批准过期租约自动续期续跑_断点不删进度保留(tmp_path,
     capability_sandbox._LEASES[pend[0]["lease_id"]]["expires_at"] = 1.0
 
     res2 = ag._fabric_approval_word("批准", ctx, str(work), [])
-    assert "合集卡已整理完成" in res2["result_text"], res2
+    assert "未核验到本次合集卡" in res2["result_text"], res2
     assert target.is_file(), "续期后批准应真正执行写入"
-    assert not fabric_checkpoint.pending(output_dir=str(work)), "完成后 checkpoint 应删除"
+    assert fabric_checkpoint.pending(output_dir=str(work))[0]["status"] == "running"
     capability_sandbox._reset_for_tests()
 
 
@@ -468,9 +525,9 @@ def test_批准时租约写盘失败断点保留并可重试(tmp_path, monkeypat
     # 故障解除后重试「批准」：这才是 T2 要的闭环——失败可重试，不是进度报废
     failing["on"] = False
     res2 = ag._fabric_approval_word("批准", ctx, str(work), [])
-    assert "合集卡已整理完成" in res2["result_text"], res2
+    assert "未核验到本次合集卡" in res2["result_text"], res2
     assert target.is_file()
-    assert not fabric_checkpoint.pending(output_dir=str(work))
+    assert fabric_checkpoint.pending(output_dir=str(work))[0]["status"] == "running"
     capability_sandbox._reset_for_tests()
 
 

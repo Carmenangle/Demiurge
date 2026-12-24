@@ -49,12 +49,12 @@ export function RecipePresetCard({ recipe: r, onKeep, onRemove }: Props) {
         </div>
         <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
           {r.replay_safety === "hard" && (
-            <span style={pillStyle("var(--accent)")} title="参数无长文本：同类目标可整条重放">
+            <span style={pillStyle("var(--accent)")} title="只使用当前作品数据和已登记的机械选项">
               可整条重放
             </span>
           )}
           {r.replay_safety === "skeleton" && (
-            <span style={pillStyle("var(--text-muted)")} title="含内容型参数：只复用步骤结构，内容按本次素材重新生成">
+            <span style={pillStyle("var(--text-muted)")} title="不直接执行旧参数；只参考步骤，按本次素材重新编排">
               仅骨架复用
             </span>
           )}

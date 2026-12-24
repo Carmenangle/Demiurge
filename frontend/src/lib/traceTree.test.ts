@@ -34,6 +34,31 @@ describe("traceSummary 思考/工具分离解析", () => {
     expect(s.calls).toEqual([{ op: "file.list_dir", label: "已浏览目录", args: '{"path":"."}' }]);
   });
 
+  it("历史调用行的 detail 只作为工具名，完成行仍能回填", () => {
+    const s = buildTraceSummary([
+      { text: "调用工具", detail: "workflow.submit_batch" },
+      { text: "✅ 工具完成：workflow.submit_batch", detail: '{"ok":true}' },
+    ]);
+    expect(s.plains).toEqual([]);
+    expect(s.calls).toEqual([{
+      op: "workflow.submit_batch", label: "已批量提交任务", result: '{"ok":true}', ok: true,
+    }]);
+  });
+
+  it.each([
+    { text: "调用工具", detail: '{"operation":"file.read_text"}' },
+    { text: "调用工具", detail: "project.private_token" },
+    { text: "调用工具", detail: "constructor" },
+    { text: "调用工具", detail: "file.read_text\n额外详情" },
+    { text: "调用工具", detail: " file.read_text" },
+    { text: "状态详情", detail: "file.read_text" },
+    { text: "调用工具" },
+  ])("仅转换确切的历史工具行：%o", (trace) => {
+    const s = buildTraceSummary([trace]);
+    expect(s.calls).toEqual([]);
+    expect(s.plains).toEqual([trace]);
+  });
+
   it("同 op 多次调用按顺序逐条回填各自结果", () => {
     const lines: (string | TraceLine)[] = [
       { text: "🔧 调用工具：file.list_dir", detail: '{"path":"a"}' },

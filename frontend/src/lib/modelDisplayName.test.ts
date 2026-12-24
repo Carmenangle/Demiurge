@@ -33,6 +33,7 @@ import { describe, expect, it } from "vitest";
 
 import { expandChatModelCards } from "./modelGrouping";
 import { normalizeChatModelCatalog, type ChatModel } from "../stores/settings";
+import { fillPluginModelLabels } from "./pluginProviderCard";
 
 function card(overrides: Partial<ChatModel> = {}): ChatModel {
   return {
@@ -46,6 +47,20 @@ function card(overrides: Partial<ChatModel> = {}): ChatModel {
 }
 
 describe("模型显示名 · 代号不能露到界面上", () => {
+  it("聊天选择器直接使用渠道目录原名，不依赖用户进设置手动探测", () => {
+    const old = card({ models: [{ id: "dfmodel", label: "dfmodel" }] });
+    const visible = fillPluginModelLabels(old, [
+      { name: "Qoder 国际版", models: ["dfmodel"], model_labels: ["DeepSeek-Flash"] },
+    ]);
+    expect(expandChatModelCards([visible])[0]).toMatchObject({
+      name: "DeepSeek-Flash", modelName: "dfmodel", channel: "Qoder 国际版",
+    });
+    expect(old.models?.[0].label).toBe("dfmodel");
+    const custom = card({ models: [{ id: "dfmodel", label: "我自己的名字" }] });
+    expect(fillPluginModelLabels(custom, [
+      { name: "Qoder 国际版", models: ["dfmodel"], model_labels: ["DeepSeek-Flash"] },
+    ]).models?.[0].label).toBe("我自己的名字");
+  });
   it("有条目显示名时，选择器显示真名而不是代号", () => {
     const [expanded] = expandChatModelCards([card()]);
     expect(expanded.name).toBe("DeepSeek-Flash");

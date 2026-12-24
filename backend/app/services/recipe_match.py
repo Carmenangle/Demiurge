@@ -17,6 +17,8 @@ import hashlib
 import re
 from typing import Any
 
+from app.services import capability_registry
+
 # 相似度命中阈值：取高（宁可漏，不可多问）。
 MATCH_THRESHOLD = 0.55
 # 样本下限：shingle 太少的短句不参与判定（Jaccard 不稳定，易误命中）。
@@ -131,23 +133,38 @@ def match_skill(intent_text: str) -> dict[str, str] | None:
     return None
 
 
-# 参数里超过这个长度的文本视为「内容型参数」（如 doc.create_repo 的 content）。
-_LONG_PARAM_CHARS = 200
+# 只登记可从当前作品重新取材的机械步骤；未知步骤及新增参数默认不可整条重放。
+# 与工具注册分开：工具可调用或无需模型，并不表示它可以携带上次素材重放。
+_REPLAY_OPTIONS: dict[str, frozenset[str]] = {
+    "character.embed_worldbook": frozenset(),
+    "workspace.export_to_library": frozenset(),
+    "worldbook.check_density": frozenset(("min_role_chars", "min_mech_chars", "min_event_chars")),
+    "narrative.read_chronicle": frozenset(("limit", "layer")),
+}
+
+
+def valid_replay_options(operation: str, params: dict) -> bool:
+    """非环境参数只允许已登记的数值选项，不接受正文、旧素材路径或旧任务回执。"""
+    options = _REPLAY_OPTIONS.get(operation)
+    return options is not None and all(key in options and type(value) is int for key, value in params.items())
 
 
 def replay_safety(recipe: dict[str, Any]) -> str:
-    """这条配方能不能**硬重放**：返回 `"hard"` 或 `"skeleton"`。
-
-    固化（`plan_tasks.solidify_steps`）把步骤参数原样存下——**内容型参数也在里面**。
-    内容型配方硬重放，只会把当时生成的那份内容再原样写一遍；本轮素材一变就写错了。
-    所以只有「参数里没有长文本」的配方（生成/回收类确定性流程）才允许硬重放；
-    含长文本的走骨架复用：不重放，交给自由循环按本次素材重新生成。
-    """
+    """配方分类：所有步骤均已登记且只用环境参数/机械选项，才允许整条重放。"""
     plan = recipe.get("plan") if isinstance(recipe, dict) else None
-    for step in ((plan or {}).get("steps") or []):
-        for value in (step.get("params") or {}).values():
-            if isinstance(value, str) and len(value) > _LONG_PARAM_CHARS:
-                return "skeleton"
+    steps = plan.get("steps") if isinstance(plan, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return "skeleton"
+    for step in steps:
+        if not isinstance(step, dict) or step.get("inputs_from") not in (None, []):
+            return "skeleton"
+        operation = step.get("operation")
+        params = step.get("params", {})
+        if not isinstance(operation, str) or not isinstance(params, dict):
+            return "skeleton"
+        env = capability_registry.env_injected_params(operation)
+        if not valid_replay_options(operation, {k: v for k, v in params.items() if k not in env}):
+            return "skeleton"
     return "hard"
 
 

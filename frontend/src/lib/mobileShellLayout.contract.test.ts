@@ -89,16 +89,12 @@ describe("手机四项反馈合同（2026-10-27）", () => {
     expect(item).toContain("white-space: nowrap");
   });
 
-  it("设置页顶部：隐藏与底栏重复的「设置」标题条，栏目压成 5×2 图标网格", () => {
+  it("设置页顶部隐藏重复标题，窄屏分类选择器不随键盘高度切换", () => {
     expect(blockOf(MOBILE, ".app-topbar.topbar-settings")).toContain("display: none");
-    const nav = blockOf(MOBILE, ".settings-nav");
-    expect(nav).toContain("display: grid");
-    expect(nav).toContain("repeat(5, minmax(0, 1fr))");
-    // 分组在手机上摊平（10 项 / 5 列 = 2 行，不再按 常规/模型/扩展/凭证 分行占掉半屏）
-    expect(blockOf(MOBILE, ".settings-nav-group")).toContain("display: contents");
-    const item = blockOf(MOBILE, ".settings-nav-item");
-    expect(item).toContain("flex-direction: column");
-    expect(item).toContain("white-space: normal");
+    const compact = mediaBlockWith("@media (max-width: 599px)", ".settings-portrait-picker");
+    expect(blockOf(compact, ".settings-page > .settings-nav")).toContain("display: none");
+    expect(blockOf(compact, ".settings-portrait-picker")).toContain("display: flex");
+    expect(blockOf(compact, ".settings-portrait-picker select")).toContain("min-height: 44px");
   });
 
   it("标题条只在设置打开时才有那个 class（正常顶栏 / 分区顶栏不受影响）", () => {
@@ -141,16 +137,15 @@ describe("手机页面级横滑合同（2026-10-27 问题8）", () => {
 // 问题9（2026-10-27 真机）：设置面板「标题 + 动作按钮」头行在 390px 下被挤爆。
 // 实测（_tmp/probe/skills-head-before.json）：标题「技能扩展」59×58 两行，
 // Smithery 市场 / 新建 / 保存 三按钮全 58 高且各自折行；保存版式的按钮斜纹侧片
-// 还会再吃掉一截内容宽 ⇒ 中文逐字竖排。口径：文案永不断行，按钮不参与压缩。
+// 还会再吃掉一截内容宽 ⇒ 中文逐字竖排。长译文则必须在容器内换行。
 describe("设置面板头行合同（2026-10-27 问题9）", () => {
-  it("标题与按钮文案永不断行：放不下时整排按钮落到标题下一行", () => {
+  it("标题和按钮组可换行，长译文不撑宽面板", () => {
     expect(blockOf(MOBILE, ".settings-actions-head")).toContain("flex-wrap: wrap");
-    expect(blockOf(MOBILE, ".settings-actions-head > h4")).toContain("white-space: nowrap");
-    expect(blockOf(MOBILE, ".settings-actions-head > label")).toContain("white-space: nowrap");
+    expect(blockOf(MOBILE, ".settings-actions-head > *")).toContain("max-width: 100%");
     expect(blockOf(MOBILE, ".settings-actions-head > div")).toContain("flex-wrap: wrap");
-    const btn = blockOf(MOBILE, ".settings-actions-head .btn");
-    expect(btn).toContain("white-space: nowrap");
-    expect(btn).toContain("flex: 0 0 auto");
+    const text = blockOf(MOBILE, ".settings-actions-head > :is(h4, label), .settings-actions-head .btn");
+    expect(text).toContain("white-space: normal");
+    expect(text).toContain("overflow-wrap: anywhere");
   });
 
   it("六个同型头行都挂了类名：改版式不能只改「技能扩展」一处", () => {
@@ -175,11 +170,11 @@ describe("手机弹层与卡片细节合同（2026-10-28 第③④刀）", () =>
     expect(app).toContain('import { MOBILE_PROFILE } from "./lib/mobileProfile"');
   });
 
-  it("P1-3 「更多」浮层：三列带文字的格子 + 96% 实底（触屏没 hover，纯图标读不出是什么）", () => {
+  it("P1-3 「更多」浮层：三列带文字的格子 + 实底", () => {
     const m = mediaBlockWith(MOBILE_COND, ".chat-view-head .head-tools.open {");
     const open = blockOf(m, ".chat-view-head .head-tools.open");
     expect(open).toContain("grid-template-columns: repeat(3, minmax(0, 1fr))");
-    expect(open).toContain("var(--surface-solid) 96%");
+    expect(open).toContain("background: var(--surface-solid, var(--surface))");
     expect(blockOf(m, ".chat-view-head .head-tools.open .head-tool-text")).toContain("display: block");
     // 文案必须真渲染出来，只写 CSS 不写节点等于没标签
     const chat = readSrc("views/ChatView.tsx");
@@ -208,16 +203,15 @@ describe("手机弹层与卡片细节合同（2026-10-28 第③④刀）", () =>
     }
   });
 
-  it("P1-5 横屏设置导航换单行自滚：竖屏那段是 grid，只写 flex-wrap 会打在 grid 上失效", () => {
-    const land = mediaBlockWith(LAND_COND, ".settings-nav {");
-    const nav = blockOf(land, ".settings-nav");
-    expect(nav).toContain("display: flex");
-    expect(nav).toContain("flex-wrap: nowrap");
-    expect(nav).toContain("overflow-x: auto");
-    expect(nav).toContain("overscroll-behavior-x: contain");
-    // 同条件段必须排在 5×2 网格那段**之后**，否则层叠顺序反过来，横屏仍是两行网格
-    expect(css.indexOf(land)).toBeGreaterThan(css.indexOf(MOBILE));
-    expect(blockOf(land, ".settings-nav-item")).toContain("white-space: nowrap");
+  it("宽横屏设置：分类移到左侧两列，溢出只在导航自身纵滚", () => {
+    const land = mediaBlockWith("@media (min-width: 600px)", ".settings-page > .settings-nav");
+    expect(land).toContain("(orientation: landscape)");
+    expect(blockOf(land, ".settings-page")).toContain("flex-direction: row");
+    const nav = blockOf(land, ".settings-page > .settings-nav");
+    expect(nav).toContain("repeat(2, minmax(0, 1fr))");
+    expect(nav).toContain("overflow: hidden auto");
+    expect(nav).toContain("overscroll-behavior-y: contain");
+    expect(blockOf(land, ".settings-page .settings-nav-item")).toContain("min-height: 44px");
   });
 
   it("P1-6 卡片细节：工作流卡手机上只留文件名、立绘读不出走统一占位（不露裂图和 alt）", () => {
@@ -242,5 +236,78 @@ describe("手机弹层与卡片细节合同（2026-10-28 第③④刀）", () =>
       new URL(`${spike}/app/build.gradle.kts`, import.meta.url), "utf8",
     );
     expect(gradle).toContain('buildConfigField("boolean", "SHOW_DEBUG_LOG"');
+  });
+
+  it("底部标签栏条目数增长时横滑，不许把文字压到互相叠（2026-12-06 用户报障）", () => {
+    // 一级导航的条目数**不是固定 5 个**：插件（账号池）注入后就是 6 个以上。
+    // 旧口径 `flex: 1 1 0` 均分宽度，窄屏上把「创作平台 / 资产管理」压成 0 宽，
+    // 结果是一排文字叠在同一处（用户截图里看到的「创作平台资产管理作流管理系统…」）。
+    const block = mediaBlockWith("@media (max-width: 720px)", "底部标签栏");
+    const strip = blockOf(block, "html[data-theme] .app-nav.sidebar .nav-sections:not(.drill)");
+    expect(strip).toContain("overflow-x: auto");
+    expect(strip).toContain("scrollbar-width: none");
+
+    const button = blockOf(
+      block, "html[data-theme] .app-nav.sidebar .nav-sections:not(.drill) button",
+    );
+    // 有富余空间就均分撑满，空间不够时按内容宽度（不许低于内容宽）
+    expect(button).toContain("flex: 1 0 auto");
+    expect(button).toContain("min-width: max-content");
+    expect(button).not.toContain("flex: 1 1 0");
+  });
+});
+
+// 2026-12-06 真机（0.30.21-beta，369×777 CSS px）逐页点检的四类拥挤。
+// 判据都要能在源码里读到，否则下次改版会悄悄回退。
+describe("手机端拥挤与透字修复（2026-12-06 真机点检）", () => {
+  it("底栏底色用不透明变量：--surface 是 68% 透明，正文会从下面透上来和导航文字叠成一片", () => {
+    // 实测：底栏 background 解析成 rgba(17,25,46,0.68) 且没有 backdrop-filter，
+    // 页面里的「角色卡源库：导入 / 预览 / 用卡新建作品」直接穿过「资产管理 / 工作流管理」。
+    const block = mediaBlockWith("@media (max-width: 720px)", "底部标签栏");
+    const nav = blockOf(block, "html[data-theme] .app-nav.sidebar");
+    expect(nav).toContain("background: var(--surface-solid, var(--surface))");
+    expect(nav).not.toContain("background: var(--surface);");
+  });
+
+  it("首页顶栏改 2 列：3 列时「我」撑宽首列，仓库/作品只剩 74px，「（选仓库）」被裁成「定仓库」", () => {
+    const block = mediaBlockWith("@media (max-width: 720px)", ".app-topbar.topbar-home");
+    const bar = blockOf(block, ".app-topbar.topbar-home");
+    expect(bar).toContain("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)");
+    expect(bar).toContain('"repo work"');
+    expect(bar).toContain('"persona methods"');
+    // 「创作」与正文 H1「创作平台」重复，手机上去掉（与 721–1199 断点同口径）
+    expect(blockOf(block, ".app-topbar.topbar-home .topbar-title")).toContain("display: none");
+    // 通用规则里的 30vw 上限会把选择器再压窄一次，首页这条要放开
+    expect(blockOf(block, ".app-topbar.topbar-home .repo-picker select")).toContain("max-width: none");
+  });
+
+  it("插件栏目（账号池）根容器补内边距：不然标题与卡片整幅贴住屏幕左右边缘", () => {
+    const block = mediaBlockWith("@media (max-width: 720px)", ".section-content {");
+    expect(blockOf(block, ".section-content")).toContain("padding: 16px 14px 8px");
+  });
+
+  it("插件统计条手机上改流式：4 列写死时每格内容只剩 27px，「当前可接请求」被挤成逐字竖排", () => {
+    // 桌面仍按条目数分列（内联 --plugin-stat-cols = min(条目数, 4)，与旧内联等价）
+    expect(blockOf(css, ".plugin-stats"))
+      .toContain("repeat(var(--plugin-stat-cols, 4), minmax(0, 1fr))");
+    expect(readSrc("modes/PluginPanelView.tsx")).toContain('"--plugin-stat-cols": cols');
+    // 手机：flex 流式，每张 basis 130px ⇒ 370px 上每行 2 张（142px），标签全单行
+    const block = mediaBlockWith("@media (max-width: 720px)", ".plugin-stats");
+    expect(blockOf(block, ".plugin-stats")).toContain("flex-wrap: wrap");
+    expect(blockOf(block, ".plugin-stats > *")).toContain("flex: 1 1 130px");
+  });
+
+  it("设置分类选择器默认隐藏，不影响桌面分组", () => {
+    expect(blockOf(css, ".settings-portrait-picker")).toContain("display: none");
+    expect(readSrc("views/settings/SettingsView.tsx")).toContain("<optgroup");
+  });
+
+  it("吉祥物静止位置按断点取值：手机上不许再吊在 -7 压住「仓库」选择器", () => {
+    const dock = readSrc("components/LiquidGlassDock.tsx");
+    expect(dock).toContain("const MASCOT_MOBILE_REST_Y = 78;");
+    expect(dock).toContain("window.innerWidth <= MASCOT_MOBILE_MAX_WIDTH ? MASCOT_MOBILE_REST_Y : MASCOT_REST_Y");
+    // 归位 / 回弹 / 拖拽夹取都必须走这个函数，留一处写死 -7 手机就会压回顶栏
+    expect(dock).not.toMatch(/persistMascotY\(MASCOT_REST_Y\)/);
+    expect(dock).not.toMatch(/Math\.max\(MASCOT_REST_Y/);
   });
 });

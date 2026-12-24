@@ -10,6 +10,7 @@ import {
   testMobileRemote, type MobileRemoteConfig, type OnlineSyncStatus,
 } from "../../api/mobileRemote";
 import { MOBILE_PROFILE } from "../../lib/mobileProfile";
+import { PcPairingPanel, PhonePairingPanel } from "./LanPairingPanel";
 
 const ASSET_LABELS: Record<string, string> = {
   characters: "角色卡",
@@ -150,10 +151,12 @@ function RemoteLinkSection({ onActiveChange }: { onActiveChange: (active: boolea
         <h4>联机同库</h4>
         <p className="field-hint" style={{ margin: "0 0 14px", lineHeight: 1.7 }}>
           手机与电脑连同一 Wi‑Fi，就能直接使用电脑上的设置、会话与作品；数据真源在电脑，
-          手机本机数据保持不变。先在电脑上运行 <code>start-lan.bat</code>，把窗口里打印的
-          地址和令牌填到这里。
+          手机本机数据保持不变。
         </p>
+        <PhonePairingPanel />
 
+        <details><summary>高级设置：手动填写地址和令牌</summary>
+        <p className="field-hint">手动连接时，请填电脑运行 <code>start-lan.bat</code> 后显示的地址和令牌。</p>
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
           <label className="field" style={{ flex: 1, minWidth: 220 }}>
             <span>电脑地址</span>
@@ -193,8 +196,13 @@ function RemoteLinkSection({ onActiveChange }: { onActiveChange: (active: boolea
           </button>
         </div>
 
+        </details>
+        {active && <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+          <button className="btn" disabled={busy} onClick={onTest}>测试已配对连接</button>
+          <button className="btn" disabled={busy} onClick={onDisconnect}>断开当前连接</button>
+        </div>}
         <p className="field-hint" style={{ margin: "12px 0 0", lineHeight: 1.7 }}>
-          当前状态：{active ? `联机中（${config?.base_url}）` : "使用手机本机数据"}。
+          当前状态：{active ? "联机配置已启用" : "使用手机本机数据"}。
           联机模式下电脑端 ComfyUI 画布/预览不可用（地址在手机上指向手机自己），生成任务本身仍由电脑执行
           （需先在电脑上启动 ComfyUI）。联机中可点下方「在线同步到本机」把电脑资源拉一份到手机；
           「离线资源同步」（导入/导出 zip）在联机中隐藏，断开后回到本机导入/导出。
@@ -386,7 +394,9 @@ export function DeviceSyncPanel() {
 
   return (
     <>
-      {MOBILE_PROFILE && <RemoteLinkSection onActiveChange={setRemoteActive} />}
+      {MOBILE_PROFILE
+        ? <RemoteLinkSection onActiveChange={setRemoteActive} />
+        : <PcPairingPanel />}
 
       {MOBILE_PROFILE && remoteActive && <OnlineSyncSection />}
 

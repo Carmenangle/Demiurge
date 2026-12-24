@@ -4,7 +4,9 @@ from __future__ import annotations
 import copy
 import json
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from app.services import comfyui_client, model_lease, reranker, template_store, workflow_injector
 from app.services.comfyui_client import ComfyError
@@ -65,10 +67,7 @@ def _require_prompt_id(prompt_id: str | None) -> None:
         )
 
 
-def submit_template(template_id: str, values: dict[str, object], prompt: str = "",
-                    url: str = "", client_id: str = "",
-                    loras: list[dict[str, object]] | None = None,
-                    lora_mode: str = "single") -> dict[str, object]:
+def _prepare_template(template_id: str, url: str) -> tuple[dict, dict, str]:
     template = template_store.get_template(template_id)
     if template is None:
         raise WorkflowSubmissionError(400, "模板不存在")
@@ -76,8 +75,10 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
     # 2026-11-12：AIO 等含 subgraph 的模板可带预编译 API 快照；有它就直接用，
     # 不再现场 ui_to_api（子图内 Switch/Resolution 的 widget 映射会丢失）。
     api_workflow = template.get("api_workflow")
+    has_repaint_sizes = any(f.get("binding") in ("repaint_width", "repaint_height")
+                            for f in template.get("exposed", []))
     if isinstance(api_workflow, dict) and api_workflow:
-        api = copy.deepcopy(api_workflow)
+        api = api_workflow
     else:
         # 源优先级：source_path 指向的原始文件 → 保存期内嵌的 workflow_data 快照。
         # 单文件导入没有 source_path（useWorkflowTemplates.onPickFile 置空），
@@ -98,7 +99,48 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
             raise WorkflowSubmissionError(400, "模板缺少原始工作流文件，无法启动")
         # ui_to_api 对已是 API 格式原样返回（仅做展平），UI 格式则现场转换；
         # 两条来源都走同一出口，保证注入/校验口径一致。
-        api = ui_to_api(copy.deepcopy(workflow), normalized_url)
+        try:
+            widget_targets: dict[str, list[tuple[str, str]]] = {}
+            # 只为声明了尺寸语义的模板保留子图映射；其他提交路径不变。
+            if has_repaint_sizes:
+                api = ui_to_api(workflow, normalized_url, widget_targets=widget_targets)
+                template = {**template, "_widget_targets": widget_targets}
+            else:
+                api = ui_to_api(workflow, normalized_url)
+        except (KeyError, RecursionError, TypeError, ValueError) as exc:
+            raise WorkflowSubmissionError(422, f"模板「{template.get('name') or template_id}」转换失败：{exc}") from exc
+    return template, api, normalized_url
+
+
+@dataclass
+class BatchTemplateSubmission:
+    """仅本次批量有效，不跨批或跨目标 ComfyUI 重用。"""
+
+    prepared: dict[tuple[str, str], tuple[dict, dict, str] | WorkflowSubmissionError] = field(default_factory=dict)
+
+    def get(self, template_id: str, url: str) -> tuple[dict, dict, str]:
+        key = (template_id, url)
+        if key not in self.prepared:
+            try:
+                self.prepared[key] = _prepare_template(template_id, url)
+            except WorkflowSubmissionError as exc:
+                self.prepared[key] = exc
+        item = self.prepared[key]
+        if isinstance(item, WorkflowSubmissionError):
+            raise item
+        return item
+
+
+def submit_template(template_id: str, values: dict[str, object], prompt: str = "",
+                    url: str = "", client_id: str = "",
+                    loras: list[dict[str, object]] | None = None,
+                    lora_mode: str = "single", *,
+                    batch: BatchTemplateSubmission | None = None,
+                    widget_overrides: dict[str, int] | None = None,
+                    cancel_event: Event | None = None) -> dict[str, object]:
+    template, baseline, normalized_url = (batch.get(template_id, url) if batch is not None
+                                          else _prepare_template(template_id, url))
+    api = copy.deepcopy(baseline)
     # 唯一输出前缀：模板自带 %date% 秒级前缀，同秒完成任务会互相覆盖输出文件
     workflow_injector.set_unique_output_prefix(
         api, f"Demiurge_{uuid.uuid4().hex[:12]}")
@@ -111,6 +153,9 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
     )
     if missing:
         raise WorkflowSubmissionError(422, {"missing": missing})
+    for address, value in (widget_overrides or {}).items():
+        node, _, key = address.partition(".")
+        api[node]["inputs"][key] = value
     # preserve_loras：模板自带 LoRA 就是能力的一部分（如 MiniMax H3 的 6 步蒸馏加速 LoRA），
     # 空 LoRA 栈既不能把它清零，外部角色/风格 LoRA 也不能串进来改变蒸馏链。
     if not template.get("preserve_loras"):
@@ -129,12 +174,17 @@ def submit_template(template_id: str, values: dict[str, object], prompt: str = "
                     detail += f"；检测到未适配的 LoRA 节点：{'、'.join(unsupported)}"
                 raise WorkflowSubmissionError(422, detail)
     _uniquify_output_filenames(api)
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkflowSubmissionError(409, "计划已停止，本项未发送")
     reranker.release_accelerator_memory()
     lease = model_lease.acquire(
         f"comfy-submit:{uuid.uuid4().hex}", "comfyui", priority=100, ttl_seconds=1800,
     )
     if lease is None:
         raise WorkflowSubmissionError(503, "本地模型资源正被更高优先级任务占用，请稍后重试")
+    if cancel_event is not None and cancel_event.is_set():
+        model_lease.release(lease.token)
+        raise WorkflowSubmissionError(409, "计划已停止，本项未发送")
     try:
         prompt_id = comfyui_client.submit_prompt(normalized_url, api, client_id)
     except ComfyError as exc:

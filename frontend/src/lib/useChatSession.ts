@@ -14,21 +14,19 @@ import type { PromptTemplate } from "../api/ai/promptTemplates";
 import { promptTemplateInstructions } from "./promptTemplates";
 import {
   comfyStatus, startComfy, submitGraph, submitWorkflow, interruptComfy,
-  finalizeGeneration as persistWorkflowGeneration,
   moveComfyOutputToInput, uploadRemoteImageToInput,
   type GenResult,
 } from "../api/comfyui";
 import { listLoras } from "../api/loras";
 import {
-  multiAgent, sealMemory,
+  multiAgent,
   saveSnapshot, fetchSnapshot, fetchAgentRunning, cancelAgent,
   fetchInspiration, regenerateImage as replayImageGeneration,
   claimIllustrationSubmission, reportIllustrationFailure, reportIllustrationSubmission,
-  editMessageRemote,
   genFramePrompts, genProfilePrompt, listGenerations,
   type AgentInvocation,
 } from "../api/ai";
-import { runVisualCiDiagnostic } from "../api/visualCi";
+import { finalizeWorkflowResult } from "./finalizeWorkflowResult";
 import { refreshChatBackgroundActivities } from "./chatBackgroundActivity";
 import type {
   ChatStreamEvent, IllustrationSceneSpec, IllustrationReferenceMaterial, ShotCharacterReference,
@@ -38,8 +36,7 @@ import {
   reduce as reduceGen, initialGenState,
   blocksDialogueSubmission, streamingBotId, needsConfirm, runningPromptId,
 } from "./generationLifecycle";
-import { useWorkflowOrchestration, WORKFLOW_PLANNING_PLACEHOLDER } from "./workflowOrchestration";
-import { markPlanDeleted } from "./workflowPlanTaskRegistry";
+import { useWorkflowOrchestration } from "./workflowOrchestration";
 import { isWorkflowRunRequest } from "./workflowCommand";
 import {
   applyCompiledPromptToGraph, isWorkflowPromptRequest, resolveWorkflowRunContext,
@@ -49,14 +46,14 @@ import { joinForeground, leaveForeground } from "./foregroundRunQueue";
 import {
   needsImageInput, hasImageProvided, pickBestText,
   promptHistory,
-  prepareConversationRegeneration, resolveLoraPromptMetadata, resolveGenerationPrompt,
+  resolveLoraPromptMetadata,
   resolveVideoBaseImageRef, resolvePrevTailDesc,
   resolveTransitionBaseImage,
 } from "./chatGeneration";
 import { waitForAgentRelease } from "./agentReleaseWait";
 import { noteCloudMoveShot, type CloudMoveRound } from "./cloudVideoNotice";
 import {
-  durableFinalizeSucceeded, getRuntime, threadKey, pollWorkflowResult,
+  getRuntime, threadKey, pollWorkflowResult,
   type PendingGeneration, type WorkflowWatchObserver,
 } from "./workflowGenerationRuntime";
 import {
@@ -71,8 +68,8 @@ import {
 } from "./illustrationMedia";
 import {
   applyRouteChoice, appendImageSlot, applyInterruptedStop, bindMediaSlotPrompt, markMediaSlotFailed, appendTransitionSlot,
-  failMediaSlot, reduceChatStreamEvent, resetMediaSlotForRetry, resolveMediaSlot, retryArgsWithPrompt,
-  upsertMessages, workflowMessages, type SlotPlacement,
+  failMediaSlot, reduceChatStreamEvent, resetMediaSlotForRetry, retryArgsWithPrompt,
+  upsertMessages, type SlotPlacement,
 } from "./chatSessionEvents";
 // C4-A Step 6：媒体种类推导（审计 R8）——工作流出图/出视频的超时合同由抓取图节点类名决定，
 // 硬编码 "image" 会让视频模板吃图片的 20 分钟硬上限。纯函数，无副作用、无循环依赖。
@@ -80,7 +77,7 @@ import { deriveWorkflowMediaType } from "./canvasWorkflowRun";
 import { recoverAgentRun, shouldRecoverAgentRun } from "./agentRecovery";
 import { deletedMessageTombstones } from "./deletedMessageTombstones";
 import { useMediaSlotReconcile } from "./mediaSlotReconcile";
-import { nextStoryTurnNo, rememberStoryTurn, resolveStoryTurn, sealTurnsOf, syncStoryTurnHighWater } from "./storyTurn";
+import { rememberStoryTurn, resolveStoryTurn, syncStoryTurnHighWater } from "./storyTurn";
 import { releaseAgentStream, type ActiveAgentStream } from "./agentStreamLifecycle";
 import type { ImageQuality, WorkMode } from "./viewRouting";
 import { useIllustrationChain } from "./useIllustrationChain";
@@ -105,6 +102,7 @@ import {
   ConversationHistoryRuntime, type ConversationCheckpoint,
 } from "./conversationHistoryRuntime";
 import { useChatAgentQueue } from "./useChatAgentQueue";
+import { createChatHistoryActions } from "./chatHistoryActions";
 
 export type Model = { baseUrl: string; apiKey: string; modelName: string; proxyMode?: ProxyMode; providerProfile?: "openai_compatible" | "claude_compatible" };
 
@@ -125,6 +123,7 @@ export interface ChatSessionDeps {
   genModel: Model;                               // 当前生图模型
   videoModel?: Model;                            // 当前视频模型（videoModels）
   workMode: WorkMode;                            // 编辑模式由后端直达受限作品文件 Agent
+  workflowExecutionUrl?: string;                 // 创作栏只覆盖手动链；剧情与代理工具仍独立
   size: string;                                  // 生图尺寸 "宽x高"
   imageQuality: ImageQuality;                    // GPT Image 质量档；不支持的模型由后端省略
   templates: Template[];
@@ -414,6 +413,13 @@ export function useChatSession(deps: ChatSessionDeps) {
   const workflowRuntime = getRuntime(threadId);
   const activeThreadRef = useRef(threadId);
   activeThreadRef.current = threadId;
+  useEffect(() => {
+    activeThreadRef.current = threadId;
+    return () => {
+      if (activeThreadRef.current === threadId) activeThreadRef.current = "";
+    };
+  }, [threadId]);
+  const rewindingThreadRef = useRef<string | null>(null);
   const recoveryTokenRef = useRef(0);
   const recoveryActiveRef = useRef(false);
   const chatKey = `laf_chat_${threadId}`;
@@ -510,7 +516,7 @@ export function useChatSession(deps: ChatSessionDeps) {
     snapTimer.current = null;
   };
   const {
-    compact, compacting, clearCache: clearCacheAction,
+    compact, compacting, clearCache: clearCacheAction, clearingCache, clearCacheError, dismissClearCacheError,
     contextReminder, dismissContextReminder,
   } = useChatMaintenance({
     threadId,
@@ -546,7 +552,7 @@ export function useChatSession(deps: ChatSessionDeps) {
   useSessionPersist({
     threadId, chatKey, repo, settings, messages, setMessages, loadedRef, messagesRef,
     activeThreadRef, agentBusyRef, bgRunningRef, snapTimer, scenarioSnapshotTurnRef,
-    streamingId, regeneratingIds,
+    streamingId, regeneratingIds, rewindingThreadRef,
   });
 
   // 选中模板 → 在对话流插入工作流节点卡（卡内嵌锁定画布）
@@ -614,117 +620,11 @@ export function useChatSession(deps: ChatSessionDeps) {
   };
   // APPEND2_HERE
 
-  // 把一次已完成的生成结果交给后端统一留存，再投影为消息。返回是否产出了内容。
-  const finalizeGeneration = async (
-    r: GenResult, pendingItem: PendingGeneration,
-  ): Promise<boolean> => {
-    const best = pickBestText(r.texts);
-    if ((r.images?.length || 0) === 0 && (r.videos?.length || 0) === 0
-        && (r.audios?.length || 0) === 0 && !best) return false;
-    const promptId = pendingItem.prompt_id;
-      const owner = pendingItem.owner || {
-        threadId, repoId: repo?.id || "home", outputDir: settings.outputDir,
-      };
-      const savedRegeneration = pendingItem?.regeneration;
-      const target = pendingItem?.target;
-      const generationPrompt = resolveGenerationPrompt(pendingItem?.prompt, savedRegeneration, best);
-      const regeneration = savedRegeneration?.kind === "workflow" || savedRegeneration?.kind === "template"
-        ? { ...savedRegeneration, prompt: generationPrompt }
-        : savedRegeneration;
-      // 归档要回**提交那台机**取产物（`pendingItem.comfyuiUrl` 为提交时固化）；
-      // 旧 pending / 画布路径没有该字段 → 退回快照地址、再退回入口 0。
-      const comfyuiUrl = pendingItem?.comfyuiUrl
-        || comfyRegenerationUrl(regeneration) || settings.comfyuiUrl;
-      const result = await persistWorkflowGeneration({
-        threadId: owner.threadId,
-        repoId: owner.repoId,
-        promptId,
-        prompt: generationPrompt,
-        images: r.images || [],
-        videos: r.videos || [],
-        audios: r.audios || [],
-        outputDir: owner.outputDir,
-        comfyuiUrl,
-        embed: embedModel,
-        chat,
-        regeneration,
-        templateName: savedRegeneration?.kind === "workflow" ? savedRegeneration.templateName : undefined,
-        modelName: savedRegeneration?.kind === "workflow" ? savedRegeneration.modelName : undefined,
-        loraNames: savedRegeneration?.kind === "workflow"
-          ? savedRegeneration.loraNames
-          : savedRegeneration?.kind === "template"
-            ? savedRegeneration.loras?.map((l) => l.name)
-            : undefined,
-        target,
-        baseSlotRef: pendingItem.baseSlotRef,
-      });
-      if (!durableFinalizeSucceeded(result)) {
-        throw new Error("生成已完成，但原图或会话槽尚未持久化，将自动重试归档");
-      }
-      if (target && result.target?.url) {
-        const firstGen = result.images?.[0]?.message_id || "";
-        setMessages((current) => resolveMediaSlot(
-          current, target.messageId, target.slotId, result.target!.url,
-          result.target!.media_type, regeneration, firstGen,
-        ));
-        // 新生成内容即新封面：图片与视频都算（视频在仓库卡静音动态播放）。
-        if (["image", "video"].includes(result.target.media_type) && owner.repoId !== "home") {
-          setGeneratedCover(owner.repoId, result.target.url);
-        }
-        // 自动插画落库后触发 Visual CI 验收诊断（非阻断，fire-and-forget）
-        if (firstGen && result.target.media_type === "image" && owner.repoId !== "home") {
-          // 角色回归参考图：取当前作品角色底图的第一张作为相似度基准（顾凝霜/苏映晚等）
-          const referenceImageForCi =
-            (Object.values(characterBaseImages || {}).find((url) => !!url) as string) || "";
-          // VLM 用设置中的「视觉大模型」配置；未配置时跳过 VLM 检测（仅机械检查）
-          const vlm = settings.vlmModel;
-          const vlmConfig = vlm && (
-            vlm.mode === "local"
-              ? (vlm.ollamaName ? {
-                  base_url: "http://localhost:11434/v1",
-                  api_key: "ollama",
-                  model: vlm.ollamaName,
-                  proxy: "",
-                } : null)
-              : (vlm.baseUrl && vlm.modelName ? {
-                  base_url: vlm.baseUrl,
-                  api_key: vlm.apiKey || "",
-                  model: vlm.modelName,
-                  // 视觉大模型可选本机 Ollama：回环端点必须直连（与对话/嵌入同一口径）。
-                  proxy: resolveEndpointProxy(vlm.baseUrl, vlm.proxyMode, globalProxyAddress(settings), settings.proxyEnabled),
-                } : null)
-          );
-          void runVisualCiDiagnostic({
-            generationId: firstGen,
-            repoId: owner.repoId,
-            outputDir: owner.outputDir,
-            turnId: "",
-            // 关键：必须带图片 URL，VLM 才能读取生成图做语义审计
-            generationRecord: {
-              prompt: generationPrompt,
-              url: result.target!.url,
-              display_url: result.target!.url,
-            },
-            referenceImageUrl: referenceImageForCi,
-            // 未配置视觉大模型时不传 chat → 后端跳过 VLM，仅机械 Trace 检查
-            chat: vlmConfig || undefined,
-          }).catch(() => undefined);
-        }
-        if (result.durable && result.images.some((image) => image.persisted || image.snapshotted)) {
-          window.dispatchEvent(new CustomEvent("laf-generation-saved", { detail: owner.threadId }));
-        }
-        return true;
-      }
-      const blocks = workflowMessages(result.messages);
-      // ★ 墓碑过滤：工作流回灌消息若曾被用户删除（如删除后同一 generation 重 finalize），不得复活
-      setMessages((current) => upsertMessages(current, deletedMessageTombstones.filterDeleted(threadId, blocks)));
-      const firstMedia = blocks.find((message) => message.image || message.video);
-      if (firstMedia && owner.repoId !== "home") setGeneratedCover(owner.repoId, firstMedia.image || firstMedia.video || "");
-      if (result.durable && result.images.some((image) => image.persisted || image.snapshotted)) {
-        window.dispatchEvent(new CustomEvent("laf-generation-saved", { detail: owner.threadId }));
-      }
-      return blocks.length > 0;
-  };
+  const finalizeGeneration = (result: GenResult, pending: PendingGeneration) =>
+    finalizeWorkflowResult(result, pending, {
+      threadId, repo, settings, embedModel, chat, characterBaseImages, setGeneratedCover,
+      setMessages, reloadFromSnapshot: () => reloadFromSnapshotRef.current?.(),
+    });
 
   // 轮询某次生成的结果，拿到图片/视频后插入对话流
   // 收尾进度 WS：退订 + 清进度条
@@ -966,8 +866,9 @@ export function useChatSession(deps: ChatSessionDeps) {
 
   // /s 与卡片按钮保持原行为；自然语言运行才消费前文编译/编排产物。
   // AI 编排直接提交用的 latest-ref（编排 hook 声明在 runWorkflow 之前，不能直接闭包引用）。
-  const runWorkflowRef = useRef<(cardId?: string) => void>(() => {});
-  const runWorkflow = async (cardId?: string, useContext = false, commandId?: string) => {
+  const runWorkflowRef = useRef<(cardId: string, executionUrl: string) => void>(() => {});
+  const runWorkflow = async (cardId?: string, useContext = false, commandId?: string,
+    executionUrl = deps.workflowExecutionUrl ?? settings.comfyuiUrl) => {
     const context = useContext
       ? resolveWorkflowRunContext(messagesRef.current, templates, commandId)
       : null;
@@ -979,7 +880,7 @@ export function useChatSession(deps: ChatSessionDeps) {
       return;
     }
     if (context?.pendingPlan) {
-      const applied = await applyWorkflowOps(context.pendingPlan.id);
+      const applied = await applyWorkflowOps(context.pendingPlan.id, { submitAfterApply: false, executionUrl });
       if (!applied) {
         pushBot("前文编排参数没有完整写入工作流，已停止提交；请检查计划中的应用结果后重试。");
         return;
@@ -1044,11 +945,13 @@ export function useChatSession(deps: ChatSessionDeps) {
     }
     let comfyUp = false;
     try {
-      const st = await comfyStatus(settings.comfyuiUrl);
+      const st = await comfyStatus(executionUrl);
       comfyUp = !!st.running;
     } catch { comfyUp = false; }
     if (!comfyUp) {
-      if (settings.comfyuiPath) {
+      if (executionUrl !== settings.comfyuiUrl) {
+        pushBot("所选执行机台不可用。请检查 ComfyUI 地址，或在输入栏切换机台后重试。");
+      } else if (settings.comfyuiPath) {
         // 进度通知：正在自动拉起，几十秒后就有结果，不必占上下文
         notify("ComfyUI 未启动，正在尝试自动拉起，请稍候 20~40 秒后重试 /s …");
         startComfy(
@@ -1061,7 +964,7 @@ export function useChatSession(deps: ChatSessionDeps) {
     }
     try {
       setUploadingWf(true);  // 点击后立即反馈：上传/提交阶段
-      const r = await submitGraph(wf.capturedGraph, settings.comfyuiUrl);
+      const r = await submitGraph(wf.capturedGraph, executionUrl);
       // 🔴 没有 prompt_id 就等于没提交（2026-11-30 用户实锤）。
       //
       // 旧代码不看返回值直接推「已提交到 ComfyUI 生成（prompt_id: undefined）」，
@@ -1085,7 +988,7 @@ export function useChatSession(deps: ChatSessionDeps) {
       const wfMeta = workflowGenMetadata(wf.templateName || "", wf.capturedGraph);
       const wfPrompt = wfMeta.prompt || card.text || "";
       const regeneration = workflowRegenerationSnapshot(
-        wf.capturedGraph, settings.comfyuiUrl, outputNodeIds, wfPrompt,
+        wf.capturedGraph, executionUrl, outputNodeIds, wfPrompt,
         wfMeta.templateName, wfMeta.modelName, wfMeta.loraNames);
       // R8（C4-A Step 6）：工作流出图的超时合同必须按抓取图的节点类名推导——
       // 改前此处省略 mediaType ⇒ 默认 "image"，视频模板（VHS_VideoCombine 等）也吃图片的
@@ -1102,7 +1005,7 @@ export function useChatSession(deps: ChatSessionDeps) {
     }
   };
   // 绑定 latest-ref：编排 hook（声明在上方）通过它触发"写完即提交"。
-  runWorkflowRef.current = (cardId?: string) => { void runWorkflow(cardId); };
+  runWorkflowRef.current = (cardId, executionUrl) => { void runWorkflow(cardId, false, undefined, executionUrl); };
 
   // 进入仓库/切回时恢复「进行中的生图任务」（T2.2-B2 外移 → lib/useWorkflowResume.ts）：
   // resumedRef 与 effect 体逐字随体迁入，闭包符号以同名 deps 注入；依赖数组 `[threadId]` 不变（重订阅时机＝行为面）。
@@ -1114,6 +1017,7 @@ export function useChatSession(deps: ChatSessionDeps) {
 
   // 发送入口：只在 Agent 正生成正文时排队；ComfyUI 运行不占用对话通道。
   const send = (content: RichContent) => {
+    if (rewindingThreadRef.current === threadId) return false;
     const text = content.text.trim();
     if (!text && content.images.length === 0 && !content.maskedImage && !(content.attachments || []).length) return;
     atBottomRef.current = true;  // 用户主动发送时强制跟随到底
@@ -1333,30 +1237,6 @@ export function useChatSession(deps: ChatSessionDeps) {
   // 复用同一套生命周期（消息/图片/状态/落盘），是"前端生命周期与后端 agent 解耦"的体现。
   // skipUserMsg：用户气泡已由调用方（如编排判定前）提前 push，这里只补 bot 气泡，避免重复。
   // userMsgId：复用调用方预 push 的用户消息 id，保证后端 userMessageId 关联一致。
-  // M1 记忆封口（2026-09-06 用户定案）：删除/重生成回合的派生记忆级联封口——
-  // 「当前会话展示内容就是完整的记忆与上下文」。封口失败不阻断操作（降级为旧行为）。
-  const sealTurns = async (removed: readonly ChatMessage[], mode: "delete" | "regenerate" = "delete") => {
-    const turns = sealTurnsOf(removed);
-    if (turns.length === 0) return;
-    try {
-      const result = await sealMemory({
-        outputDir: settings.outputDir,
-        repoId: repo?.id || threadId,
-        cardName: openingCardName,
-        cardNames,
-        turns,
-        mode,
-      });
-      if (result.state_incomplete?.length) {
-        // M1 审计 #2：这些字段的审计已截断，无法证明精确还原（保守保留现值）
-        console.warn("[memory-seal] 以下状态字段无法精确回滚（审计窗口截断）：",
-          result.state_incomplete);
-      }
-    } catch (err) {
-      console.warn("[memory-seal] 记忆封口失败（不影响删除/重生成本身）", err);
-    }
-  };
-
   const runFreeText = (
     t: string, content?: RichContent, skipUserMsg = false, userMsgId?: string,
     historyMessages: readonly ChatMessage[] = messagesRef.current,
@@ -1432,28 +1312,6 @@ export function useChatSession(deps: ChatSessionDeps) {
       },
     );
     abortRef.current = { botId, abort };
-  };
-
-  const regenerateMessage = async (messageId: string) => {
-    if (streamingId || wfRunning) return;
-    const replay = prepareConversationRegeneration(messagesRef.current, messageId);
-    if (!replay) return;
-    const discardedMessages = messagesRef.current.slice(replay.retained.length);
-    const discarded = discardedMessages.length;
-    if (discarded > 1 && !await askConfirm(`重新生成将删除此消息后的 ${discarded} 条消息，是否继续？`)) {
-      return;
-    }
-    // M1 记忆封口：被丢弃楼层的派生记忆（纪要/事实/状态）按回合级联封口，
-    // 旧结果不再影响重新生成；同回合重写（回合号持久化，不倒退）。
-    await sealTurns(discardedMessages, "regenerate");
-    const reusedTurn = sealTurnsOf(discardedMessages)[0]
-      ?? nextStoryTurnNo(replay.history);
-    historyRuntime.replace(replay.retained);
-    atBottomRef.current = true;
-    runFreeText(
-      replay.content.text.trim(), replay.content, true, messageId, replay.history,
-      reusedTurn,
-    );
   };
 
   const actOnPromptApproval = (
@@ -1546,6 +1404,7 @@ export function useChatSession(deps: ChatSessionDeps) {
     useWorkflowOrchestration({
       messages, setMessages, templates, chat,
       comfyuiUrl: settings.comfyuiUrl, imageStyle: "",
+      executionUrl: deps.workflowExecutionUrl,
       styleTemplate: promptTemplateInstructions(settings.promptTemplateId || "", promptTemplates),
       repoId: threadId,
       // 后台编排需要会话 id：结果写回快照后，切页面回来才能恢复计划卡。
@@ -1554,7 +1413,7 @@ export function useChatSession(deps: ChatSessionDeps) {
       pushBot, onNotify, runFreeText,
       // AI 编排写完参数就直接提交出图（2026-11-30 用户拍板：默认不要求手动 /s）。
       // 用 latest-ref 包一层：runWorkflow 是后声明的 const，直接传会在初始化时读到 TDZ。
-      runWorkflowNow: (cardId: string) => runWorkflowRef.current(cardId),
+      runWorkflowNow: (cardId, executionUrl) => runWorkflowRef.current(cardId, executionUrl),
     });
 
   // /find：联网找灵感 → 灵感卡（显式指令路径，不走 agent）
@@ -1775,70 +1634,13 @@ export function useChatSession(deps: ChatSessionDeps) {
     setMessages([]);
   };
 
-  // ===== ④ AI 消息就地编辑 =====
-  // 改 text；若有 parts 则按「槽前文本尾部锚」在新文本中重定位媒体槽（保留图片相对位置）。
-  // 旧实现把全部媒体槽无条件下挪到消息末尾——图片还在生成中时点编辑保存，图片就漂到
-  // 消息尾部、不在原来段落下方（2026-09-12 用户实锤）。
-  const editMessage = (id: string, text: string) => {
-    let edited: ChatMessage | null = null;
-    historyRuntime.replace(messagesRef.current.map((m) => {
-      if (m.id !== id) return m;
-      if (m.parts && m.parts.length > 0) {
-        const slots = m.parts.filter((p) => p.type !== "text");
-        if (slots.length === 0) {
-          return { ...m, text, parts: text ? [{ type: "text" as const, text }] : [] };
-        }
-        // 为每个槽计算新文本中的插入点：取该槽之前累计文本的尾部片段（40/24/12 字逐级缩短）
-        // 在新文本中向后搜索；找不到锚的槽按原顺序追加到末尾（退化为旧行为，不丢槽）。
-        const positioned: { slot: typeof slots[number]; at: number }[] = [];
-        const fallback: typeof slots[number][] = [];
-        let accText = "";
-        for (const p of m.parts) {
-          if (p.type === "text") {
-            accText = (accText + (p.text || "")).slice(-64);
-            continue;
-          }
-          const tail = accText.replace(/\s+$/g, "");
-          let at = -1;
-          for (const size of [40, 24, 12]) {
-            const probe = tail.slice(-size);
-            if (probe.length < 6) continue;
-            const idx = text.indexOf(probe);
-            if (idx >= 0) { at = idx + probe.length; break; }
-          }
-          if (at >= 0 && at <= text.length) positioned.push({ slot: p, at });
-          else fallback.push(p);
-        }
-        positioned.sort((a, b) => a.at - b.at);
-        const parts: MsgPart[] = [];
-        let cursor = 0;
-        for (const { slot, at } of positioned) {
-          const cut = Math.max(cursor, Math.min(text.length, at));
-          if (cut > cursor) parts.push({ type: "text" as const, text: text.slice(cursor, cut) });
-          parts.push(slot);
-          cursor = cut;
-        }
-        if (cursor < text.length) parts.push({ type: "text" as const, text: text.slice(cursor) });
-        for (const slot of fallback) parts.push(slot);
-        if (parts.length === 0 && text) parts.push({ type: "text" as const, text });
-        edited = { ...m, text, parts };
-        return edited;
-      }
-      edited = { ...m, text };
-      return edited;
-    }));
-    // 编辑原子落库（2026-09-13 实锤：只靠全量快照保存，静默失败后下一轮生成会把
-    // 编辑打回——用户删掉的「（正文到此…）」在新生成后重新出现）。失败必须可见。
-    if (edited) {
-      editMessageRemote(threadId, edited)
-        .then((r) => {
-          if (!r.ok || !r.updated) throw new Error(r.updated ? "rejected" : "message not found");
-        })
-        .catch(() => {
-          pushBot("⚠️ 编辑保存失败：本轮修改只在本机生效，重新生成后可能被旧内容覆盖。请重试编辑或检查后端连接。");
-        });
-    }
-  };
+  const { editMessage, deleteMessage, resendEditedMessage, regenerateMessage } = createChatHistoryActions({
+    threadId, chatKey, historyRuntime, messagesRef, agentBusyRef, activeThreadRef, rewindingThreadRef, atBottomRef,
+    memory: { outputDir: settings.outputDir, repoId: repo?.id || threadId, cardName: openingCardName, cardNames },
+    isGenerating: Boolean(streamingId || wfRunning),
+    blocksResend: () => blocksDialogueSubmission(gen) || queued.length > 0,
+    onNotify, pushBot, askConfirm, dispatchSend, runFreeText,
+  });
 
   // ===== ④ 检查点（回滚点）：当前小仓库内，快照到某条为止的消息，可回滚 =====
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
@@ -1856,24 +1658,6 @@ export function useChatSession(deps: ChatSessionDeps) {
 
   // ④ 分支：返回到某条为止的消息切片（新小仓库拷贝这段起头，创建+跳转在 App 层）
   const messagesUpTo = (id: string): ChatMessage[] => historyRuntime.messagesThrough(id);
-
-  // 删除单条消息（用户/AI 均可）。立即更新 ref + 后端快照；下次请求同时显式上传该可见历史。
-  // ★ 记录墓碑：删除落库与 agent 恢复轮询/快照回灌存在竞态，回灌路径须过滤墓碑防复活。
-  const deleteMessage = (id: string) => {
-    // M1 记忆封口：被删 AI 楼层的派生记忆按回合级联封口（等效记忆清除，失败不阻断删除）
-    const removed = messagesRef.current.find((m) => m.id === id);
-    // 编排计划卡/占位：注销后台任务对照并立墓碑，否则任务跑完会把刚删的卡回填复活。
-    if (removed && (removed.portsPlan || removed.text === WORKFLOW_PLANNING_PLACEHOLDER)) {
-      markPlanDeleted(id);
-    }
-    if (removed && agentBusyRef.current && sealTurnsOf([removed]).length > 0
-        && !window.confirm("生成任务进行中：现在删除无法立即封口该楼层的记忆（后台任务收尾可能把旧结果写回）。确定继续？")) {
-      return;
-    }
-    if (removed) void sealTurns([removed]);
-    deletedMessageTombstones.record(threadId, id);
-    historyRuntime.deleteMessage(id);
-  };
 
   // 会话导入后重载：从后端快照重新拉取消息流覆盖当前视图（导入端点已落盘为真源）。
   const reloadFromSnapshot = async () => {
@@ -1917,8 +1701,8 @@ export function useChatSession(deps: ChatSessionDeps) {
     stopGenerating, stopSlotGeneration, guideQueued, cancelQueued,
     confirmReq, compact, compacting,
     contextReminder, dismissContextReminder,
-    clearHome, clearCache: clearCacheAction, reloadFromSnapshot,
-    editMessage, deleteMessage, regenerateMessage,
+    clearHome, clearCache: clearCacheAction, clearingCache, clearCacheError, dismissClearCacheError, reloadFromSnapshot,
+    editMessage, deleteMessage, regenerateMessage, resendEditedMessage,
     checkpoints, createCheckpoint, restoreCheckpoint, deleteCheckpoint, messagesUpTo,
     mergeAudioTracks,
     /** 对话侧的归档链（= `workflowObserver.finalize`），暴露给画布复用。

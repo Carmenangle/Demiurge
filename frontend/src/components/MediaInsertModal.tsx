@@ -906,20 +906,22 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
               className={`btn${firstlast ? " primary" : ""}`}
               aria-pressed={firstlast}
               onClick={() => setFirstlast(true)}
-              title="图片按剧情全局关键帧生成；视频为全程剧情影片，含本段全部对白"
-            >全局模式</button>
+              title="全局模式·分镜序列：把正文拆成多个镜头，每镜一张分镜图 + 一支镜头视频，再按顺序拼接成片，追求剧情完整覆盖"
+            >全局模式·分镜序列</button>
             <button
               type="button"
               className={`btn${!firstlast ? " primary" : ""}`}
               aria-pressed={!firstlast}
               onClick={() => setFirstlast(false)}
-              title="单张高潮点定格图；视频为高潮点动作代入，高潮定格对白已说完、不带台词"
+              title="高潮点模式：只取本轮最强的一个画面做单张定格图，视频为这一段动作的几秒延伸（不带台词），不追求剧情完整"
             >高潮点模式</button>
           </div>
           <p className="bind-hint" style={{ margin: "5px 0 0" }}>
             {firstlast
-              ? "全局模式：按剧情分镜拆成多支视频，硬切/运镜分别生成后按顺序拼接成片。"
-              : "高潮点模式：高潮点单图定格，视频模式自动为「高潮点动作代入」（不带台词）。"}
+              ? shotSequence
+                ? "全局模式：按剧情划分视频段，全部出完后按正文顺序拼接。单图直出为每段生成分镜图，场景联动直接使用场景图和角色图。"
+                : "全局模式·整楼长片（已搁置）：一段剧情一条首尾帧长片，镜头不再拆分。缺少云端图生图时首尾帧难以保持一致，仅用于兼容老作品。"
+              : "高潮点模式：只取本轮最强的一个画面，单张定格图 + 一支动作延伸短视频（对白已说完，不带台词），不追求剧情完整覆盖。"}
           </p>
           {firstlast && (
             <label className="bind-hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
@@ -933,11 +935,11 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
           )}
           {firstlast && (
             <div style={{ marginTop: 8 }}>
-              <span style={{ display: "block", marginBottom: 4, fontSize: 13 }}>参考形态</span>
+              <span style={{ display: "block", marginBottom: 4, fontSize: 13 }}>场景联动</span>
               <div
                 className="lora-mode-switch"
                 role="group"
-                aria-label="参考形态"
+                aria-label="场景联动"
                 style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
               >
                 <button
@@ -945,37 +947,37 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
                   className={`btn${referenceForm === "auto" ? " primary" : ""}`}
                   aria-pressed={referenceForm === "auto"}
                   onClick={() => setReferenceForm("auto")}
-                  title="按图片/视频模板右侧的开关判：全开＝纯 ComfyUI，关了任一个（该槽改走云端模型）＝云端。本项只管参考图怎么绑，不决定这一镜用 ComfyUI 还是云端模型。每轮 trace 的 reference_form 写明形态与来源"
+                  title="按图片/视频模板右侧的开关判：全开＝纯 ComfyUI，关了任一个（该槽改走云端模型）＝场景联动。本项只管参考图怎么绑，不决定这一镜用 ComfyUI 还是云端模型。每轮 trace 的 reference_form 写明形态与来源"
                 >自动</button>
                 <button
                   type="button"
                   className={`btn${referenceForm === "local" ? " primary" : ""}`}
                   aria-pressed={referenceForm === "local"}
                   onClick={() => setReferenceForm("local")}
-                  title="纯 ComfyUI：每镜只用图片1生成视频，不挂角色底图/场景图；身份与画面全靠提示词，锚点信息量要足够"
-                >纯 ComfyUI</button>
+                  title="单图直出：每镜只用图片1（分镜图）生成视频，不挂场景图/角色底图；身份与画面全靠提示词，锚点信息量要足够"
+                >单图直出</button>
                 <button
                   type="button"
                   className={`btn${referenceForm === "cloud" ? " primary" : ""}`}
                   aria-pressed={referenceForm === "cloud"}
                   onClick={() => setReferenceForm("cloud")}
                   title={shotSequence
-                    ? "分镜序列：图片阶段使用场景图+角色状态图；视频图片1=本镜分镜图、图片2+=出场角色身份底图"
+                    ? "场景联动：图片1是房间图，图片2起是角色状态图，直接提交视频。复用同房间的场景图。"
                     : "旧整楼首尾帧：分镜图由场景图+角色状态底图图生图产出；视频图片1/2=首尾帧、图片3+=角色底图"}
-                >ComfyUI+云端</button>
+                >场景联动</button>
               </div>
               <p className="bind-hint" style={{ margin: "5px 0 0" }}>
                 {referenceForm === "auto"
-                  ? "自动：图片/视频模板右侧的开关全开判为「纯 ComfyUI」，关了任一个（该槽改走云端模型）判为「云端」。本项只决定要不要绑场景图/角色底图，不决定这一镜走哪条通道；实际形态与来源看本轮 trace 的 reference_form。"
+                  ? "自动：图片/视频模板右侧的开关全开判为「单图直出」，关了任一个（该槽改走云端模型）判为「场景联动」。本项只决定要不要绑场景图/角色参考图，不决定这一镜走哪条通道；实际形态与来源看本轮 trace 的 reference_form。"
                   : referenceForm === "local"
-                    ? "纯 ComfyUI：每镜只有图片1（分镜图）当视频参考，不绑角色底图/场景图；身份与画面全靠锚点提示词。"
+                    ? "单图直出：每镜只有图片1（分镜图）当视频参考，不绑场景图/角色底图；身份与画面全靠锚点提示词。"
                     : shotSequence
-                      ? "ComfyUI+云端（分镜序列）：图片阶段每镜一次，场景图+角色状态图进入 img2img/reference；视频阶段图片1=本镜分镜图、图片2+=出场角色身份底图。物料失败时图片阶段如实回落文生图。"
-                      : "ComfyUI+云端（旧整楼首尾帧）：图片1/2=首尾帧、图片3+=出场角色对应状态底图；分镜图由场景图+服装底图图生图产出。"}
+                      ? "场景联动：场景图和角色状态图直接生成视频。图片1是房间布局，图片2起是角色和服装。多套服装横向拼接，按从左往右编号。场景图缺失时，该段视频等待参考图。"
+                      : "场景联动（旧整楼首尾帧）：图片1/2=首尾帧、图片3+=出场角色对应状态底图；分镜图由场景图+服装底图图生图产出。"}
               </p>
               {shotSequence && (
                 <p className="bind-hint" style={{ margin: "5px 0 0" }}>
-                  首尾帧已搁置：云端缺少图生图时，独立首尾帧场景难以保持一致；新分镜统一只生成一张分镜图。旧实现仅用于兼容老作品。
+                  单图直出可选开场或中段的一拍作为分镜图。场景联动按房间复用背景图。整楼首尾帧仅用于兼容老作品。
                 </p>
               )}
             </div>
@@ -1087,7 +1089,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
             </label>
             <p className="bind-hint" style={{ margin: "2px 0 0" }}>
               {shotChannelMode
-                ? "全局分镜的 cloud 图片阶段：场景图进入 base_image，角色状态图进入参考图槽；关闭该 ComfyUI 槽则走云端图生图。"
+                ? "场景联动用图生图模板制作角色状态参考图，成图直接交给视频。"
                 : "只在「全局模式 + 分镜序列」下作为通道开关；其余模式仍走对应 ComfyUI 模板。"}
             </p>
             {img2imgTemplateId && !img2imgReady && (
@@ -1149,7 +1151,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
             </label>
             <p className="bind-hint" style={{ margin: "2px 0 0" }}>
               {shotChannelMode
-                ? "全局分镜的 cloud 图片阶段：场景图在前、角色状态图在后，按参考图槽顺序注入；关闭该 ComfyUI 槽则走云端图生图。"
+                ? "参考生图模板用于兼容旧分镜请求。新场景联动在视频工作流中绑定参考图。"
                 : "只在「全局模式 + 分镜序列」下作为通道开关；其余模式仍走对应 ComfyUI 模板。"}
             </p>
             {referenceTemplateId && !referenceReady && (
@@ -1509,7 +1511,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
             )}
             {shotChannelMode && !slotOn("video") && (
               <p className="bind-hint" style={{ margin: "2px 0 0" }}>
-                云端视频图片1=本镜分镜图，图片2+=出场角色身份底图；每镜统一单图参考，不生成独立尾帧。
+                云端视频按当前形态收图。单图直出使用分镜图，场景联动使用房间图与角色状态图。
               </p>
             )}
           </label>
@@ -1541,7 +1543,7 @@ export function MediaInsertModal({ templates, cardName, cardNames = [], rosterNa
           </div>
           <p className="bind-hint" style={{ marginTop: -8, marginBottom: 12 }}>
             {firstlast && shotSequence
-              ? "分镜视频每镜生成：图片1=本镜分镜图，图片2+=出场角色身份底图；运镜保留正文窗口，但不再生成起始帧/结束帧。"
+              ? "单图直出用分镜图。场景联动用图片1绑定房间、图片2起绑定角色状态，需要支持多图参考的视频模型或模板。"
               : firstlast
                 ? "旧整楼首尾帧视频（仅兼容老作品）：图片1／2 是首尾帧，图片3、4、5… 是角色参考底图。新分镜请保持「分镜序列」开启。"
                 : "高潮点视频用该角色的底图作首帧，锁定角色一致性。"}

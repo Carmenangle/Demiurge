@@ -1,4 +1,30 @@
+from app.services import repo_meta
 from app.services.agent_request_context import from_payload
+
+
+def test_blank_request_key_uses_only_the_matching_saved_chat_card(monkeypatch):
+    monkeypatch.setattr(repo_meta, "load_user_state", lambda: {"settings": {
+        "activeChatModelId": "other",
+        "chatModels": [
+            {"id": "other", "baseUrl": "http://127.0.0.1:18002/v1", "modelName": "sol", "apiKey": "other-key"},
+            {"id": "selected", "baseUrl": "http://127.0.0.1:18001/v1/", "modelName": "sol", "apiKey": "saved-key"},
+        ],
+    }})
+    payload = {"base_url": "http://127.0.0.1:18001", "model": "sol", "api_key": ""}
+    assert from_payload(payload).chat.api_key == "saved-key"
+    assert from_payload({**payload, "api_key": "explicit"}).chat.api_key == "explicit"
+    assert not from_payload({**payload, "base_url": "http://127.0.0.1:18001/other"}).chat.api_key
+    assert not from_payload({**payload, "model": "another-model"}).chat.api_key
+    assert not from_payload({**payload, "chat_proxy_url": "http://localhost:18003"}).chat.api_key
+
+
+def test_blank_request_never_guesses_between_matching_cards(monkeypatch):
+    payload = {"base_url": "http://localhost:18001/v1", "model": "sol"}
+    matching = {"baseUrl": payload["base_url"], "modelName": payload["model"]}
+    monkeypatch.setattr(repo_meta, "load_user_state", lambda: {"settings": {"chatModels": [
+        {**matching, "apiKey": "one"}, {**matching, "apiKey": "two"},
+    ]}})
+    assert not from_payload(payload).chat.api_key
 
 
 def test_live_and_queued_payload_share_one_context_contract():
@@ -199,3 +225,28 @@ def test_legacy映射不得漏掉任何可从ctx读的字段():
     mapped = set(RunContext(thread_id="t", message="m")._legacy().keys())
     missing = sorted(fields - mapped - allowed_absent)
     assert missing == [], f"这些字段 ctx.get() 永远读不到：{missing}"
+
+
+def test_本地插件网关空卡在上下文构建时代取口令(monkeypatch):
+    """建卡时 apiKey 留空（自动同步按设计不存 key）→ 聊天上下文必须代取网关口令。"""
+    from app import plugin_runtime
+
+    monkeypatch.setattr(repo_meta, "load_user_state", lambda: {"settings": {"chatModels": [
+        {"id": "pool", "baseUrl": "http://127.0.0.1:18326/v1",
+         "modelName": "freepool/trae/deepseek-v4.1-flash", "apiKey": ""},
+    ]}})
+    monkeypatch.setattr(plugin_runtime, "plugin_providers", lambda: [
+        {"id": "freepool", "plugin_id": "freepool", "base_url": "http://127.0.0.1:18326/v1"},
+    ])
+    monkeypatch.setattr(plugin_runtime, "gateway_api_key_for", lambda _base: "GW-KEY")
+    payload = {
+        "base_url": "http://127.0.0.1:18326/v1",
+        "model": "freepool/trae/deepseek-v4.1-flash",
+        "api_key": "",
+    }
+    assert from_payload(payload).chat.api_key == "GW-KEY"
+    # 用户显式填的 key 永远优先
+    assert from_payload({**payload, "api_key": "user-key"}).chat.api_key == "user-key"
+    # 未声明的本地端点不代取
+    other = {**payload, "base_url": "http://127.0.0.1:18001/v1", "model": "sol"}
+    assert not from_payload(other).chat.api_key

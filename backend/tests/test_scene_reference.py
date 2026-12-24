@@ -128,6 +128,35 @@ def test_generate_scene_reference_skips_existing_image(monkeypatch, tmp_path):
     assert dest.read_bytes() == b"png-bytes"
 
 
+def test_new_room_uses_evidenced_model_prompt_and_revisit_skips_model(monkeypatch, tmp_path):
+    captured: dict = {}
+    _install_comfy(monkeypatch, values=captured)
+    window = "配电间右墙的木架上放着两只铜水盆。"
+    card = {**scene_card.extract_scene_card(window), "location_identity": "配电间"}
+    calls: list[str] = []
+
+    def generate_text(system: str, user: str) -> str:
+        calls.append(user)
+        return json.dumps({
+            "space_type": {"text": "switchgear room", "evidence": "配电间"},
+            "fixed_props": [{
+                "item": "two copper basins", "position": "on a wooden rack along the right wall",
+                "evidence": window[:-1],
+            }],
+        }, ensure_ascii=False)
+
+    args = {"template_id": "tpl-scene", "url": "http://127.0.0.1:8188",
+            "out_dir": tmp_path, "generate_text": generate_text}
+    first = scene_reference.generate_scene_reference(card, **args)
+    revisit = scene_reference.generate_scene_reference({**card, "window": "木架上的铜水盆被拿走。"}, **args)
+    assert first.status == "generated" and first.card["extractor"] == "llm"
+    assert "two copper basins on a wooden rack along the right wall" in captured["18.text"]
+    assert revisit.status == "skipped" and revisit.prompt == first.prompt
+    assert revisit.image_path == first.image_path and len(calls) == 1
+    assert first.layout and "two copper basins on a wooden rack along the right wall" in first.layout
+    assert revisit.layout == first.layout
+
+
 def test_generate_scene_reference_regenerates_when_prompt_changes(monkeypatch, tmp_path):
     """场景卡规则更新后，旧图不能只凭文件存在继续复用。"""
     dest = tmp_path / "scene-0.png"

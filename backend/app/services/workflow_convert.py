@@ -86,13 +86,14 @@ _DYNAMIC_SLOT_WIDGETS: dict[str, tuple[str, str]] = {
 }
 
 
-def ui_to_api(workflow: dict, comfy_url: str = "") -> dict:
+def ui_to_api(workflow: dict, comfy_url: str = "", *,
+              widget_targets: dict[str, list[tuple[str, str]]] | None = None) -> dict:
     """UI 格式 → API 格式。非 UI 格式（已是 API）原样返回。
 
     先做一次前端级展平（subgraph 内联 / Set-Get 线性化 / UI-only 剔除），
     因为 /prompt 只接受扁平图；不含这些结构的工作流走原路径、输出逐字节不变。
     """
-    workflow, widget_overlay = workflow_flatten.flatten(workflow)
+    workflow, widget_overlay = workflow_flatten.flatten(workflow, widget_targets=widget_targets)
     nodes = workflow.get("nodes")
     if not isinstance(nodes, list):
         return workflow  # 已是 API 格式或无法识别

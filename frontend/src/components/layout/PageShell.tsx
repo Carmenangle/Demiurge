@@ -10,6 +10,7 @@ import type { ReactNode, DragEvent as ReactDragEvent } from "react";
 //   拖拽文件只在 types 含 "Files" 时阻止默认；其它拖拽（节点/卡片排序等）放行。
 export function PageShell({
   title,
+  className,
   back,
   actions,
   toolbar,
@@ -19,6 +20,7 @@ export function PageShell({
   onDragLeave,
 }: {
   title: ReactNode;
+  className?: string;
   back?: () => void;
   actions?: ReactNode;
   toolbar?: ReactNode;
@@ -29,7 +31,7 @@ export function PageShell({
 }) {
   return (
     <div
-      className="page"
+      className={className ? `page ${className}` : "page"}
       onDrop={onDrop}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}

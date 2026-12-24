@@ -76,6 +76,8 @@ app/services/agent_agency.py
 app/services/agent_context.py
 app/services/agent_context_assembly.py
 app/services/agent_contracts.py
+app/services/agent_delegation.py
+app/services/agent_delegation_orchestrator.py
 app/services/agent_fabric.py
 app/services/agent_graph.py
 app/services/agent_graph_chat.py
@@ -139,6 +141,7 @@ app/services/edit_import_adapter.py
 app/services/edit_publication.py
 app/services/edit_session.py
 app/services/fabric_checkpoint.py
+app/services/fabric_delivery.py
 app/services/fabric_loop.py
 app/services/fabric_work.py
 app/services/flow_context.py
@@ -305,4 +308,9 @@ app/services/worldbook_coverage.py
 app/services/worldbook_edit.py
 app/services/worldbook_greenlight.py
 app/services/worldbook_store.py
+app/services/agent_prompt_locales.py
+app/services/agent_task_contracts.py
+app/services/narrative_world_state.py
+app/services/video_director_plan.py
+app/services/video_director_model.py
 app/state_store.py

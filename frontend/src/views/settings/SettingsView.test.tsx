@@ -184,7 +184,7 @@ describe("SettingsView · 保存时同步地址簿白名单（D 段）", () => {
 describe("SettingsView · 语言选择（2026-11-29）", () => {
   it("通用面板选语言：草稿即时预览（界面切日语），保存后写回 settings.uiLang", async () => {
     await mount({}, { initialSection: "misc" });
-    const langSelect = Array.from(container!.querySelectorAll("select"))[0] as HTMLSelectElement;
+    const langSelect = container!.querySelector<HTMLSelectElement>(".settings-content-body select")!;
     expect(langSelect.value).toBe("zh");
     setSelect(langSelect, "ja");
     // 未保存即生效（与主题预览同款体验）：MiscPanel 的静态文案切到日语
@@ -197,7 +197,7 @@ describe("SettingsView · 语言选择（2026-11-29）", () => {
 
   it("未保存离开设置页：预览恢复到已保存语言（zh），草稿不落盘", async () => {
     await mount({}, { initialSection: "misc" });
-    const langSelect = Array.from(container!.querySelectorAll("select"))[0] as HTMLSelectElement;
+    const langSelect = container!.querySelector<HTMLSelectElement>(".settings-content-body select")!;
     setSelect(langSelect, "ja");
     expect(container!.querySelector(".settings-section h4")?.textContent).toBe("言語");
     act(() => { root?.unmount(); });

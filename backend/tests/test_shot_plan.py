@@ -5,6 +5,229 @@ from app.services import scene_illustration, shot_plan, video_prompt
 TEXT = "她站在门口。\n\n她走到沙发前坐下。\n\n她把茶杯放在桌上。"
 
 
+def test_storyboard_viewpoint_only_follows_protagonist_sight_within_the_beat():
+    sentences = ["阿遥在楼下。", "林岚背后的抽屉缓缓打开。", "林岚抬眼看见窗边的灯亮了。", "门外的阿遥把信藏进袖口。"]
+    beats = [{"viewpoint": "pov", "source": source, "pov_source": sentences[2]} for source in sentences]
+    anchor = {"anchor": sentences[0], "clip_end": sentences[-1], "image_timing": "first", "video_beats": beats}
+    out = shot_plan.resolve_storyboard_viewpoint(anchor, "".join(sentences), narrator="林岚")
+    assert [beat["viewpoint"] for beat in out["video_beats"]] == ["observer", "observer", "pov", "observer"]
+    assert [bool(beat.get("cut")) for beat in out["video_beats"]] == [False, False, True, True]
+    assert [beat["viewpoint"] for beat in shot_plan.resolve_storyboard_viewpoint(
+        anchor, "".join(sentences), narrator="林岚", preference="third_person",
+    )["video_beats"]] == ["observer"] * 4
+
+
+def test_storyboard_viewpoint_does_not_borrow_gaze_from_dialogue_or_another_clip():
+    text = '阿遥说：“我看见窗边的灯亮了。”\n\n林岚抬眼看见杯子。'
+    for cue in ("我看见窗边的灯亮了", "林岚抬眼看见杯子"):
+        anchor = {"anchor": '阿遥说：“我看见窗边的灯亮了。”', "clip_end": '阿遥说：“我看见窗边的灯亮了。”',
+                  "image_timing": "first", "video_beats": [{"viewpoint": "pov", "source": cue, "pov_source": cue}]}
+        out = shot_plan.resolve_storyboard_viewpoint(anchor, text, narrator="林岚")
+        assert out["video_beats"][0]["viewpoint"] == "observer"
+
+
+def test_storyboard_viewpoint_does_not_show_information_the_protagonist_cannot_see():
+    text = "林岚看向窗外，却看不见阿遥藏在窗台下的信。"
+    out = shot_plan.resolve_storyboard_viewpoint({
+        "anchor": text, "clip_end": text, "image_timing": "first",
+        "video_beats": [{"source": text, "pov_source": text, "viewpoint": "pov"}],
+    }, text, narrator="林岚", preference="first_person")
+    assert out["video_beats"][0]["viewpoint"] == "observer"
+
+
+def test_storyboard_viewpoint_does_not_reuse_earlier_gaze_source_in_later_beat():
+    gaze = "林岚看见玻璃上的雨滴。"
+    hidden = "阿遥在她身后把信收起。"
+    out = shot_plan.resolve_storyboard_viewpoint({
+        "anchor": gaze, "clip_end": hidden, "image_timing": "first", "video_beats": [
+            {"source": gaze, "pov_source": gaze, "viewpoint": "pov"},
+            {"source": gaze, "pov_source": gaze, "viewpoint": "pov"},
+        ],
+    }, gaze + hidden, narrator="林岚")
+    assert [beat["viewpoint"] for beat in out["video_beats"]] == ["pov", "observer"]
+
+
+def test_storyboard_explicit_eye_view_survives_model_default_to_observer():
+    text = "在林岚的视野中，墙上的钟面渐渐清晰。"
+    out = shot_plan.resolve_storyboard_viewpoint({
+        "anchor": text, "clip_end": text, "image_timing": "first",
+        "video_beats": [{"source": text, "viewpoint": "observer", "camera_position": "走廊侧面"}],
+    }, text, narrator="林岚", preference="first_person")
+    assert out["video_beats"][0]["viewpoint"] == "pov"
+    assert out["video_beats"][0]["camera_position"] == ""
+
+
+def test_explicit_first_frame_stays_at_zero_when_endpoint_matches_later_beat():
+    start, end = "她站在门口。", "门板抵住铜盆，留下一指缝。"
+    anchor = {
+        "anchor": start, "image_timing": "first", "clip_end": end,
+        "video_beats": [
+            {"duration_s": 3, "description": "手开始拉门。"},
+            {"duration_s": 3, "description": start + end},
+        ],
+    }
+    item = shot_plan.build_shot_plan([anchor], start + end).items[0]
+    assert (item.image_time_s, item.image_timing) == (0, "start")
+    assert shot_plan.frame_scope_for_item(item)["beat_index"] == 0
+    assert shot_plan.image_beat(item)["description"] == "手开始拉门。"
+
+
+def test_explicit_reference_frame_can_land_on_middle_cut():
+    start, middle, end = "她拉开门。", "桌上摆着三封信。", "她拿起最上面的信。"
+    raw = {"anchor": start, "clip_end": end, "image_timing": "at", "image_source": middle,
+           "video_beats": [{"source": start, "duration_s": 2},
+                           {"source": middle, "duration_s": 4, "cut": True, "framing": "特写"},
+                           {"source": end, "duration_s": 3}]}
+    item = shot_plan.build_shot_plan([raw], start + middle + end).items[0]
+    assert (item.image_time_s, item.image_timing) == (2, "at")
+    assert shot_plan.frame_scope_for_item(item)["beat_index"] == 1
+    scene = {"image_facts": ["three letters on a table"], "narrative": start + middle + end}
+    assert shot_plan.apply_storyboard_reference_frame(scene, raw)
+    assert scene["narrative"] == "three letters on a table"
+    assert not scene.get("initial_frame")
+
+
+def test_invalid_middle_source_does_not_use_legacy_later_beat_heuristic():
+    start, middle, end = "她推开门。", "桌上摆着三封信。", "她拿起最上面的一封信。"
+    outside = "窗边还有一张纸条。"
+    beats = [{"source": start, "duration_s": 2}, {"source": middle, "duration_s": 3},
+             {"source": end, "duration_s": 2}, {"source": outside, "duration_s": 2}]
+    for invalid in ("", start, outside, "信"):
+        plan = shot_plan.build_shot_plan([{
+            "anchor": start, "clip_end": end, "image_timing": "at",
+            "image_source": invalid, "video_beats": beats,
+        }], start + middle + end + outside)
+        item = plan.items[0]
+        assert (item.image_timing, item.image_time_s) == ("start", 0)
+        assert shot_plan.frame_scope_for_item(item)["beat_index"] == 0
+        assert any("中段参考图出处无效" in message for message in plan.warnings)
+
+
+def test_clip_endpoint_clips_evidence_window_before_unshot_text():
+    opening, end, aside = "她站在门口。", "门板抵住铜盆。", "另一个人饮尽茶水。"
+    item = shot_plan.build_shot_plan([{
+        "anchor": opening, "image_timing": "first", "clip_end": end,
+    }], opening + end + aside).items[0]
+    assert item.scope_end_offset == len(opening + end)
+
+
+def test_first_frame_projection_excludes_later_action_and_shared_story_text():
+    scene = {
+        "narrative": "沙虫翻转，保罗站到背上。",
+        "protected_narrative": "保罗站在沙虫背上。",
+        "scene_anchor": "沙虫翻转，保罗站到背上。",
+        "draft_prompt": "Paul standing on the sandworm",
+        "action_sequence": [{"action": "Paul rolls over"}],
+        "image_facts": ["a copper hook in Paul's raised hand", "Paul atop the sandworm"],
+        "appearance": "dark desert clothing",
+    }
+    shot_plan.apply_storyboard_reference_frame(scene, {
+        "image_timing": "first", "result_facts": ["paul atop the sandworm."],
+    })
+    assert scene["narrative"] == scene["protected_narrative"] == "a copper hook in Paul's raised hand"
+    assert scene["image_facts"] == ["a copper hook in Paul's raised hand"]
+    assert scene["appearance"] == "dark desert clothing"
+    assert not {"scene_anchor", "draft_prompt", "action_sequence"} & scene.keys()
+
+
+def test_storyboard_opening_resets_inserted_contact_and_later_screen_content():
+    scene = {"image_facts": ["two hooks held by Paul", "hooks are embedded in the edge of a shell",
+                             "screen displaying a larger glyph"]}
+    anchor = {"image_timing": "first", "video_beats": [
+        {"source": "保罗把两把钩子扎进外壳前缘。", "video_action": "两把钩子扎进外壳前缘"},
+        {"source": "显示屏出现较大的字形。", "video_action": "显示屏上出现新字形"},
+    ]}
+    assert shot_plan.apply_storyboard_reference_frame(scene, anchor)
+    assert scene["image_facts"] == ["two hooks held by Paul", "hooks poised just outside the edge of a shell", "screen"]
+
+
+def test_storyboard_opening_keeps_screen_contents_established_in_the_first_beat():
+    scene = {"image_facts": ["screen displaying the original glyph"]}
+    anchor = {"image_timing": "first", "video_beats": [
+        {"source": "屏幕上原有的字形保持不变。"}, {"source": "屏幕随后显示新字形。"},
+    ]}
+    assert shot_plan.apply_storyboard_reference_frame(scene, anchor)
+    assert scene["image_facts"] == ["screen displaying the original glyph"]
+
+
+def test_storyboard_opening_keeps_door_and_obstruction_separate_until_contact():
+    scene = {"image_facts": ["door panel pressing against the basin rim", "a copper basin on the floor"]}
+    anchor = {"image_timing": "first", "result_facts": ["door panel pressed against basin rim"],
+              "video_beats": [{"source": "她把门合上，门板抵住铜盆。"}]}
+    assert shot_plan.apply_storyboard_reference_frame(scene, anchor)
+    assert scene["image_facts"] == ["door panel still separated from the basin rim", "a copper basin on the floor"]
+
+
+def test_storyboard_screen_comparison_makes_both_signals_visible_without_inventing_gestures():
+    beginning = "她打开终端。"
+    old = "显示屏上出现一个字形。"
+    new = "显示屏上出现更大的合成字形。"
+    end = "她仔细看，认出了其中与先前字形相似的笔画。"
+    item = shot_plan.build_shot_plan([{
+        "anchor": beginning, "clip_end": end, "image_timing": "first", "video_beats": [
+            {"source": beginning, "video_action": "她打开终端"},
+            {"source": old, "video_action": "显示屏出现第一个字形"},
+            {"source": new + end, "video_action": "她指着屏幕，低声说出了新字形的意思", "sound_cue": "低声分析"},
+        ],
+    }], beginning + old + new + end).items[0]
+    first_signal, comparison = item.video_beats[1:]
+    assert first_signal["framing"] == comparison["framing"] == "显示屏特写"
+    assert "先前字形" in comparison["video_action"] and "相似的笔画" in comparison["video_action"]
+    assert "指着" not in comparison["video_action"] and comparison["sound_cue"] == ""
+
+
+def test_storyboard_screen_comparison_restores_missing_display_cut_from_clip_text():
+    start = "加里咬了一口苹果。"
+    old = "七肢桶在显示屏上给出字形。"
+    action = "瓜缺了一口。"
+    new = "屏幕出现另一个较大的合成字形。"
+    end = "她认出了其中与先前字形相似的笔画。"
+    item = shot_plan.build_shot_plan([{
+        "anchor": start, "clip_end": end, "image_timing": "first", "video_beats": [
+            {"source": start, "video_action": "加里咬了一口苹果，七肢桶展示字形", "duration_s": 3},
+            {"source": action, "video_action": "瓜缺了一口", "duration_s": 3},
+            {"source": new, "video_action": "屏幕换为新字形", "duration_s": 3},
+            {"source": end, "video_action": "她认出字形", "duration_s": 3},
+        ],
+    }], start + old + action + new + end).items[0]
+    assert len(item.video_beats) == 4 and item.duration_s == 12
+    assert [beat["source"] for beat in item.video_beats[:3]] == [start, old, action]
+    assert item.video_beats[0]["video_action"] == start
+    assert item.video_beats[1]["framing"] == item.video_beats[-1]["framing"] == "显示屏特写"
+    assert "相似的笔画" in item.video_beats[-1]["video_action"]
+
+
+def test_storyboard_food_experiment_does_not_infer_a_room_or_doorway():
+    opening = "观察屏前，加里指着苹果咬了一口。"
+    for locale in ("厨房", "卧室门口"):
+        plan = shot_plan.build_shot_plan([{
+            "anchor": opening, "locale": locale, "image_timing": "first", "clip_end": opening,
+        }], opening)
+        assert plan.items[0].locale == ""
+
+
+def test_carry_does_not_treat_later_objects_or_sound_as_in_frame():
+    opening = {
+        "anchor": "她站在门口。", "subjects": ["林岚"], "sound_cue": "门外响起手机铃声",
+        "video_beats": [{"description": "后来才看见门后的梯子。"}],
+    }
+    assert shot_plan.carry_entities(opening) == {"林岚", "门"}
+    assert not shot_plan.can_carry(opening, {"anchor": "门板抵住铜盆。", "subjects": ["林岚"]})
+
+
+def test_distinct_video_actions_and_sound_survive_beat_deduplication():
+    beats = shot_plan.fit_video_beats([
+        {"video_action": "保罗把钩子扎进甲环。", "duration_s": 2},
+        {"video_action": "沙虫翻转。", "duration_s": 2, "sound_cue": "震沙声"},
+        {"video_action": "沙虫翻转。", "duration_s": 2, "sound_cue": "震沙声停止"},
+        {"video_action": "保罗在虫背上站直。", "duration_s": 2},
+    ])
+    assert [beat["video_action"] for beat in beats] == [
+        "保罗把钩子扎进甲环。", "沙虫翻转。", "沙虫翻转。", "保罗在虫背上站直。",
+    ]
+    assert [beat["sound_cue"] for beat in beats][1:3] == ["震沙声", "震沙声停止"]
+
+
 def _anchor(anchor: str, shot_type: str = "cut", desc: str = "", original: int | None = None):
     item = {"anchor": anchor, "shot_type": shot_type, "transition_desc": desc}
     if original is not None:

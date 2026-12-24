@@ -27,6 +27,7 @@
 import { describe, expect, it } from "vitest";
 // 用 ?raw 读源码：避免 node:fs 在当前 tsconfig 下没有类型声明（@types/node 未纳入）。
 import SRC from "./useChatSession.ts?raw";
+import VIEW from "../views/ChatView.tsx?raw";
 
 /** 取 runWorkflow 的函数体（从声明到下一个顶层 const）。 */
 function runWorkflowBody(): string {
@@ -64,6 +65,19 @@ describe("runWorkflow：写入的图必须被提交", () => {
   it("★ 提交入口用的是 currentCard.workflow.capturedGraph", () => {
     const body = runWorkflowBody();
     expect(body).toContain("submitGraph(wf.capturedGraph");
+  });
+
+  it("/s 固定执行地址到预检、提交和历史快照；剧情不消费创作栏地址", () => {
+    const body = runWorkflowBody();
+    expect(body).toContain('deps.workflowExecutionUrl ?? settings.comfyuiUrl');
+    expect(VIEW).toContain('canChooseExecution ? executionMachine.url : undefined');
+    expect(body).toContain("comfyStatus(executionUrl)");
+    expect(body).toContain("submitGraph(wf.capturedGraph, executionUrl)");
+    expect(body).toMatch(/workflowRegenerationSnapshot\(\s*wf\.capturedGraph, executionUrl/);
+    expect(body.indexOf("executionUrl = deps.workflowExecutionUrl")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("executionUrl = deps.workflowExecutionUrl")).toBeLessThan(body.indexOf("await applyWorkflowOps"));
+    expect(body).toContain("{ submitAfterApply: false, executionUrl }");
+    expect(body).toContain("if (executionUrl !== settings.comfyuiUrl)");
   });
 
   it("有注释说明为什么不能重读 ref（防止将来被「简化」回去）", () => {

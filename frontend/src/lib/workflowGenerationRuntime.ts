@@ -1,4 +1,6 @@
-import { clearComfyPending, getResult, registerComfyPending, type GenResult } from "../api/comfyui";
+import {
+  clearComfyPending, getResult, listComfyPending, registerComfyPending, type GenResult,
+} from "../api/comfyui";
 import type { RegenerationSnapshot } from "../types/chat";
 
 /** 停顿守卫默认窗口：任务一直未观察到节点运转（/queue 仍是 queue_pending）超过此时长就早停。
@@ -65,13 +67,11 @@ type RuntimeOptions = {
   storage?: Pick<Storage, "getItem" | "setItem">;
   now?: () => number;
   fetchResult?: typeof getResult;
+  fetchPending?: typeof listComfyPending;
   schedule?: (callback: () => void, delayMs: number) => unknown;
   /** 服务端在途登记（默认 POST /comfyui/pending；测试可注入 noop）。
    *  kind 供后台活动面板区分出图/出视频/出音频。 */
-  reportPending?: (
-    promptId: string, threadId: string, createdAt: number,
-    kind?: "image" | "video" | "audio",
-  ) => void;
+  reportPending?: (entry: PendingGeneration, threadId: string) => void;
   /** 服务端终态清除（默认 POST /comfyui/pending/finish；测试可注入 noop）。 */
   clearPending?: (promptId: string) => void;
 };
@@ -394,12 +394,10 @@ export class WorkflowGenerationRuntime {
   private readonly threadId: string;
   private readonly storageOverride?: Pick<Storage, "getItem" | "setItem">;
   private readonly now: () => number;
+  private readonly fetchPending?: typeof listComfyPending;
   private readonly fetchResult: typeof getResult;
   private readonly schedule: (callback: () => void, delayMs: number) => unknown;
-  private readonly reportPending: (
-    promptId: string, threadId: string, createdAt: number,
-    kind?: "image" | "video" | "audio",
-  ) => void;
+  private readonly reportPending: NonNullable<RuntimeOptions["reportPending"]>;
   private readonly clearPending: (promptId: string) => void;
   private readonly finalized = new Set<string>();
   private readonly cancelled = new Set<string>();
@@ -411,11 +409,17 @@ export class WorkflowGenerationRuntime {
     this.now = options.now || Date.now;
     this.fetchResult = options.fetchResult || getResult;
     this.schedule = options.schedule || ((callback, delayMs) => setTimeout(callback, delayMs));
-    // 服务端登记只是镜像：失败（后端未起/超时）不得影响生成链，故 fire-and-forget 吞错。
-    this.reportPending = options.reportPending ?? ((promptId, key, createdAt, kind) => {
+    // 服务端不可达时，本机仍继续守望并使用本机记录恢复。
+    this.reportPending = options.reportPending ?? ((entry, key) => {
       if (!SERVER_MIRROR_ENABLED) return;
-      void registerComfyPending(promptId, key, createdAt, kind).catch(() => {});
+      const recovery = key !== "home" && entry.comfyuiUrl ? {
+        comfyuiUrl: entry.comfyuiUrl, outputNodeIds: entry.outputNodeIds,
+        target: entry.target, baseSlotRef: entry.baseSlotRef, prompt: entry.prompt,
+        runId: entry.runId, regeneration: entry.regeneration,
+      } : undefined;
+      void registerComfyPending(entry.prompt_id, key, entry.createdAt, entry.mediaType, recovery).catch(() => {});
     });
+    this.fetchPending = options.fetchPending ?? (SERVER_MIRROR_ENABLED ? listComfyPending : undefined);
     this.clearPending = options.clearPending ?? ((promptId) => {
       if (!SERVER_MIRROR_ENABLED) return;
       void clearComfyPending(promptId).catch(() => {});
@@ -444,6 +448,30 @@ export class WorkflowGenerationRuntime {
     }
   }
 
+  async recoverList(): Promise<PendingGeneration[]> {
+    if (!this.fetchPending || this.threadId === "home") return this.list();
+    try {
+      const { items } = await this.fetchPending(this.threadId);
+      const local = this.list();
+      const tasks = new Map(local.map((item) => [item.prompt_id, item]));
+      for (const item of items) {
+        const shared = item.recovery;
+        if (!shared?.comfyuiUrl || item.thread_id !== this.threadId
+            || tasks.has(item.prompt_id) || this.cancelled.has(item.prompt_id)
+            || this.finalized.has(item.prompt_id)) continue;
+        tasks.set(item.prompt_id, {
+          ...shared, prompt_id: item.prompt_id, createdAt: item.created_at * 1000,
+          mediaType: item.kind, target: shared.target && { ...shared.target, background: true },
+        });
+      }
+      const merged = [...tasks.values()];
+      if (merged.length !== local.length) this.write(merged);
+      return merged;
+    } catch {
+      return this.list();
+    }
+  }
+
   track(input: WorkflowWatchInput): PendingGeneration {
     const next = registerPending(
       this.list(), input.promptId, this.now(), input.outputNodeIds,
@@ -452,8 +480,7 @@ export class WorkflowGenerationRuntime {
     );
     this.write(next);
     const entry = next.find((item) => item.prompt_id === input.promptId)!;
-    // 服务端镜像（跨浏览器可见；localStorage 仍是判重/恢复的主存）。
-    this.reportPending(entry.prompt_id, this.threadId, entry.createdAt, entry.mediaType);
+    this.reportPending(entry, this.threadId);
     return entry;
   }
 

@@ -2,7 +2,7 @@
 
 输入 `scene_card`，用文生图模板生成一张**无人物**的场景建立图，按 `scene_key`
 缓存到 `scene_refs/<scene_key>.png`。本模块只做「卡 → 提示词 → 提交 → 下载」，
-不参与分镜编排；分镜后续把这张图当 img2img 的 base_image。
+不参与分镜编排；场景联动把这张图作为视频空间参考。
 """
 from __future__ import annotations
 
@@ -11,14 +11,18 @@ import logging
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Callable
 
-from app.services import comfyui_client, scene_card, template_store, workflow_submission
+from app.file_lock import exclusive_path_lock
+from app.services import comfyui_client, scene_card, scene_card_llm, template_store, workflow_submission
 
 _LOG = logging.getLogger("uvicorn.error")
 _DEFAULT_NEGATIVE = (
     "NSFW, nude, low quality, blurry, text, watermark, people, characters, "
-    "close-up, cropped room, doorway framing, door in foreground"
+    "close-up, cropped room, doorway framing"
 )
 
 
@@ -31,6 +35,7 @@ class SceneReferenceResult:
     prompt_id: str = ""
     error: str = ""
     card: dict = field(default_factory=dict)
+    layout: list[str] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -41,20 +46,23 @@ def scene_reference_filename(scene_key: str) -> str:
     return f"{safe or 'scene'}.png"
 
 
-def _cached_prompt(dest: Path) -> str:
-    """读取同名 sidecar 里的提示词；旧图没有 sidecar 时返回空串（视为未知）。"""
+def _cached_metadata(dest: Path) -> dict:
+    """Read the prompt and spatial layout that were used to make the cached image."""
     sidecar = dest.with_suffix(".json")
     try:
         data = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
-    return str(data.get("prompt") or "") if isinstance(data, dict) else ""
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def _write_cache(dest: Path, *, scene_key: str, template_id: str, prompt: str) -> None:
+def _write_cache(dest: Path, *, scene_key: str, template_id: str, prompt: str,
+                 layout: list[str] | None = None, channel: str = "comfy") -> None:
     dest.with_suffix(".json").write_text(
         json.dumps(
-            {"scene_key": scene_key, "template_id": template_id, "prompt": prompt},
+            {"scene_key": scene_key, "template_id": template_id, "prompt": prompt,
+             "channel": channel,
+             **({"layout": layout} if layout is not None else {})},
             ensure_ascii=False, indent=2,
         ),
         encoding="utf-8",
@@ -112,24 +120,96 @@ def generate_scene_reference(
     force: bool = False, width: int = 1024, height: int = 576,
     negative: str = _DEFAULT_NEGATIVE, style_loras: list[dict] | None = None,
     style: str = "", timeout_s: int = 600, poll_s: int = 3,
+    generate_text: scene_card_llm.GenerateText | None = None,
+    renderer: Callable[[str], bytes] | None = None, channel: str = "comfy",
 ) -> SceneReferenceResult:
     """生成（或复用）一张空场景环境图。"""
     scene_key = str(card.get("scene_key") or "scene").strip()
+    if card.get("whole_residence_only"):
+        return SceneReferenceResult(
+            scene_key=scene_key, status="failed", error="只有住宅位置，缺少可独立取景的空间", card=card,
+        )
     prompt = scene_card.build_scene_prompt(card, style=style)
-    dest = Path(out_dir) / scene_reference_filename(scene_key)
-    # 场景卡规则/提示词变了要重出，不能只凭「文件存在」跳过（会留下旧构图）。
-    if dest.exists() and not force and _cached_prompt(dest) == prompt:
+    identity = str(card.get("location_identity") or "")
+    scope = str(card.get("reference_scope") or "")
+    if identity or scope:
+        # 场所名不入路径。无可确认的地点时，只在同一轮的同一场内复用。
+        kind = "location" if identity else "occurrence"
+        digest = sha256((identity or scope).encode("utf-8")).hexdigest()
+        dest = Path(out_dir) / f"{kind}-{digest}.png"
+        with exclusive_path_lock(dest.with_suffix(".lock"), timeout=max(30, timeout_s) + 120):
+            return _generate_scene_image(
+                card, scene_key, prompt, dest, template_id=template_id, url=url,
+                force=force, width=width, height=height, negative=negative,
+                style_loras=style_loras, timeout_s=timeout_s, poll_s=poll_s,
+                reuse_scoped=True, generate_text=generate_text, style=style,
+                renderer=renderer, channel=channel,
+            )
+    return _generate_scene_image(
+        card, scene_key, prompt, Path(out_dir) / scene_reference_filename(scene_key),
+        template_id=template_id, url=url, force=force, width=width, height=height,
+        negative=negative, style_loras=style_loras, timeout_s=timeout_s, poll_s=poll_s,
+        generate_text=generate_text, style=style, renderer=renderer, channel=channel,
+    )
+
+
+def _generate_scene_image(
+    card: dict, scene_key: str, prompt: str, dest: Path, *, template_id: str,
+    url: str, force: bool, width: int, height: int, negative: str,
+    style_loras: list[dict] | None, timeout_s: int, poll_s: int, reuse_scoped: bool = False,
+    generate_text: scene_card_llm.GenerateText | None = None, style: str = "",
+    renderer: Callable[[str], bytes] | None = None, channel: str = "comfy",
+) -> SceneReferenceResult:
+    metadata = _cached_metadata(dest) if not force and dest.is_file() else {}
+    cached_prompt = str(metadata.get("prompt") or "")
+    cached_channel = str(metadata.get("channel") or "comfy")
+    if cached_prompt and cached_channel == channel and (reuse_scoped or cached_prompt == prompt):
+        cached_layout = metadata.get("layout")
         return SceneReferenceResult(
             scene_key=scene_key, status="skipped", image_path=str(dest),
-            prompt=prompt, card=card,
+            prompt=cached_prompt, card=card,
+            layout=[item for item in cached_layout if isinstance(item, str)] if isinstance(cached_layout, list) else None,
         )
-    template = template_store.get_template(template_id)
-    if template is None:
-        return SceneReferenceResult(
-            scene_key=scene_key, status="failed", prompt=prompt,
-            error=f"模板不存在：{template_id}", card=card,
-        )
+    if renderer is None:
+        template = template_store.get_template(template_id)
+        if template is None:
+            return SceneReferenceResult(
+                scene_key=scene_key, status="failed", prompt=prompt,
+                error=f"模板不存在：{template_id}", card=card,
+            )
+    else:
+        template = {}
+    if generate_text is not None:
+        card = scene_card_llm.enrich_scene_card(card, generate_text=generate_text)
+        prompt = scene_card.build_scene_prompt(card, style=style)
     loras = list(style_loras or [])
+    prompt_id = ""
+    if renderer is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staged: Path | None = None
+        try:
+            payload = renderer(prompt)
+            if not payload:
+                raise OSError("场景图为空")
+            with NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.stem}-", delete=False) as file:
+                file.write(payload)
+                staged = Path(file.name)
+            staged.replace(dest)
+        except Exception as exc:  # noqa: BLE001 [EXC-保留] 单场景失败不能拖垮整组
+            return SceneReferenceResult(
+                scene_key=scene_key, status="failed", prompt=prompt,
+                error=f"云端场景图生成失败：{exc}"[:300], card=card,
+            )
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        layout = scene_card.spatial_layout(card)
+        _write_cache(dest, scene_key=scene_key, template_id=template_id, prompt=prompt,
+                     layout=layout, channel=channel)
+        return SceneReferenceResult(
+            scene_key=scene_key, status="generated", image_path=str(dest),
+            prompt=prompt, card=card, layout=layout,
+        )
     values = build_template_values(
         template, prompt=prompt, negative=negative,
         width=width, height=height, style_loras=loras,
@@ -158,21 +238,31 @@ def generate_scene_reference(
                 )
             image = images[0]
             dest.parent.mkdir(parents=True, exist_ok=True)
+            staged: Path | None = None
             try:
+                with NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.stem}-", delete=False) as file:
+                    staged = Path(file.name)
                 comfyui_client.fetch_view_to_file(
-                    url, str(image.get("filename") or ""), str(dest),
+                    url, str(image.get("filename") or ""), str(staged),
                     type=str(image.get("type") or "output"),
                     subfolder=str(image.get("subfolder") or ""),
                 )
+                if not staged.stat().st_size:
+                    raise OSError("场景图为空")
+                staged.replace(dest)
             except Exception as exc:  # noqa: BLE001 [EXC-保留] 下载失败照实返回
                 return SceneReferenceResult(
                     scene_key=scene_key, status="failed", prompt=prompt,
                     prompt_id=prompt_id, error=f"下载场景图失败：{exc}"[:300], card=card,
                 )
-            _write_cache(dest, scene_key=scene_key, template_id=template_id, prompt=prompt)
+            finally:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+            layout = scene_card.spatial_layout(card)
+            _write_cache(dest, scene_key=scene_key, template_id=template_id, prompt=prompt, layout=layout)
             return SceneReferenceResult(
                 scene_key=scene_key, status="generated", image_path=str(dest),
-                prompt=prompt, prompt_id=prompt_id, card=card,
+                prompt=prompt, prompt_id=prompt_id, card=card, layout=layout,
             )
         if status in ("failed", "not_found"):
             return SceneReferenceResult(

@@ -28,17 +28,17 @@
 import { useEffect, useRef } from "react";
 
 import {
-  listPluginProviders, probePluginProviderChannels, probePluginProviderModels,
+  getPluginGatewayKey, listPluginProviders, probePluginProviderChannels, probePluginProviderModels,
 } from "../api/plugins";
 import { syncPluginGateways, type PluginGateway } from "./pluginGatewaySync";
 import type { ChatModel } from "../stores/settings";
+import { MOBILE_PROFILE, remoteActiveOnce } from "./mobileProfile";
 
 /** 探测单个网关的模型；失败返回 null（表示"别动这张卡"）。 */
 async function probeGatewayModels(gateway: PluginGateway): Promise<string[] | null> {
   try {
     const result = await probePluginProviderModels(gateway.id, "");
-    if (!result.ok || !result.models?.length) return null;
-    return result.models;
+    return result.ok && Array.isArray(result.models) ? result.models : null;
   } catch {
     // 网关离线 / 超时 / 插件没实现 —— 都按"这次拿不到"处理。
     return null;
@@ -107,7 +107,21 @@ export async function computeSync(chatModels: ChatModel[]): Promise<{
     if (channels?.length) channelsByGateway[id] = channels;
   }
 
-  return syncPluginGateways({ chatModels, gateways, modelsByGateway, channelsByGateway });
+  const result = syncPluginGateways({ chatModels, gateways, modelsByGateway, channelsByGateway });
+  if (MOBILE_PROFILE && !(await remoteActiveOnce())) {
+    // Only autofill the handset gateway's own key, never copy the PC key while linked.
+    for (const gateway of gateways) {
+      if (gateway.id !== "freepool" || !modelsByGateway[gateway.id]) continue;
+      const card = result.chatModels.find((candidate) => candidate.baseUrl === gateway.base_url);
+      if (!card) continue;
+      const response = await getPluginGatewayKey(card.baseUrl).catch(() => null);
+      if (response?.key && card.apiKey !== response.key) {
+        card.apiKey = response.key;
+        result.updated += 1;
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -123,8 +137,6 @@ export function usePluginGatewaySync(
   chatModels: ChatModel[],
   update: (patch: { chatModels: ChatModel[] }) => void,
 ): void {
-  // 防重入：聚焦事件会连发（切窗口、点 tab），不该并发跑多次探测。
-  const running = useRef(false);
   // 用 ref 存最新值，避免把它放进依赖导致 effect 反复重建。
   const latestModels = useRef(chatModels);
   latestModels.current = chatModels;
@@ -133,27 +145,44 @@ export function usePluginGatewaySync(
 
   useEffect(() => {
     let alive = true;
+    let running = false;
+    let revision = 0;
 
     const run = () => {
-      if (running.current || !alive) return;
-      running.current = true;
-      void computeSync(latestModels.current)
+      if (running || !alive) return;
+      running = true;
+      const started = revision;
+      const models = latestModels.current;
+      void computeSync(models)
         .then((result) => {
-          if (!alive) return;
+          if (!alive || started !== revision) return;
+          if (models !== latestModels.current) {
+            revision++;
+            return;
+          }
           if (result.created || result.updated) {
             latestUpdate.current({ chatModels: result.chatModels });
           }
         })
         .catch(() => { /* 自动同步一律静默失败 */ })
-        .finally(() => { running.current = false; });
+        .finally(() => {
+          running = false;
+          if (started !== revision) run();
+        });
     };
 
     run();
-    const onFocus = () => run();
+    const onFocus = () => { revision++; run(); };
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === "visible") run();
+    }, 60_000);
     window.addEventListener("focus", onFocus);
+    window.addEventListener("demiurge:plugin-models-changed", onFocus);
     return () => {
       alive = false;
+      window.clearInterval(poll);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("demiurge:plugin-models-changed", onFocus);
     };
   }, []);
 }

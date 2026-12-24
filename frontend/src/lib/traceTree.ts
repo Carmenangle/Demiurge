@@ -106,6 +106,11 @@ export function buildTraceSummary(lines: (string | TraceLine)[]): TraceSummary {
       summary.calls.push({ op, label: opLabel(op), ...(detail ? { args: detail } : {}) });
       continue;
     }
+    // 旧快照把工具名放在 detail。只接收精确匹配的已登记工具名，避免把普通明细当工具名展示。
+    if (line === "调用工具" && detail && Object.prototype.hasOwnProperty.call(OP_LABELS, detail)) {
+      summary.calls.push({ op: detail, label: opLabel(detail) });
+      continue;
+    }
     const result = CALL_RESULT_RE.exec(line);
     if (result) {
       // 结果回填同 op 最近一次未完结的调用；找不到（截断/乱序）则按平铺行保留

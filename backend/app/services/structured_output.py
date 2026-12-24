@@ -130,6 +130,7 @@ def invoke(
     legacy: InvokeFn,
     native: InvokeFn | None = None,
     trace: TraceFn | None = None,
+    allow_fallback: Callable[[Exception], bool] | None = None,
 ) -> StructuredResult[T]:
     """统一结构化调用接缝。
 
@@ -147,6 +148,9 @@ def invoke(
             _trace(trace, schema=schema, strategy="native_json_schema", status="ok")
             return StructuredResult(value=value, strategy="native_json_schema")
         except Exception as exc:  # noqa: BLE001 - 能力协商失败必须回退
+            if allow_fallback is not None and not allow_fallback(exc):
+                _trace(trace, schema=schema, strategy="native_json_schema", status="error", error=str(exc))
+                raise
             native_error = str(exc)
 
     try:

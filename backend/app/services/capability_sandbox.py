@@ -263,31 +263,55 @@ def authorize(lease_id: str, operation: str, *, path: str = "", domain: str = ""
       越域读取路径授权的既有行为；调用方不传 action_hash 时也不会命中一次性条目。
     """
 
+    return authorize_paths(lease_id, operation, paths=[path], domain=domain, tool=tool,
+                           action_hash=action_hash, now=now)
+
+
+def authorize_paths(lease_id: str, operation: str, *, paths: list[str], domain: str = "",
+                    tool: str = "", action_hash: str = "",
+                    require_action_hash: bool = False, subject: str = "",
+                    now: Callable[[], float] = time.time) -> dict[str, Any]:
+    """一次提交前原子检查全部路径，全部满足才消费一次性授权。"""
+    if not paths:
+        raise PermissionError("授权路径不能为空")
+
     def _check(staged: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], bool]:
         lease = staged.get(str(lease_id or ""))
         if not lease:
             raise PermissionError("能力租约不存在、已撤销或已过期")
+        if subject and lease.get("subject") != subject:
+            raise PermissionError("租约不属于本次任务")
         if lease.get("revoked") or float(lease.get("expires_at") or 0) <= now():
             raise PermissionError("能力租约不存在、已撤销或已过期")
         if lease.get("mode") == ACCESS_FULL:
+            if require_action_hash:
+                raise PermissionError("本批次必须绑定一次性动作授权")
             return dict(lease), False
-        for capability in lease.get("capabilities") or []:
-            if capability.get("operation") not in {operation, "*"}:
-                continue
-            if capability.get("tool") and capability.get("tool") != tool:
-                continue
-            if capability.get("domain") and capability.get("domain") != domain.lower():
-                continue
-            if capability.get("path") and not path_allowed(path, capability["path"]):
-                continue
-            bound = str(capability.get("action_hash") or "")
-            if bound:
-                if bound != str(action_hash or "") or capability.get("consumed"):
+        consumed = []
+        for path in paths:
+            for capability in lease.get("capabilities") or []:
+                if capability.get("operation") not in {operation, "*"}:
                     continue
-                capability["consumed"] = True
-                return dict(lease), True
-            return dict(lease), False
-        raise PermissionError(f"租约未授权操作：{operation}")
+                if capability.get("tool") and capability.get("tool") != tool:
+                    continue
+                if capability.get("domain") and capability.get("domain") != domain.lower():
+                    continue
+                if capability.get("path") and not path_allowed(path, capability["path"]):
+                    continue
+                bound = str(capability.get("action_hash") or "")
+                if require_action_hash and (not bound or capability.get("operation") != operation
+                                            or capability.get("path") != path):
+                    continue
+                if bound:
+                    if bound != str(action_hash or "") or capability.get("consumed"):
+                        continue
+                    consumed.append(capability)
+                break
+            else:
+                raise PermissionError(f"租约未授权操作：{operation}")
+        for capability in consumed:
+            capability["consumed"] = True
+        return dict(lease), bool(consumed)
 
     return _commit(_check)
 

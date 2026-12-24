@@ -192,7 +192,7 @@ export function listNarrativeCi(outputDir: string, repoId: string, status = "", 
   if (status) q.set("status", status);
   if (code) q.set("code", code);
   return apiGet<{ items: NarrativeDiagnostic[]; arms?: NarrativeCiArmsReport | null }>(
-    `/narrative/ci?${q.toString()}`,
+    `/narrative/ci?${q.toString()}`, 15_000,
   );
 }
 

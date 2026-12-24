@@ -1164,11 +1164,12 @@ ANCHOR_INTENT_CONTRACT = (
     '{"duration_s": 3, "cut": false, "framing": "", "camera_position": "", "camera_motion": "", '
     '"subject_motion": "", "description": "", "video_action": "", "source": "", "sound_cue": "", '
     '"viewpoint": "pov|observer"}], '
+    '"image_facts": ["a visible detail in the reference frame"], '
     '"pose_facts": {"support": "knees|lying|standing|sitting", "facing": '
     '"away_from_viewer|toward_viewer|side_view", "hands": [{"owner": "subject|narrator", '
     '"relation": "behind_body|on_floor|in_front|at_side|holding", '
     '"target": "own_buttocks|own_stockings|own_thighs|partner|floor", '
-    '"action": "supporting|tearing|gripping|touching|reaching"}]}]}\n'
+    '"action": "supporting|tearing|gripping|touching|reaching"}]}}]}\n'
     "· **image_facts 必填（英文可见事实，图片内容段的事实主路径）**：每条锚点 3–8 条英文短语，"
     "只写**画面里看得到**的姿势/动作/衣物/道具/身体状态（如 `kneeling on all fours`、"
     "`milk squirting from the breast`、`the wedding gown bunched up around her waist`、"
@@ -1336,7 +1337,7 @@ STORYBOARD_JUDGE_OVERRIDE = (
     "分段，不得只留下半段；原文写「凑过去看」用推近/跟移，不要硬切到特写；\n"
     "· 环境/时间推进句（四周安静、天边起暗色）必须单独成 establish 镜或写进相邻帧 beats；\n"
     "· 性描写段落不得跳过，按接触/动作分段给关键帧或 beats；\n"
-    "· 图片1必须是本镜第 1 段的起始画面；只能给中段/尾帧时用 image_timing 声明 mid/end。\n"
+    "· 图片1选本镜信息最足的一拍；中段用 image_timing=at 和逐字 image_source 定位，保留之前的拍。\n"
 )
 
 
@@ -1345,11 +1346,8 @@ STORYBOARD_JUDGE_OVERRIDE = (
 STORYBOARD_GENERATION_PREAMBLE = (
     "【分镜编剧任务】\n"
     "你现在以本作品编剧/导演的身份工作，不是在挑一张「高潮图」。\n"
-    "把下面正文按自然段逐段转成可拍分镜：每个自然段至少落到一个关键帧，"
-    "或明确写进相邻关键帧的 video_beats；动作过程、对白口型、环境/时间变化、"
-    "性描写段落都不得跳过。每个关键帧只出一张图；近景/硬切写进该帧 video_beats。"
-    "⛔ 单个关键帧最多覆盖 4 个自然段、最多 4 拍；超过 4 段或 4 拍必须拆成多个关键帧，"
-    "不能把十几段塞进一镜。\n"
+    "先按空间和连续动作划分视频，逐段核对正文覆盖。动作、画内说话、环境变化和性描写都可进入 video_beats。"
+    "每支视频一张参考图，选最能交代关键信息的一拍，可以是中段切入的新构图；单支至多覆盖 4 个自然段和 4 拍。\n"
     "所有镜头描述用直白可视语言：拟人/比喻转成可见的光线、位置、动作"
     "（「晨光爬上树冠」→「晨光照在树冠上」），不要照抄文学化句子；"
     "每段 beats 只写本镜时间窗口内的画面，不得把其他段落的对话/动作塞进来；"
@@ -1359,10 +1357,163 @@ STORYBOARD_GENERATION_PREAMBLE = (
     "只输出严格 JSON（格式见最后的输出合同），不要写解释或正文续写。\n\n"
 )
 
+_STORYBOARD_VIEWPOINT_CONTRACT = (
+    '逐拍决定画面视角。默认 observer（第三人称旁观）。主角不在场、主角在画面中、或要揭示主角看不到的信息时，用 observer。'
+    '只有正文明确展开主角眼中可见的画面，且镜头确实从主角眼位看出去时，用 pov；pov_source 逐字摘自本拍 source，须含主角和其视线动作。'
+    '例如主角抬眼后，重点若是读清眼前的字，就从眼位拍字，不再把抬眼或主角本人写进该拍。'
+    '叙述用「我」、主角在场、情绪描写或只听见声音都不能单独证明 POV。回到旁观或转入主角眼睛时明确切镜。\n'
+)
+
+_STORYBOARD_PRESENTATION_CONTRACT = (
+    "【镜头呈现】先找本段使后续成立的事实（约定、触发、发现、结果），再决定观众何时看见或听见。"
+    "开头和结局都要落到实际拍，不能只在 paragraphs 写段号。每拍用 source 的逐字原文定位，"
+    "camera_position 写镜头相对地标的位置及朝向，camera_motion 才写固定、跟拍或推近。"
+    "video_action 写可见动作和结果，focus 写一个必须看清的对象及当前可见状态，普通动作可留空。\n"
+    "每拍的机位和重点写短语，动作优先一句短句，source 只摘足以定位的连续原文。\n"
+    "交代空间先同框给主体、通路和去向。连续动作优先保留触发与结果同框，"
+    "遮挡后才发生的发现留到越过遮挡，再切给被发现的对象。"
+    "文字、信号和状态差别需要辨认时给足景别和停留，前后保持共同参照。"
+    "陪人物发现可用明确眼位，其余旁观。普通段落不反复加特写、慢放或反应。\n"
+    "叙述诗、比喻、预兆和对白提及的往事或设想不直接成为正在发生的镜头。"
+    "把这些句子的段号归给相邻事件；描写现实环境的段落将可见陈设放进相邻拍。"
+    "对白拍当下的说话者或听者，交代会改变后续行动的意思，禁止把复述当作再演一次。\n"
+)
+
+SCENE_LINKED_CLIP_CONTRACT = (
+    '【场景联动】你为已有房间图和角色状态图安排视频。只输出 JSON，每支视频一个 anchor。\n'
+    '{"anchors":[{"anchor":"开场原文","clip_end":"结束原文","paragraphs":[0],"locale":"具体房间",'
+    '"shot_type":"cut","framing":"中景","transition_desc":"","subjects":["人物姓名"],'
+    '"image_timing":"scene","video_beats":[{"duration_s":3,"cut":false,"framing":"中景",'
+    '"camera_position":"地标附近，朝向目标","camera_motion":"固定机位","video_action":"","focus":"","source":"本拍原文","locale":"",'
+    '"sound_cue":"","viewpoint":"observer","pov_source":"",'
+    '"wardrobe":[{"actor":"人物姓名","outfit":"白色婚纱","evidence":"人物姓名穿着白色婚纱入场"}]}]}]}\n'
+    '按实际空间和连续时间划段。室内、门槛或遮挡内外分别使用各自的地点图。'
+    '先确定独立取景的最小空间，再切视频。大地点用「上级场所/当前空间」命名；同一洞窟的外侧、入口通道、深处石室也分开。'
+    '每支的 locale 写开场实际所处空间。若一支跨了空间，在切到新空间的那一拍写 locale，'
+    'source 必须逐字包含到达或显示该空间的证据。普通换机位沿用原空间，locale 可留空。返回原地复用原地点名。'
+    '同房间连续动作在同一支用最多四拍写完。paragraphs 列出覆盖的自然段号。'
+    'anchor、clip_end 与每拍 source 从本段原文逐字摘录，最后一拍覆盖 clip_end。'
+    'subjects 列出整支视频里可见的人物。每拍写清从房间哪个位置往哪里拍，景别和移动方式，'
+    '人物相对门、家具或道具的位置，以及人物或物体发生的具体可见动作。'
+    '在该拍的 video_action 写出原文明确给出的入画服装或换装状态。声源在画外时写入 sound_cue。'
+    'wardrobe 只记录本拍原文里人物实际穿着或换上的服装，无新增证据填空数组。actor 用 subjects 里的名字，'
+    'outfit 逐字取服装名称与可见款式，evidence 逐字摘本拍 source 内能证明是谁穿着或换上该服装的原句。'
+    '同拍多次换装按正文顺序列出。衣物在手上、桌上、对白中或尚未换上时不列；破损、潮湿等变化留在动作中。'
+    '开场与硬切后的画面各自写清，从一个固定机位跳到另一机位时写 cut=true。'
+    '遵循原文的动作因果，不另加动作。图片编号由提交端绑定。'
+    'image_timing 固定 scene，房间和角色图供整支视频参考。\n'
+    + _STORYBOARD_PRESENTATION_CONTRACT + _STORYBOARD_VIEWPOINT_CONTRACT
+)
+
+STORYBOARD_CLIP_CONTRACT = (
+    '只输出严格 JSON，按正文顺序。每支视频一个 anchor，格式如下：\n'
+    '{"anchors":[{"anchor":"她翻过信封。","clip_end":"背面的火漆已经裂开。","paragraphs":[0],"locale":"",'
+    '"shot_type":"cut","transition_desc":"","image_timing":"at","image_source":"背面的火漆已经裂开。",'
+    '"subjects":[],"framing":"特写","image_facts":["cracked wax seal on an envelope"],"result_facts":[],'
+    '"video_beats":[{"duration_s":2,"cut":false,"framing":"中近景","camera_position":"桌侧朝信封",'
+    '"camera_motion":"固定","video_action":"她翻过信封。","focus":"","source":"她翻过信封。","sound_cue":"","viewpoint":"observer"},'
+    '{"duration_s":2,"cut":true,"framing":"特写","camera_position":"桌边斜俯信封背面","camera_motion":"固定",'
+    '"video_action":"信封背面完整入画。","focus":"火漆上的裂缝","source":"背面的火漆已经裂开。",'
+    '"sound_cue":"","viewpoint":"observer"}]}]}\n'
+    '1. 先按实际所在房间和连续时间划段，再考虑单张参考图能交代哪些关键画面。'
+    '拿起物件、转身、拿着它走到门口是同一空间的连续动作，放同一支。进另一房间才另开一支。'
+    '同一连续动作里的换景别、主角视角和细节揭示优先写成段内新拍，允许直接选该拍作图。'
+    '同一支可跨自然段，每个被覆盖的段号都填写；至多 4 拍，普通动作顺拍。'
+    '只有重要信息在当前构图看不清时才切到新构图。\n'
+    '2. anchor 逐字摘本支开头，clip_end 逐字摘本支最后发生的事实，各取最短能定位的原句片段。'
+    '两支视频不能重演同一句；每个 video_beats.source 必填本拍对应的原句短摘。'
+    '先比较各拍，选能交代最多关键人物、道具和空间关系的一拍作参考图。'
+    '如果开头被遮挡、关键道具还未出现，或核心信息只有后续特写可辨认，优先选该后续拍。'
+    '开场画面已经交代关键内容，或各拍交代的信息相当时，用 first，image_source 留空。'
+    '关键构图在中段时用 at，image_source 从第二拍或更后面的 source 原样复制，不能填第一拍的开场句。'
+    '这张图只画该拍开始时的状态，此前的拍仍按顺序交给视频。'
+    'image_facts 只写参考图所选时刻的英文可见事实。早于参考图已经发生且仍可见的状态可以入画。'
+    '画面依赖的材质或构造单独写成短事实，交代部件可见表面及相邻位置。'
+    'result_facts 用英文列出该参考时刻以后才成立的可见状态，无可见变化时给空数组。'
+    '最后一拍的 source 要覆盖 clip_end，video_action 要拍到这个结果。\n'
+    '3. video_action 用原文语言，写可见动作及局部物理结果。画外脚步、说话写在 sound_cue，'
+    '遇到「脚步声远去」这种只写声音的开头，让门或已确定在场的人保持原位，声响在画外渐远。'
+    '之后出场的人与画外声音不能合并身份。'
+    '普通镜头用固定机位或动机明确的跟拍，不补人物入场、独立空镜、反应、下一步动作。'
+    '声源在画内且可见时，可写说话动作。缺乏正文证据的状态和声音留空。'
+    '中间拍保留原文的因果：触发物、接触位置及随后的运动，或先出现的信号和改变后的信号。'
+    '按原文给出 source，包含相关过程句；不能只给开头和结果。\n'
+    '4. locale 写本段所在的具体房间或地点，带上已知上级地点。'
+    '镜型一般用 cut，确需连续运镜可用 move_single 并补 transition_desc；只有确实需要介绍新空间时用 establish。'
+    'subjects、framing 与可选 pose_facts 以参考图所选的那一拍为准。subjects 只列画中人物的姓名或称呼，'
+    '道具只写进 image_facts。\n'
+    '5. ' + _STORYBOARD_PRESENTATION_CONTRACT + _STORYBOARD_VIEWPOINT_CONTRACT
+    + '【分镜模式覆盖】带引号的成句对白仍可使用，性描写段落不得跳过；覆盖当前片段里已经发生的事实。'
+)
+
+def storyboard_response_format(*, first_frame_only: bool = False, scene_linked: bool = False) -> dict:
+    """结构化输出通道用相同的字段；场景事实的出处仍由正文校验。"""
+    string = {"type": "string"}
+    beat_fields: dict[str, dict] = {key: string for key in (
+        "source", "video_action", "description", "sound_cue", "framing", "camera_position", "camera_motion",
+        "pov_source", "focus",
+    )}
+    beat_fields.update(duration_s={"type": "integer", "minimum": 1, "maximum": 8}, cut={"type": "boolean"})
+    beat_fields["viewpoint"] = {"type": "string", "enum": ["observer", "pov"]}
+    fields: dict[str, dict] = {key: string for key in ("anchor", "clip_end", "locale", "framing", "transition_desc", "image_source")}
+    fields.update(
+        image_timing={"type": "string", "enum": ["first"] if first_frame_only else ["first", "at"]},
+        shot_type={"type": "string", "enum": ["cut", "establish", "move_single"]},
+        subjects={"type": "array", "items": string},
+        paragraphs={"type": "array", "items": {"type": "integer", "minimum": 0}},
+        image_facts={"type": "array", "minItems": 1, "maxItems": 8,
+                     "items": {"type": "string", "pattern": "^[ -~]+$"}},
+        result_facts={"type": "array", "maxItems": 8,
+                      "items": {"type": "string", "pattern": "^[ -~]+$"}},
+        video_beats={"type": "array", "minItems": 1, "maxItems": 4, "items": {
+            "type": "object", "properties": beat_fields,
+            "required": [key for key in beat_fields if key not in ("description", "pov_source")],
+            "additionalProperties": False,
+        }},
+    )
+    if scene_linked:
+        fields["image_timing"]["enum"] = ["scene"]
+        for key in ("image_source", "image_facts", "result_facts"):
+            del fields[key]
+        beat_fields["wardrobe"] = {"type": "array", "items": {
+            "type": "object", "properties": dict.fromkeys(("actor", "outfit", "evidence"), string),
+            "required": ["actor", "outfit", "evidence"], "additionalProperties": False,
+        }}
+        fields["video_beats"]["items"]["required"].append("wardrobe")
+        beat_fields["locale"] = string
+    return {"type": "json_schema", "json_schema": {"name": "storyboard_clips", "schema": {
+        "type": "object", "required": ["anchors"], "additionalProperties": False,
+        "properties": {"anchors": {"type": "array", "items": {
+            "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False,
+        }}},
+    }}}
+
 
 REFERENCE_FORM_LOCAL = "local"
 REFERENCE_FORM_CLOUD = "cloud"
 REFERENCE_FORM_AUTO = "auto"
+
+
+def secondary_role_refs(
+    shot_characters: list[str] | tuple[str, ...], *, budget: int,
+) -> tuple[list[str], list[str]]:
+    """出场角色 → `(走参考位的, 降级为文本的)`（W3 · 2026-12-04）。
+
+    为什么要这条：多图参考模型会**平均所有人脸**。三个以上角色都占参考位时，主角的脸会被
+    其余人拉平；而次要角色常只在背景/边缘，本来就该由文字交代。
+
+    判据刻意极简、可审计：
+    - `budget <= 0` ⇒ **不降级**（旧行为；调用方不知道槽位数时不许瞎砍）；
+    - 顺序＝`shot_characters` 的原序（`shot_plan.shot_cast_names` 给的是出场与重要度顺序），
+      取前 `budget` 名走参考位，其余降级；
+    - 名额不足 1 时退化为「不降级」，宁可不省也不把唯一的主角砍掉。
+    ⛔ 本函数不判谁重要、不重排——排序属主仍是 `shot_cast_names`。
+    """
+    names = [str(name).strip() for name in (shot_characters or ()) if str(name).strip()]
+    limit = int(budget or 0)
+    if limit <= 0 or limit >= len(names) or not names:
+        return names, []
+    return names[:limit], names[limit:]
 
 
 def reference_form(override: str = "", disabled_slots: list[str] | None = None) -> str:
@@ -1370,8 +1521,8 @@ def reference_form(override: str = "", disabled_slots: list[str] | None = None) 
 
     · `local`（纯 ComfyUI）：每镜只有**一张图**（分镜图）当视频参考；身份与画面全靠
       **锚点信息量**（`image_facts` 必填、锚点要写到道具/服装一级）；⛔ 不绑角色底图、不挂场景。
-    · `cloud`（ComfyUI + 云端 key）：分镜图由 gpt-image/anima 图生图产出（吃场景图 + 角色状态图），
-      视频参考恒为「图片1=本镜分镜图、图片2+=出场角色身份底图」。场景图与状态图不进入视频阶段。
+    · `cloud`（场景联动）：图片1是房间图，图片2起是角色状态图，直接提交视频。
+      视频通道单独取工作流槽位或云端 API。
 
     `override`：用户在多元数据插入的「全局模式 → 参考形态」里显式选的 `local`/`cloud`，**最高优先**。
     auto ⇒ 按**槽级通道**判：有可达槽被显式关闭（＝该槽走云端模型）才是 cloud，全开＝纯 ComfyUI。
@@ -1490,7 +1641,8 @@ ANCHOR_LANG_CLAUSES: dict[str, str] = {
 }
 
 
-def anchor_intent_system(rubric: str, *, storyboard: bool = False, lang: str = "zh"):
+def anchor_intent_system(rubric: str, *, storyboard: bool = False, lang: str = "zh",
+                         scene_linked: bool = False, include_rubric: bool = True):
     """拼一次判据调用的 system：用户判据 + 只读输出合同（顺序不可颠倒）。
 
     `storyboard=True`（shots 模式）时追加**程序侧覆盖条款**，盖掉单图判据里
@@ -1500,12 +1652,12 @@ def anchor_intent_system(rubric: str, *, storyboard: bool = False, lang: str = "
     judgment = (rubric or "").strip()
     if not judgment:
         return ""
-    contract = ANCHOR_INTENT_CONTRACT
-    if storyboard:
-        contract = contract + STORYBOARD_JUDGE_OVERRIDE
+    contract = (SCENE_LINKED_CLIP_CONTRACT if scene_linked else STORYBOARD_CLIP_CONTRACT) if storyboard else ANCHOR_INTENT_CONTRACT
     clause = ANCHOR_LANG_CLAUSES.get(lang) if lang != "zh" else None
     if clause:
         contract = contract + "\n" + clause
+    if storyboard and (scene_linked or not include_rubric):
+        return contract
     return judgment + "\n\n【输出格式（不可更改）】\n" + contract
 
 
@@ -1542,7 +1694,366 @@ def normalize_shot_type(value: object) -> str:
 def _normalize_image_timing(value: object) -> str:
     """图片相对本镜的时间位置：start/mid/end；缺失/非法 ⇒ start（零回归）。"""
     text = str(value or "").strip().lower()
-    return text if text in ("start", "mid", "end") else "start"
+    return text if text in ("first", "start", "mid", "end", "at", "scene") else "start"
+
+
+def storyboard_reference_plan(item: dict) -> bool:
+    return item.get("image_timing") in ("first", "at", "scene")
+
+
+def storyboard_reference_index(beats: list[dict], source: str, *, window: str | None = None) -> int | None:
+    if not source:
+        return None
+    matches = [index for index, beat in enumerate(beats) if any(source in part for part in beat_sources(beat))]
+    if len(matches) != 1 or matches[0] == 0:
+        return None
+    index = matches[0]
+    if window is not None and not all(part in window for part in beat_sources(beats[index])):
+        return None
+    return index
+
+
+def _storyboard_state_words(fact: str) -> tuple[str, ...]:
+    words = re.findall(r"[a-z0-9]+", fact.casefold())
+    return tuple(re.sub(r"(?:ing|ed)$", "", word) if len(word) > 5 else word for word in words
+                 if word not in {"a", "an", "the", "is", "are", "being", "already", "remains", "remain"})
+
+
+def storyboard_opening_facts(opening: object, later: object) -> tuple[list[str], list[str]]:
+    """返回无冲突的首帧事实与判据重复写进末态的事实。"""
+    later_keys = {_storyboard_state_words(fact) for fact in _normalize_image_facts(later)}
+    clean: list[str] = []
+    conflicts: list[str] = []
+    for fact in _normalize_image_facts(opening):
+        state = _storyboard_state_words(fact)
+        (conflicts if state and state in later_keys else clean).append(fact)
+    return clean, conflicts
+
+
+_STORYBOARD_HANDOFF_BEAT_FIELDS = ("source", "video_action", "framing", "camera_position", "sound_cue")
+STORYBOARD_HANDOFF_SYSTEM = (
+    "你负责给已规划好的视频段交付首帧和终拍。每个输入 index 都必须返回。text 是唯一剧情依据。"
+    "draft_image_facts 是待修的旧稿，其中可能已经发生了视频动作。按原文重建，不能直接照抄。"
+    "动作保持原文顺序，不新增剧情，不改段数、时长、位置和人称。\n"
+    "重新从 text 写第 0 秒画面。先用 first_result_facts 列出第一拍拍完才成立的英文画面结果，"
+    "再写动作尚未发生的画面。第一拍要发生的第一个动作，此时尚未发生。"
+    "同一个物件仍然可以在画面里，但位置、接触与形态要取变化之前。"
+    "用英文 image_facts 写完整的首帧替换列表，保留其他仍成立的道具与空间关系。\n"
+    "逐拍核对关键因果，至少交付最后一拍的完整执行稿。只有末拍允许补写漏掉的结果；"
+    "其余拍保留原动作，只调整能看清动作的取景。观众必须能看见证据："
+    "同一接触应看得见施力物与接触部位；出现前后不同信号时，先交代旧、再交代新，并让两者可比；"
+    "角色认出两个图形的关系时，让观众看得见共同的具体形状，而不是只写角色认出了变化。"
+    "只有现有构图看不清关键证据才调整取景。普通动作顺拍，局部效果止于本次动作，不补未来剧情。"
+    "如尾部被漏写，放入本支最后一拍。每条修订的 source 必须逐字摘自本段 text，"
+    "覆盖它实际拍到的关键句。音响只出现原文支持的内容。\n"
+    '只输出 JSON：{"clips":[{"index":0,"first_result_facts":[],"image_facts":[],'
+    '"beats":[{"index":0,"source":"","video_action":"","framing":"","camera_position":"","sound_cue":""}]}]}。'
+    "每个 image_facts 至少给一项最终可画状态，不返回空列表。每个 beats 至少给最后一拍。"
+    "index 对应输入里的编号。可以把合格的部分完整保留。"
+)
+
+
+def storyboard_handoff_format() -> dict:
+    string = {"type": "string"}
+    index = {"type": "integer", "minimum": 0}
+    beat_fields = {"index": index, **dict.fromkeys(_STORYBOARD_HANDOFF_BEAT_FIELDS, string)}
+    clip_fields = {
+        "index": index,
+        "first_result_facts": {"type": "array", "maxItems": 8, "items": string},
+        "image_facts": {"type": "array", "minItems": 1, "maxItems": 8,
+                         "items": {"type": "string", "pattern": "^[ -~]+$"}},
+        "beats": {"type": "array", "minItems": 1, "maxItems": 4, "items": {
+            "type": "object", "properties": beat_fields, "required": list(beat_fields), "additionalProperties": False,
+        }},
+    }
+    return {"type": "json_schema", "json_schema": {"name": "storyboard_handoff_review", "schema": {
+        "type": "object", "required": ["clips"], "additionalProperties": False,
+        "properties": {"clips": {"type": "array", "items": {
+            "type": "object", "properties": clip_fields, "required": list(clip_fields), "additionalProperties": False,
+        }}},
+    }}}
+
+
+def storyboard_handoff_inputs(text: str, items: list[dict]) -> list[dict]:
+    """取最终编排的短片段窗口，不向审阅器提供其他轮或电影参照。"""
+    text = image_prompt_extract.visible_narrative_text(text)
+    starts = [text.find(str(item.get("anchor") or "\0")) for item in items]
+    clips: list[dict] = []
+    remaining_chars = 12_000
+    for index, item in enumerate(items):
+        if item.get("image_timing") != "first" or "result_facts" not in item or not item.get("video_beats"):
+            continue
+        start = starts[index]
+        next_start = starts[index + 1] if index + 1 < len(items) else len(text)
+        if start < 0 or next_start <= start:
+            continue
+        window = text[start:next_start].strip()
+        if len(window) > 1200:
+            continue
+        clip = {
+            "index": index, "text": window,
+            "clip_end": item.get("clip_end", ""),
+            "draft_image_facts": item.get("image_facts", []), "draft_result_facts": item["result_facts"],
+            "beats": [{
+                "index": beat_index, "viewpoint": beat.get("viewpoint", ""),
+                **{key: beat.get(key, "") for key in _STORYBOARD_HANDOFF_BEAT_FIELDS},
+            } for beat_index, beat in enumerate(item["video_beats"])],
+        }
+        size = len(json.dumps(clip, ensure_ascii=False))
+        if size <= remaining_chars:
+            clips.append(clip)
+            remaining_chars -= size
+    return clips
+
+
+def apply_storyboard_handoff_review(raw: str, items: list[dict], inputs: list[dict]) -> tuple[list[dict], int]:
+    """只合并窗口内有逐字出处的节拍修改，保持原视频段和时长。"""
+    try:
+        payload = json.loads(_anchor_intent_json_block(raw))
+    except (TypeError, ValueError):
+        return items, 0
+    patches = payload.get("clips") if isinstance(payload, dict) else None
+    if not isinstance(patches, list):
+        return items, 0
+    windows = {clip["index"]: clip["text"] for clip in inputs}
+    revised = list(items)
+    changed: set[int] = set()
+    for patch in patches:
+        index = patch.get("index") if isinstance(patch, dict) else None
+        if type(index) is not int or index not in windows or index in changed:
+            continue
+        assert isinstance(index, int)
+        item = items[index]
+        updated = dict(item)
+        first_results = _normalize_image_facts(patch.get("first_result_facts"))
+        later = list(dict.fromkeys([*first_results, *(item.get("result_facts") or [])]))
+        facts, _ = storyboard_opening_facts(patch.get("image_facts"), later)
+        opening_words = _storyboard_handoff_visual_words(item.get("image_facts"))
+        if facts and (not opening_words or opening_words & _storyboard_handoff_visual_words(facts)):
+            updated["image_facts"] = facts
+            if first_results:
+                updated["result_facts"] = later[:8]
+        beat_patches = patch.get("beats")
+        if isinstance(beat_patches, list):
+            beats = list(item["video_beats"])
+            window = windows[index]
+            closing = str(item.get("clip_end") or "")
+            old_end = window.find(closing) + len(closing) if closing and closing in window else 0
+            new_closing = closing
+            for correction in beat_patches:
+                beat_index = correction.get("index") if isinstance(correction, dict) else None
+                if type(beat_index) is not int or not 0 <= beat_index < len(beats):
+                    continue
+                source = _anchor_text(correction.get("source"))
+                action = _anchor_text(correction.get("video_action"), 400)
+                if not source or source not in window or not action:
+                    continue
+                pov = str(beats[beat_index].get("pov_source") or "")
+                if pov and pov not in source:
+                    continue
+                beat = dict(beats[beat_index])
+                if beat_index == len(beats) - 1:
+                    end = window.find(source) + len(source)
+                    if end < old_end:
+                        continue
+                    beat.update(source=source, video_action=action)
+                    beat.pop("sources", None)
+                    if end > old_end:
+                        new_closing = source[-160:]
+                for key in ("framing", "camera_position", "sound_cue"):
+                    if key in correction:
+                        beat[key] = _anchor_text(correction[key], 100)
+                beats[beat_index] = beat
+            offsets = [window.find(source) for beat in beats for source in beat_sources(beat)]
+            located = [offset for offset in offsets if offset >= 0]
+            if located == sorted(located):
+                updated["video_beats"] = beats
+                updated["clip_end"] = new_closing
+        if updated != item:
+            revised[index] = updated
+            changed.add(index)
+    return revised, len(changed)
+
+
+def _storyboard_handoff_visual_words(facts: object) -> set[str]:
+    """挡掉与原画面完全无词汇交集的替换；语义正确仍由审阅模型判断。"""
+    return set(re.findall(r"[a-z]{3,}", " ".join(_normalize_image_facts(facts)).lower())) - {
+        "the", "and", "with", "from", "near", "visible", "behind", "outside", "inside", "into", "front", "one",
+        "two", "small", "large", "frame", "image", "side", "this", "that", "just", "still", "held", "holding",
+    }
+
+
+_STORYBOARD_CAUSE_CLAUSE_RE = re.compile(
+    r"(?:因为|由于|为了|以便|以免|以避开|避开|因此|所以|从而|导致|使得)[^，,。！？!?；;\n]+"
+)
+
+
+def storyboard_clip_issues(text: str, items: list[dict]) -> list[str]:
+    """给分镜判据一次有约束的返工依据。旧锚点与未启用首帧合同的记录照常编排。"""
+    if not any(storyboard_reference_plan(item) or item.get("clip_end") for item in items):
+        return []
+    issues: list[str] = []
+    text = image_prompt_extract.visible_narrative_text(text)
+    previous_end = 0
+    presentation = any("focus" in beat for item in items for beat in item.get("video_beats") or [])
+    for index, item in enumerate(items, 1):
+        label = f"第 {index} 段"
+        opening = str(item.get("anchor") or "")
+        closing = str(item.get("clip_end") or "")
+        start = text.find(opening, previous_end) if opening else -1
+        if start < 0 and opening:
+            start = text.find(opening)
+        end = text.find(closing, max(0, start)) if closing else -1
+        if start < 0 or end < 0:
+            issues.append(f"{label}起点或终点无法逐字定位")
+        elif start < previous_end:
+            issues.append(f"{label}与上一段重复取材")
+        elif presentation and (gap := text[previous_end:start].strip(" 。！？，；、：.!?,;\n\t」”")):
+            issues.append(f"{label}之前还有原文未编入视频段：{gap[:75]}")
+        if end >= 0:
+            previous_end = max(previous_end, end + len(closing))
+        scene_linked = item.get("image_timing") == "scene"
+        if not scene_linked and (not storyboard_reference_plan(item) or not item.get("image_facts")):
+            issues.append(f"{label}缺明确参考图落点或英文画面事实")
+        if "result_facts" in item:
+            _, conflicts = storyboard_opening_facts(item.get("image_facts"), item.get("result_facts"))
+            if conflicts:
+                issues.append(f"{label}参考图混入后续结果：{'、'.join(conflicts)}")
+        beats = item.get("video_beats") or []
+        if item.get("image_timing") == "at" and storyboard_reference_index(
+            beats, str(item.get("image_source") or ""),
+            window=text[start:end + len(closing)] if start >= 0 and end >= 0 else "",
+        ) is None:
+            issues.append(f"{label}中段参考图出处无效。若选后续画面，复制第二拍或更后面的一个 source；"
+                          "若画开场则用 first 并清空 image_source")
+        if not beats:
+            issues.append(f"{label}无视频节拍")
+        elif end >= 0 and not any(closing in source for source in beat_sources(beats[-1])):
+            issues.append(f"{label}末拍的出处没有包含本段结果")
+        if presentation and start >= 0 and end >= 0:
+            window = text[start:end + len(closing)]
+            cursor = 0
+            for beat_index, beat in enumerate(beats, 1):
+                beat_label = f"{label}第 {beat_index} 拍"
+                sources = beat_sources(beat)
+                if not sources or any(source not in window for source in sources):
+                    issues.append(f"{beat_label}缺本段逐字出处")
+                elif (offset := window.find(sources[0], cursor)) < 0:
+                    issues.append(f"{beat_label}的出处早于上一拍或被重复使用")
+                else:
+                    cursor = offset + len(sources[0])
+                if str(beat.get("camera_position") or "").strip() in ("", "固定机位", "固定", "观察者视角"):
+                    issues.append(f"{beat_label}缺相对于环境的机位和朝向")
+                if not (beat.get("video_action") or beat.get("focus") or beat.get("sound_cue")):
+                    issues.append(f"{beat_label}缺可见动作、可辨细节或声音")
+        if start >= 0 and end >= 0 and (scene_linked or "result_facts" in item) and not presentation:
+            window = text[start:end + len(closing)]
+            sourced_ranges = [(offset, offset + len(source))
+                              for beat in beats for source in beat_sources(beat)
+                              if (offset := window.find(source)) >= 0]
+            for sentence in re.finditer(r"[^。！？!?；;\n]+[。！？!?；;]?", window):
+                if not sentence[0].strip() or any(
+                    left < sentence.end() and right > sentence.start() for left, right in sourced_ranges
+                ):
+                    continue
+                issues.append(f"{label}有原文过程未落实到任何拍：{sentence[0].strip()[:100]}")
+            for cause in _STORYBOARD_CAUSE_CLAUSE_RE.finditer(window):
+                if not any(left <= cause.start() and right >= cause.end() for left, right in sourced_ranges):
+                    issues.append(f"{label}有原文因果未落实到任何拍：{cause[0][:100]}")
+    if any("result_facts" in item or item.get("image_timing") == "scene" for item in items) and text[previous_end:].strip(" 。！？，；、：.!?,;\n\t」”"):
+        issues.append(f"末段尚未覆盖本轮原文收束：{text[previous_end:].strip()[:100]}")
+    return issues
+
+
+def storyboard_uncovered_ranges(text: str, items: list[dict]) -> list[tuple[int, int]]:
+    """Locate unplanned prose by actual clip bounds, independent of paragraph numbers."""
+    covered = []
+    for item in items:
+        opening, closing = str(item.get("anchor") or ""), str(item.get("clip_end") or "")
+        start = text.find(opening) if opening else -1
+        end = text.find(closing, start) if start >= 0 and closing else -1
+        if end >= 0:
+            covered.append((start, end + len(closing)))
+    gaps = []
+    cursor = 0
+    for start, end in sorted(covered):
+        if start > cursor:
+            gaps.append((cursor, start))
+        cursor = max(cursor, end)
+    gaps.append((cursor, len(text)))
+    return [(start, end) for start, end in gaps if text[start:end].strip(" 。！？，；、：.!?,;\n\t」”")]
+
+
+def storyboard_uncovered_text(text: str, items: list[dict]) -> list[str]:
+    return [text[start:end].strip() for start, end in storyboard_uncovered_ranges(text, items)]
+
+
+def storyboard_gap_clips(gap: str, items: list[dict]) -> list[dict]:
+    """Keep only repairs with real endpoints and ordered, executable beats inside the gap."""
+    kept = []
+    cursor = 0
+    for item in items:
+        opening, closing = str(item.get("anchor") or ""), str(item.get("clip_end") or "")
+        start = gap.find(opening, cursor) if opening else -1
+        end = gap.find(closing, start) if start >= 0 and closing else -1
+        if end < 0:
+            continue
+        end += len(closing)
+        beats = item.get("video_beats") or []
+        if not beats or not any(closing in source for source in beat_sources(beats[-1])):
+            continue
+        window = gap[start:end]
+        previous = 0
+        for beat in beats:
+            sources = beat_sources(beat)
+            if (not sources or not (beat.get("video_action") or beat.get("focus") or beat.get("sound_cue"))
+                    or (offset := window.find(sources[0], previous)) < 0
+                    or any(source not in window for source in sources)):
+                break
+            previous = offset + len(sources[0])
+        else:
+            kept.append(item)
+            cursor = end
+    return kept
+
+
+def ordered_presentation_clips(text: str, items: list[dict]) -> list[dict]:
+    """Deduplicate identical starts and keep separate clip bounds in the same paragraph."""
+    by_start: dict[int, tuple[dict, tuple[int, bool]]] = {}
+    for item in items:
+        opening, closing = str(item.get("anchor") or ""), str(item.get("clip_end") or "")
+        start = text.find(opening) if opening else -1
+        end = text.find(closing, start) if start >= 0 and closing else -1
+        if end < 0:
+            continue
+        grade = (len(storyboard_gap_clips(text[start:end + len(closing)], [item])),
+                 bool(item.get("image_facts")))
+        if start not in by_start or grade > by_start[start][1]:
+            by_start[start] = (item, grade)
+    return [by_start[start][0] for start in sorted(by_start)]
+
+
+def complete_storyboard_prefix(raw: str) -> str:
+    """Recover full anchors from the beginning of a truncated structured reply."""
+    prefix = re.search(r'"anchors"\s*:\s*\[', raw)
+    if not prefix:
+        return ""
+    decoder = json.JSONDecoder()
+    items = []
+    remainder = raw[prefix.end():].lstrip()
+    while remainder and not remainder.startswith("]"):
+        try:
+            item, end = decoder.raw_decode(remainder)
+        except ValueError:
+            break
+        if not isinstance(item, dict):
+            break
+        items.append(item)
+        remainder = remainder[end:].lstrip()
+        if not remainder.startswith(","):
+            break
+        remainder = remainder[1:].lstrip()
+    return json.dumps({"anchors": items}, ensure_ascii=False) if items else ""
 
 
 def _beat_duration(value: object) -> int:
@@ -1586,6 +2097,19 @@ def beat_sources(beat: dict) -> list[str]:
     return list(dict.fromkeys(str(value) for value in raw if value is not None and str(value)))
 
 
+def beat_wardrobe(beat: dict) -> list[dict[str, str]]:
+    raw = beat.get("wardrobe")
+    if not isinstance(raw, list):
+        return []
+    entries = []
+    for item in raw:
+        if isinstance(item, dict):
+            fields = {key: _anchor_text(item.get(key), 80) for key in ("actor", "outfit", "evidence")}
+            if all(fields.values()) and fields not in entries:
+                entries.append(fields)
+    return entries
+
+
 def merge_beats_to_limit(beats: list[dict], limit: int = 4) -> list[dict]:
     """关键帧内部时间轴超过 `limit` 段时**等比合并**（内容全保留），不丢尾部。
 
@@ -1624,7 +2148,7 @@ def merge_beats_to_limit(beats: list[dict], limit: int = 4) -> list[dict]:
                 if value:
                     first[key] = value
                     break
-        for key in ("subject_motion", "description", "video_action", "sound_cue"):
+        for key in ("subject_motion", "description", "video_action", "sound_cue", "focus"):
             parts = [str(item.get(key) or "").strip() for item in group]
             parts = [part for part in parts if part]
             if parts:
@@ -1632,6 +2156,9 @@ def merge_beats_to_limit(beats: list[dict], limit: int = 4) -> list[dict]:
         sources = [source for item in group for source in beat_sources(item)]
         first["sources"] = list(dict.fromkeys(sources))
         first.pop("source", None)
+        wardrobe = [entry for item in group for entry in beat_wardrobe(item)]
+        if wardrobe:
+            first["wardrobe"] = wardrobe
         if not str(first.get("viewpoint") or "").strip():
             for item in group:
                 if str(item.get("viewpoint") or "").strip():
@@ -1663,12 +2190,19 @@ def _normalize_video_beats(value: object) -> list[dict]:
             "video_action": _anchor_text(item.get("video_action"), 400),
             "sound_cue": _anchor_text(item.get("sound_cue"), 60),
             "viewpoint": _normalize_beat_viewpoint(item.get("viewpoint")),
+            **({"pov_source": _anchor_text(item["pov_source"])} if item.get("pov_source") else {}),
         }
         sources = beat_sources(item)
         if len(sources) == 1:
             beat["source"] = sources[0]
         elif sources:
             beat["sources"] = sources
+        if "focus" in item:
+            beat["focus"] = _anchor_text(item["focus"], 100)
+        if item.get("locale"):
+            beat["locale"] = _anchor_text(item["locale"], 80)
+        if wardrobe := beat_wardrobe(item):
+            beat["wardrobe"] = wardrobe
         beats.append(beat)
     return beats
 
@@ -1705,8 +2239,10 @@ def _normalize_image_facts(value: object) -> list[str]:
         text = re.sub(r"\s+", " ", str(item or "")).strip()
         if not text or not text.isascii():
             continue
-        if text.lower() not in {existing.lower() for existing in out}:
-            out.append(text[:80])
+        if len(text) > 120:
+            text = text[:120].rsplit(" ", 1)[0]
+        if text and text.lower() not in {existing.lower() for existing in out}:
+            out.append(text)
         if len(out) >= 8:
             break
     return out
@@ -1788,6 +2324,8 @@ def backfill_state_facts(scene: dict) -> list[str]:
 def _normalize_anchor_intent(value: dict, report: dict | None = None) -> dict:
     subjects = value.get("subjects")
     anchor = _anchor_text(value.get("anchor"))
+    image_timing = _normalize_image_timing(value.get("image_timing"))
+    image_source = _anchor_text(value.get("image_source"), 160) if image_timing == "at" else ""
     # 第 149 刀：姿势方位事实（单一属主 `pose_facts`）。非法/未知值丢弃；缺省 `{}`
     # ⇒ 下游逐字节旧行为（零回归锁）。
     # 第 156 刀（T1）：**出处闸**——本帧文本没有任何手部线索时丢弃全部 `hands`
@@ -1796,7 +2334,7 @@ def _normalize_anchor_intent(value: dict, report: dict | None = None) -> dict:
     # `both hands in front of her body`，成图手在身前。第 155 刀只在体检层剔除，
     # 幻觉仍进图片层；此处前移到**判据归一化唯一入口**（解析/补段/单条三条路都经过）。
     raw_pose = _pose_facts.normalize(value.get("pose_facts"))
-    pose = _pose_facts.sourced_only(raw_pose, anchor)
+    pose = _pose_facts.sourced_only(raw_pose, image_source if image_timing == "at" else anchor)
     if report is not None:
         if raw_pose.get("hands") and not pose.get("hands"):
             report.setdefault("pose_facts_dropped", []).append({
@@ -1827,7 +2365,9 @@ def _normalize_anchor_intent(value: dict, report: dict | None = None) -> dict:
         "shot_type": normalize_shot_type(value.get("shot_type")),
         "transition_desc": _anchor_text(value.get("transition_desc"), 200),
         # 2026-11-09：图片相对本镜的时间位置（start/mid/end）；缺省 start（零回归）。
-        "image_timing": _normalize_image_timing(value.get("image_timing")),
+        "image_timing": image_timing,
+        **({"image_source": image_source} if image_source else {}),
+        **({"clip_end": _anchor_text(value.get("clip_end"), 160)} if value.get("clip_end") else {}),
         # 2026-11-10：每镜所在地点（用户实锤：全局 locale 会把结尾场景带进前面的镜头）。
         "locale": _anchor_text(value.get("locale"), 80),
         # 覆盖式分镜：景别/机位运动/主体运动/触发声。固定机位也必须给 subject_motion。
@@ -1840,6 +2380,7 @@ def _normalize_anchor_intent(value: dict, report: dict | None = None) -> dict:
         # 第 119 刀：判据直出的英文可见事实（词汇无关的内容主路径）；旧判据无此字段
         # ⇒ 空 ⇒ 编译走映射表兜底（逐字节零回归）。
         "image_facts": _normalize_image_facts(value.get("image_facts")),
+        **({"result_facts": _normalize_image_facts(value["result_facts"])} if "result_facts" in value else {}),
         # 第 156 刀：出处闸只丢 hands（见函数开头）；`{}` ⇒ 下游逐字节旧行为。
         "pose_facts": pose,
     }

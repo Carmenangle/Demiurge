@@ -261,6 +261,11 @@ def _chat_with_optional_stream(ctx: CtxLike, messages: list[dict], *, temperatur
             _LOG.debug("agent_stream::_emit_finish 兜底异常: %s", exc)
             pass
 
+    def _emit_retry(index: int, err: Exception) -> None:
+        # 2026-12-07：流式逐次重试此前完全不可见（只留最终异常）。走既有 trace
+        # 通道推入气泡；非流式模式该通道为空操作，细节仍由 llm 层日志兜底。
+        _notify_stream_trace(ctx, f"🔄 第 {index} 次重试（{str(err)[:60]}）")
+
     def _abort_probe() -> bool:
         # 2026-10-21：取消探针从「每个 delta」前移到「无增量窗口」也在查——中转缓冲式
         # 下发时首字 40~80s 才到，on_delta 检查点在那段时间根本不存在；用户点停止后
@@ -291,7 +296,7 @@ def _chat_with_optional_stream(ctx: CtxLike, messages: list[dict], *, temperatur
                 top_p=top_p, max_tokens=max_tokens,
                 provider_profile=ctx.get("provider_profile") or "openai_compatible",
                 timeout_override=120.0 if _chat_proxy else 200.0,
-                on_usage=_emit_usage,
+                on_usage=_emit_usage, on_retry=_emit_retry,
                 should_abort=_abort_probe,
             )
         except _llm.StreamAborted as exc:
@@ -372,7 +377,7 @@ def _chat_with_optional_stream(ctx: CtxLike, messages: list[dict], *, temperatur
             on_delta=on_delta, temperature=temperature, **_proxy_kw(ctx),
             top_p=top_p, max_tokens=max_tokens,
             provider_profile=ctx.get("provider_profile") or "openai_compatible",
-            on_usage=_emit_usage, on_finish=_emit_finish,
+            on_usage=_emit_usage, on_finish=_emit_finish, on_retry=_emit_retry,
             should_abort=_abort_probe,
         )
     except _llm.StreamAborted as exc:

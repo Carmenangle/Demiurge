@@ -5,7 +5,9 @@
   - chat_memory  ：仅在快照文件尚不存在时兼容旧会话，不得复活快照中已删除的消息。
 前端 localStorage 仅作快取，关浏览器/清端口/换 origin 都不丢，因真源在磁盘。
 """
+import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -108,8 +110,92 @@ def _save_unlocked(thread_id: str, messages: list) -> None:
     p = _path(thread_id)
     p.parent.mkdir(parents=True, exist_ok=True)  # 仓库文件夹或旧 SNAP_DIR，按解析结果建
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    clean = [
+        _without_dialogue(item)
+        if isinstance(item, dict) and "dialogue" in item and not _verified_dialogue(thread_id, item)
+        else item
+        for item in messages
+    ]
+    tmp.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
     tmp.replace(p)
+
+
+def _without_dialogue(item: dict) -> dict:
+    return {key: value for key, value in item.items() if key != "dialogue"}
+
+
+def _dialogue_fingerprint(item: dict) -> str:
+    text = item.get("text")
+    parts = item.get("parts")
+    if isinstance(parts, list):
+        part_text = "".join(str(part.get("text") or "") for part in parts
+                            if isinstance(part, dict) and part.get("type") == "text")
+        if part_text and part_text != text:
+            return ""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _verified_dialogue(thread_id: str, item: dict) -> dict | None:
+    dialogue = item.get("dialogue")
+    fingerprint = _dialogue_fingerprint(item) if isinstance(dialogue, dict) else ""
+    if not fingerprint or not isinstance(dialogue, dict):
+        return None
+    delta = dialogue.get("relation_delta")
+    memory = dialogue.get("memory_candidate")
+    if (
+        item.get("role") != "assistant" or item.get("route") != "chat"
+        or item.get("system") or item.get("poke") or item.get("interrupted")
+        or dialogue.get("thread_id") != thread_id or not isinstance(item.get("id"), str) or not item["id"]
+        or dialogue.get("message_id") != item.get("id") or not item.get("speaker")
+        or dialogue.get("speaker") != item.get("speaker")
+        or dialogue.get("reply_fingerprint") != fingerprint
+        or not isinstance(delta, (float, int)) or isinstance(delta, bool)
+        or not -5 <= delta <= 5 or not math.isfinite(delta)
+        or not isinstance(memory, str) or len(memory) > 96 or (memory and memory not in item["text"])
+        or not isinstance(dialogue.get("recipient"), str) or (not delta and not memory)
+    ):
+        return None
+    return dialogue
+
+
+def _preserve_dialogue(thread_id: str, current: list, incoming: list) -> list:
+    previous = {item.get("id"): dialogue for item in current if isinstance(item, dict)
+                if (dialogue := _verified_dialogue(thread_id, item))}
+    merged = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            merged.append(item)
+            continue
+        clean = _without_dialogue(item) if "dialogue" in item else item
+        mid = clean.get("id")
+        dialogue = previous.get(mid) if isinstance(mid, str) else None
+        if dialogue:
+            # 聊天视图保存可见气泡时省略 route；只有同一条已验证气泡可恢复该字段。
+            candidate = {"route": "chat", **clean, "dialogue": dialogue}
+            if _verified_dialogue(thread_id, candidate):
+                clean = candidate
+        merged.append(clean)
+    return merged
+
+
+def load_dialogue(thread_id: str, speaker: str, *, limit: int = 8) -> list[dict]:
+    """读取同一线程中此角色仍可见的互动记录。"""
+    if not thread_id or not speaker or limit <= 0:
+        return []
+    records: list[dict] = []
+    seen: set[str] = set()
+    for item in reversed(load(thread_id)):
+        if not isinstance(item, dict) or item.get("speaker") != speaker:
+            continue
+        dialogue = _verified_dialogue(thread_id, item)
+        if dialogue and dialogue["message_id"] not in seen:
+            records.append(dialogue)
+            seen.add(dialogue["message_id"])
+            if len(records) >= limit:
+                break
+    return records[::-1]
 
 
 def _preserve_server_text(current: list, incoming: list) -> list:
@@ -366,7 +452,7 @@ def _preserve_server_media_state(current: list, incoming: list) -> list:
 def save(thread_id: str, messages: list) -> None:
     """覆盖写入该 thread 的完整消息流，并与增量写串行化。"""
     with _thread_lock(thread_id):
-        _save_unlocked(thread_id, messages)
+        _save_unlocked(thread_id, _preserve_dialogue(thread_id, load(thread_id), messages))
 
 
 def _is_wholesale_replacement(previous: list, messages: list) -> bool:
@@ -438,7 +524,7 @@ def save_if_newer(thread_id: str, messages: list, revision: int) -> bool:
                 current, _preserve_server_text(current, messages),
             ),
         )
-        _save_unlocked(thread_id, merged)
+        _save_unlocked(thread_id, _preserve_dialogue(thread_id, current, merged))
         _REVISIONS[key] = revision
         _persist_revisions(_REVISIONS)
         run_trace.emit(
@@ -649,7 +735,7 @@ def ensure_user_message(
 _assistant_message = assistant_message  # 兼容内部旧调用名
 
 
-def upsert(thread_id: str, msg: dict) -> None:
+def upsert(thread_id: str, msg: dict, *, dialogue: dict | None = None) -> None:
     """按 msg["id"] 写入快照：已存在则替换该条，否则追加。
 
     前后端用同一消息 id（前端生成 botId/后端生成图片 mid 回传前端），无论谁后写
@@ -661,10 +747,18 @@ def upsert(thread_id: str, msg: dict) -> None:
         items = load(thread_id)
         for i, it in enumerate(items):
             if isinstance(it, dict) and it.get("id") == mid:
-                items[i] = msg
+                items[i] = _preserve_dialogue(thread_id, [it], [msg])[0]
                 _save_unlocked(thread_id, items)
                 return
-        items.append(msg)
+        item = _without_dialogue(msg)
+        if dialogue:
+            item["dialogue"] = {
+                "thread_id": thread_id, "message_id": mid, "speaker": item.get("speaker"),
+                "recipient": dialogue["recipient"], "relation_delta": dialogue["relation_delta"],
+                "memory_candidate": dialogue["memory_candidate"],
+                "reply_fingerprint": _dialogue_fingerprint(item),
+            }
+        items.append(item)
         _save_unlocked(thread_id, items)
 
 
@@ -682,7 +776,7 @@ def edit_message(thread_id: str, message: dict) -> bool:
         items = load(thread_id)
         for i, item in enumerate(items):
             if isinstance(item, dict) and item.get("id") == mid:
-                items[i] = message
+                items[i] = _preserve_dialogue(thread_id, [item], [message])[0]
                 _save_unlocked(thread_id, items)
                 return True
         return False

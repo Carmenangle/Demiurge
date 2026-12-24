@@ -145,11 +145,14 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
     }));
   const removeMachine = (id: string) => {
     setDraft((d) => {
-      // 路由指着这台机的话一并清掉：留死引用会让多选框显示成「默认」，与实际解析不符
+      // 删除机台时清掉路由引用；其余历史机台仍可继续使用。
       const nextRoute: ComfyRoute = { ...(d.comfyRoute || {}) };
       for (const row of ROUTE_ROWS) {
-        const kept = resolveComfyRouteIds(d, row.key).filter((item) => item !== id);
-        if (kept.length) nextRoute[row.key] = kept;
+        const current = resolveComfyRouteIds(d, row.key);
+        if (!current.includes(id)) continue;
+        const kept = current.filter((item) => item !== id);
+        if (kept.length > 1) nextRoute[row.key] = kept;
+        else if (kept[0] && kept[0] !== DEFAULT_MACHINE_ID) nextRoute[row.key] = kept[0];
         else delete nextRoute[row.key];
       }
       return {
@@ -164,16 +167,12 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
       return next;
     });
   };
-  const toggleRoute = (key: keyof ComfyRoute, id: string) =>
+  const selectRoute = (key: keyof ComfyRoute, id: string) =>
     setDraft((d) => {
-      const current = resolveComfyRouteIds(d, key);
-      // 空列表语义＝默认机台；勾选时以默认机台为基底，取消它=只留其它机台。
-      const base = current.length ? current : [DEFAULT_MACHINE_ID];
-      const next = base.includes(id) ? base.filter((item) => item !== id) : [...base, id];
-      const cleaned = next.length ? next : [DEFAULT_MACHINE_ID];
+      if (!id) return d; // 仅用于显示已有的旧多机配置，不是可新选的路由。
       const nextRoute: ComfyRoute = { ...(d.comfyRoute || {}) };
-      if (cleaned.length === 1 && cleaned[0] === DEFAULT_MACHINE_ID) delete nextRoute[key];
-      else nextRoute[key] = cleaned;
+      if (id === DEFAULT_MACHINE_ID) delete nextRoute[key];
+      else nextRoute[key] = id;
       return { ...d, comfyRoute: nextRoute };
     });
   const gbc: GbcEngine = draft.gbc ?? DEFAULT_GBC;
@@ -182,10 +181,12 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
   return (
     <div className="settings-section">
       <h4>路径</h4>
+      {mobileRemoteActive === true && <p className="field-hint">联机时，路径和默认机台在电脑端修改。</p>}
       <div className="field">
         <label>工作流默认读取路径</label>
         <input
           value={draft.workflowDir}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, workflowDir: e.target.value }))}
           placeholder="D:\\ComfyUI\\workflows"
         />
@@ -203,6 +204,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>仓库文件夹（图片 + 会话记录）</label>
         <input
           value={draft.outputDir}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, outputDir: e.target.value }))}
           placeholder="D:\\ComfyUI\\output"
           autoFocus={highlightOutputDir}
@@ -216,6 +218,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>角色卡文件夹</label>
         <input
           value={draft.characterDir}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, characterDir: e.target.value }))}
           placeholder="D:\\Demiurge\\characters"
         />
@@ -227,6 +230,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>世界书文件夹</label>
         <input
           value={draft.worldbookDir}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, worldbookDir: e.target.value }))}
           placeholder="D:\\Demiurge\\worldbooks"
         />
@@ -236,6 +240,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>偏置预设文件夹</label>
         <input
           value={draft.presetDir}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, presetDir: e.target.value }))}
           placeholder="D:\\Demiurge\\presets"
         />
@@ -245,6 +250,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>ComfyUI 目录（含 main.py）</label>
         <input
           value={draft.comfyuiPath}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, comfyuiPath: e.target.value }))}
           placeholder="D:\\tool\\ComfyUI\\ComfyUI_aaaki\\ComfyUI"
         />
@@ -253,6 +259,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
         <label>ComfyUI 访问地址</label>
         <input
           value={draft.comfyuiUrl}
+          readOnly={machinesReadOnly}
           onChange={(e) => setDraft((d) => ({ ...d, comfyuiUrl: e.target.value }))}
           placeholder="http://127.0.0.1:8188"
         />
@@ -274,7 +281,7 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
           <p className="field-hint" style={{ color: "var(--warning, #b45309)" }}>
             当前默认地址不在本机：<strong>原生画布不可用</strong>（画布只嵌本机
             ComfyUI，非回环地址会被浏览器安全策略挡白）。对话里出图 / 视频 / 配音
-            不受影响；要用画布或手动运转工作流，请把默认地址填回
+            不受影响；要嵌入原生画布，请把默认地址填回
             <code> http://127.0.0.1:8188</code>，其他机台放到下面的地址簿里。
           </p>
         )}
@@ -290,15 +297,47 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
           </button>
         </div>
         <p className="field-hint">
-          上面那个「访问地址」就是默认机台。这里加额外机台：
-          <strong>名字只是标签，地址才是真值</strong>——历史和重新生成记的是地址，
-          改名不会断历史。保存时自动登记进本机后端白名单。
+          在这里添加额外机台。上方的「ComfyUI 访问地址」是默认机台。
+          历史任务和重生成保留原地址，不受机台改名影响。
         </p>
         {mobileRemoteActive === true && (
           <p className="field-hint" style={{ color: "var(--warning, #b45309)" }}>
             联机中：地址簿的真源在电脑上，请到电脑端修改（本机这份会被同步覆盖）。
           </p>
         )}
+        <fieldset className="comfy-route-selectors">
+          <legend>剧情生成机台</legend>
+          {ROUTE_ROWS.map((row) => {
+            const selectedIds = resolveComfyRouteIds(draft, row.key)
+              .filter((id) => machines.some((machine) => machine.id === id));
+            const legacyPool = selectedIds.length > 1;
+            return (
+              <label key={row.key}>
+                <span>{row.label}</span>
+                <select
+                  aria-label={`${row.label}机台`}
+                  value={legacyPool ? "" : (selectedIds[0] ?? DEFAULT_MACHINE_ID)}
+                  onChange={(event) => selectRoute(row.key, event.currentTarget.value)}
+                  disabled={machinesReadOnly}
+                >
+                  {legacyPool && <option value="" disabled>沿用原多机配置（{selectedIds.length} 台）</option>}
+                  {machines.map((machine) => (
+                    <option key={machine.id} value={machine.id}>
+                      {machine.id === DEFAULT_MACHINE_ID ? "跟随默认机台" : machine.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          })}
+        </fieldset>
+        <p className="field-hint">
+          图片、视频、配音各选一台。已有多机配置会保留，直到你为该项选定一台。
+        </p>
+        <p className="field-hint">
+          <strong>剧情外的创作：</strong>输入栏的「执行机台」可切换手动工作流的执行地址。
+          原生画布仍用上方的本机地址；聊天室自拍不随该按钮切换。
+        </p>
         {extras.length === 0 && (
           <p className="field-hint" style={{ opacity: 0.7 }}>还没有额外机台。</p>
         )}
@@ -350,41 +389,6 @@ export function PathsPanel({ draft, setDraft }: PanelProps) {
             </div>
           );
         })}
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 10 }}>
-          {ROUTE_ROWS.map((row) => {
-            const selectedIds = resolveComfyRouteIds(draft, row.key)
-              .filter((id) => machines.some((machine) => machine.id === id));
-            // 空/全未知 ⇒ 默认机台；勾选可多台，分镜任务按队列负载分发。
-            const effective = selectedIds.length ? selectedIds : [DEFAULT_MACHINE_ID];
-            return (
-              <div key={row.key} aria-label={`${row.label}机台`} style={{ marginTop: 6 }}>
-                <span style={{ marginRight: 8 }}>{row.label}</span>
-                {machines.map((machine) => {
-                  const label = machine.id === DEFAULT_MACHINE_ID
-                    ? `默认（${machine.url || "未填写"}）`
-                    : `${machine.name}（${machine.url}）`;
-                  return (
-                    <label key={machine.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, marginRight: 12 }}>
-                      <input
-                        type="checkbox"
-                        checked={effective.includes(machine.id)}
-                        onChange={() => toggleRoute(row.key, machine.id)}
-                        disabled={machinesReadOnly}
-                      />
-                      {label}
-                    </label>
-                  );
-                })}
-              </div>
-            );
-          })}
-        </div>
-        <p className="field-hint">
-          对话里按模态选机：图片 / 视频 / 配音可各选**多台**；分镜任务会探测各机队列，
-          优先分给运行中/排队短的机台并行出片。全不选＝默认机台。
-          跨机协作时帧图会由本工具在机台之间搬运（视频机无需能访问图片机）。
-          画布与手动运转工作流永远只走默认机台。
-        </p>
       </div>
       <div className="field">
         <label>ComfyUI Python（可选）</label>

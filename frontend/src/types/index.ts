@@ -183,6 +183,16 @@ export type PanelWidget =
       unresolved?: string;
     }
   | { type: "actions"; items: { id: string; label: string; action: string; tone?: string }[] }
+  /** 下拉选择（2026-12-06 代理模式）：选中即调 action，带 value。 */
+  | {
+      type: "select";
+      id: string;
+      label?: string;
+      hint?: string;
+      value?: string;
+      action: string;
+      options: { value: string; label: string }[];
+    }
   | { type: "code"; text: string; copy?: boolean }
   | { type: "hint"; text: string; tone?: string }
   | { type: "divider" };

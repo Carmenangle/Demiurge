@@ -787,3 +787,35 @@ def test_system提示词含交付前置自检纪律():
     # 用户口头带过 ≠ 细节已定（「都行」「不强求」仍须列入清单追认）
     assert "口头带过" in s
     assert "便于追认" in s
+
+
+# ── 2026-12-07：单条超大工具结果不进模型视图（hy4flash-free 100k token 上限）──
+
+def test_超大工具结果挡在模型视图外_原始日志与步骤保留(tmp_path, monkeypatch):
+    """一次 3.3 MB 的模板清单曾让上游 400 `11115 prompt is too long`，两个号冷却，
+    整轮 fabrication 必败。发送视图必须把超限单条换成可自愈的提示，但原始日志和
+    步骤结果仍是完整真源（断点续跑/审计要用）。"""
+    huge = {"blob": "长" * 200_000}
+    seen: list[str] = []
+
+    def fake(base, key, model, system, user, **kw):
+        seen.append(user)
+        if len(seen) == 1:
+            return json.dumps({"tool": "workflow.list_templates", "params": {}})
+        return json.dumps({"done": True, "reply": "已确认"})
+
+    monkeypatch.setattr(fabric_loop, "_dispatch", lambda operation, params: huge)
+    outcome = fabric_loop.run_loop(
+        intent="列模板", configured_models={"chat", "image"},
+        chat_base="", chat_key="", chat_model="m", chat_fn=fake, max_steps=4,
+    )
+
+    assert outcome.status == "done"
+    assert len(seen) == 2
+    # 第二次决策已用当前轻量模板目录替代过大的结果
+    assert "长" * 1000 not in seen[1]
+    assert "旧模板清单已按当前模板库刷新" in seen[1]
+    # 原始日志 / 步骤记录不受影响（完整结果仍可取）
+    assert any("长" * 1000 in str(message.get("content") or "")
+               for message in outcome.messages)
+    assert outcome.steps[0]["result"] == huge

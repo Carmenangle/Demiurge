@@ -425,6 +425,10 @@
           },
           "timeout_seconds": {
             "type": "integer"
+          },
+          "poll_once": {
+            "type": "boolean",
+            "description": "只查询当前状态并采集已完成项，不等待排队任务"
           }
         },
         "required": [
@@ -811,12 +815,50 @@
       "handler": "app.services.capability_handlers:search_web_materials"
     },
     {
-      "operation": "workflow.list_templates",
+      "operation": "workflow.inspect_numbered_repaint",
       "category": "comfyui",
-      "description": "列出全部工作流模板（只读，产出键 templates=模板列表，不提交任何任务）。",
+      "description": "只读检查重绘素材目录的 *_src.png / *_mask.png 与 Markdown 编号提示词；原图和蒙版分目录时传含「待处理图」「蒙版图」的共同上级。不上传、不入队，只返回数量、尺寸示例和缺项。目录与文档路径须来自用户或当前项目。",
       "params_schema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "source_dir": {
+            "type": "string"
+          },
+          "prompt_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_dir",
+          "prompt_path"
+        ],
+        "additionalProperties": false
+      },
+      "needs_model": null,
+      "side_effect_level": "readonly",
+      "channel": "sync",
+      "handler": "app.services.capability_handlers:inspect_numbered_repaint"
+    },
+    {
+      "operation": "workflow.list_templates",
+      "category": "comfyui",
+      "description": "按名称或用途查已登记模板（如 query=LanPaint，大小写不敏感）；返回轻量 templates 和 next_offset，不含完整图。唯一匹配直接使用，多匹配按可读名称区分。",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          }
+        },
         "additionalProperties": false
       },
       "needs_model": null,
@@ -827,12 +869,21 @@
     {
       "operation": "workflow.read_exposed_fields",
       "category": "comfyui",
-      "description": "读取单个模板的 exposed 字段定义（字段名/控件/默认值/绑定），是编排注入变体值前必查的只读步骤；模板不存在会报错而不是返回空。",
+      "description": "按模板名称或 ID 分页读取 exposed 字段（字段名/控件/默认值/绑定），按 next_offset 续页；提交前必查，不让用户提供内部 ID。",
       "params_schema": {
         "type": "object",
         "properties": {
           "template_id": {
             "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 40
           }
         },
         "required": [
@@ -848,7 +899,7 @@
     {
       "operation": "workflow.submit_batch",
       "category": "comfyui",
-      "description": "对同一模板按变体值列表批量提交 ComfyUI 队列（每个变体一次任务，单条失败隔离不中断整批；烧 GPU，受每计划配额约束）。",
+      "description": "按模板名称或 ID 对多个变体批量提交 ComfyUI 队列（每个变体一次任务，单条失败隔离；烧 GPU）。按编号重绘时 variants 传空数组，给 source_dir 和 prompt_path；用模板输入角色匹配原图、蒙版、辅助图和提示词，不需要节点号。",
       "params_schema": {
         "type": "object",
         "properties": {
@@ -859,8 +910,7 @@
             "type": "array",
             "items": {
               "type": "object"
-            },
-            "minItems": 1
+            }
           },
           "prompt": {
             "type": "string"
@@ -872,6 +922,12 @@
             "type": "string"
           },
           "lora_name": {
+            "type": "string"
+          },
+          "source_dir": {
+            "type": "string"
+          },
+          "prompt_path": {
             "type": "string"
           }
         },

@@ -1,15 +1,46 @@
-import { useEffect, useRef, useState } from "react";
-import { Ratio } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { MoreHorizontal, Ratio } from "lucide-react";
 // 类别徽章（2026-12-01 用户要求「在对应模型的旁边标好类别」）。
 import { KIND_ALIASES, KIND_LABELS, type ModelKind } from "../../lib/modelKind";
 import {
   ASPECTS, CUSTOM_SIZE_MAX, CUSTOM_SIZE_MIN, IMAGE_QUALITIES, IMAGE_SIZE_STEP, RES_TIERS,
   resolveImageSize, type ImageQuality,
 } from "../../lib/viewRouting";
+import { useMobileViewport } from "../../lib/useMobileViewport";
 
 function useDismissibleMenu() {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const mobile = useMobileViewport();
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!open || !mobile || !root) return;
+    const viewport = window.visualViewport;
+    const updateBounds = () => {
+      const anchor = root.getBoundingClientRect();
+      const left = (viewport?.offsetLeft ?? 0) + 8;
+      const right = left + (viewport?.width ?? window.innerWidth) - 16;
+      const top = Math.max(viewport?.offsetTop ?? 0, root.closest(".app-body")?.getBoundingClientRect().top ?? 0);
+      const width = Math.min(240, Math.max(0, right - left));
+      const x = Math.max(left, Math.min(anchor.left, right - width));
+      root.style.setProperty("--chat-menu-width", `${width}px`);
+      root.style.setProperty("--chat-menu-left", `${x - anchor.left}px`);
+      root.style.setProperty("--chat-menu-height", `${Math.max(0, anchor.top - top - 14)}px`);
+    };
+    updateBounds();
+    window.addEventListener("resize", updateBounds);
+    window.addEventListener("scroll", updateBounds, true);
+    viewport?.addEventListener("resize", updateBounds);
+    viewport?.addEventListener("scroll", updateBounds);
+    return () => {
+      window.removeEventListener("resize", updateBounds);
+      window.removeEventListener("scroll", updateBounds, true);
+      viewport?.removeEventListener("resize", updateBounds);
+      viewport?.removeEventListener("scroll", updateBounds);
+      for (const name of ["width", "left", "height"]) root.style.removeProperty(`--chat-menu-${name}`);
+    };
+  }, [open, mobile]);
 
   useEffect(() => {
     if (!open) return;
@@ -28,6 +59,22 @@ function useDismissibleMenu() {
   }, [open]);
 
   return { open, setOpen, rootRef };
+}
+
+export function ChatExtraControls({ children }: { children: ReactNode }) {
+  const { open, setOpen, rootRef } = useDismissibleMenu();
+  const panelId = useId();
+  return (
+    <div className="chat-extra-controls" ref={rootRef}>
+      <button type="button" className="icon-btn chat-extra-toggle" aria-label="更多输入工具"
+        aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
+        <MoreHorizontal size={18} />
+      </button>
+      <div id={panelId} className={`chat-extra-panel${open ? " open" : ""}`}>
+        {children}
+      </div>
+    </div>
+  );
 }
 
 // 对话框模型切换器：一个图标按钮，hover 显示当前模型名，点击弹小菜单切换。
@@ -50,6 +97,7 @@ export function ModelSwitcher({
   activeId,
   emptyHint,
   onPick,
+  usageHint,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -59,6 +107,7 @@ export function ModelSwitcher({
   activeId: string;
   emptyHint: string;
   onPick: (id: string) => void;
+  usageHint?: string;
 }) {
   const { open, setOpen, rootRef } = useDismissibleMenu();
   const allItems = groups?.length
@@ -96,7 +145,9 @@ export function ModelSwitcher({
       <button
         type="button"
         className="icon-btn model-switch-btn"
-        title={title}
+        title={usageHint && current ? `${title}\n${usageHint}` : title}
+        aria-label={label}
+        aria-expanded={open}
         onClick={() => allItems.length && setOpen((v) => !v)}
         disabled={allItems.length === 0}
       >
@@ -105,6 +156,7 @@ export function ModelSwitcher({
       {open && allItems.length > 0 && (
         <div className="model-switch-menu">
           <div className="model-switch-head">{label}</div>
+          {usageHint && <div className="model-switch-group">{usageHint}</div>}
           {/* 只有一个分组时不显示分组标题：单组还加标题是纯噪声。 */}
           {groups && groups.length > 1
             ? groups.map((group) => (

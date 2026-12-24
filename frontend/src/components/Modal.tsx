@@ -62,7 +62,7 @@ export function ConfirmModal({
 
 interface AlertProps {
   title: string;
-  message?: string;
+  message?: ReactNode;
   /** 自定义动作按钮（可选）。给了就**替换**默认的「知道了」——用于「提示 + 一键跳转」类弹窗，
    *  如「未配置仓库文件夹 → 去配置」（2026-09-15 P15）。不传时行为与改前逐字一致。 */
   actions?: { label: string; onClick: () => void; primary?: boolean }[];

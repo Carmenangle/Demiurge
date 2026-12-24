@@ -35,13 +35,16 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 
 from app.services.agent_contracts import CtxLike
-from app.services import character_card, chat_snapshot, llm, run_trace
+from app.services import character_card, chat_initiative, chat_snapshot, llm, run_trace
 from app.services.agent_agency import _builtin_sampling
 from app.services.agent_support import _proxy_kw
 from app.services.agent_context_assembly import _bound_card_names, _card_source, _repo_worldbook
 from app.services import character_roster
+from app.services.narrative_world_state import DialogueResult
+from app.services.roleplay_agency import split_think_prefix
 
 # 名册显示/候选上限：合集卡常有十几二十个角色，只影响头像条与可选名单；
 # 单轮实际发言仍由 `_RESPONDERS` / `_AI_NO_OWNER_MAX` / `_AI_CHAIN_MAX` 硬约束。
@@ -1115,9 +1118,31 @@ def persona_block(ctx: CtxLike, speaker: str = "") -> str:
     return "\n\n".join(parts)
 
 
+def interaction_context(ctx: CtxLike, speaker: str, *, thread_id: str = "") -> str:
+    records = chat_snapshot.load_dialogue(thread_id or str(ctx.get("thread_id") or ""), speaker)
+    if not records:
+        return ""
+    lines = ["【本线程互动记录】以下仅用于当前聊天，作为说过的话和关系变化参考。"]
+    for row in records:
+        delta, memory = row["relation_delta"], row["memory_candidate"]
+        parts = [f"互动变化 {delta:+g}"] if delta else []
+        if memory:
+            parts.append(f"曾说过「{memory}」")
+        lines.append(f"- 对{row['recipient']}：{'；'.join(parts)}")
+    return "\n\n" + "\n".join(lines)
+
+
+_DIALOGUE_OUTPUT = (
+    "\n\n没有需要记录的互动时输出普通聊天文本，也可输出 [NO_MESSAGE]。"
+    "确有关系变化或值得记住的约定时，可只输出一个对象，reply 为可见聊天内容，"
+    "relation_delta 为 -5 至 5 的变化（没有则为 0），memory_event 为 reply 内应记住的逐字短句。"
+    "不要输出思考、说明或其他字段。"
+)
+
+
 def _system_prompt(
     ctx: CtxLike, speaker: str, members: Sequence[str], *, chain_from: str = "",
-    query: str = "", compact: bool = False,
+    query: str = "", compact: bool = False, thread_id: str = "",
 ) -> str:
     """单角色系统提示：防拦截 + 人设 + 聊天室纪律 + 用户人设 + 媒体/回复要求 + 剧情资料背景。
 
@@ -1182,7 +1207,7 @@ def _system_prompt(
             parts.append(story)
     parts.append(_CHAT_TOPIC_AUTONOMY)
     parts.append(_CHAT_NATURAL_CHAT)
-    return "\n\n".join(parts)
+    return "\n\n".join(parts) + interaction_context(ctx, speaker, thread_id=thread_id)
 
 
 def _split_speaker(content: str) -> tuple[str, str]:
@@ -1655,6 +1680,13 @@ def _too_similar(text: str, recent_texts: Sequence[str]) -> bool:
     return False
 
 
+def _recent_dialogue_replies(thread_id: str, speaker: str) -> list[str]:
+    history = chat_snapshot.to_prompt_history(chat_snapshot.load(thread_id)) if thread_id else []
+    replies = [_split_speaker(item["content"]) for item in history[-_DEDUPE_WINDOW * 2:]
+               if item["role"] == "assistant"]
+    return [body for name, body in replies if name == speaker]
+
+
 def _recent_assistant_texts(ctx: CtxLike) -> list[str]:
     """最近若干条角色发言（不含用户），用于跨角色复读判定。"""
     texts: list[str] = []
@@ -1690,7 +1722,7 @@ def _stale_topic_reply(text: str, last_user: str) -> bool:
 
 def _chat_once(
     ctx: CtxLike, speaker: str, system: str, conversation: list[dict], *, query: str,
-) -> str:
+) -> tuple[str, DialogueResult | None]:
     """调用一次聊天模型并做通用清洗（文本清洗与旧话题守卫共用同一条生成链）。"""
     messages = [{"role": "system", "content": system}, *conversation]
     run_trace.emit(ctx, "model.request", agent="chat",
@@ -1705,9 +1737,9 @@ def _chat_once(
         on_usage=_usage_sink(ctx),
         **_sampling_kwargs(ctx),
     )
-    text = _clean_reply(raw, speaker)
+    text, result = _structured_dialogue(raw, speaker)
     text = restore_guard_markers(ctx, text, speaker=speaker, query=query)
-    return _fix_user_reference(text)
+    return _fix_user_reference(text), result
 
 
 def _delay(ctx: CtxLike, low: float, high: float) -> None:
@@ -1768,7 +1800,7 @@ def _usage_sink(ctx: CtxLike):
 
 def _persist(
     ctx: CtxLike, speaker: str, text: str, *, media_request: dict | None = None,
-    thread_id: str | None = None, poke: bool = False,
+    thread_id: str | None = None, poke: bool = False, dialogue: dict | None = None,
 ) -> dict:
     """落盘一条角色气泡；返回 `{id, ts}`，快照与 SSE 用同一时间戳。
 
@@ -1783,14 +1815,39 @@ def _persist(
         fields["system"] = True
     if media_request:
         fields["media_request"] = media_request
+    target = str(thread_id or ctx.get("thread_id") or "home")
+    applied = False
     try:
         chat_snapshot.upsert(
-            str(thread_id or ctx.get("thread_id") or "home"),
+            target,
             chat_snapshot.assistant_message(mid, text, **fields),
+            **({"dialogue": dialogue} if dialogue and not poke else {}),
         )
+        applied = True
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 快照失败不阻断本轮回复，但刷新会丢消息
         run_trace.emit(ctx, "chat.persist_error", agent="chat", speaker=speaker, error=str(exc))
+    if dialogue and not poke:
+        run_trace.emit(ctx, "dialogue.writeback", thread_id=target, message_id=mid,
+                       speaker=speaker, recipient=dialogue["recipient"],
+                       relation_delta=dialogue["relation_delta"], has_memory=bool(dialogue["memory_candidate"]),
+                       source="chat_snapshot", applied=applied)
     return {"id": mid, "ts": ts}
+
+
+def _structured_dialogue(raw: str, speaker: str) -> tuple[str, DialogueResult | None]:
+    """把可选 JSON 聊天结果转成可见正文和已限幅的合同结果。"""
+    _, body = split_think_prefix(raw)
+    if re.search(r"<think\b", body, re.IGNORECASE):
+        return "", DialogueResult()
+    result = chat_initiative.parse_dialogue_result(body)
+    if result is None:
+        return _clean_reply(body, speaker), None
+    if result.silent:
+        return "", result
+    _, reply = split_think_prefix(result.reply)
+    if re.search(r"<think\b", reply, re.IGNORECASE) or chat_initiative.parse_dialogue_result(reply) is not None:
+        return "", DialogueResult()
+    return _clean_reply(reply, speaker), result
 
 
 def _persist_poke(ctx: CtxLike, speaker: str, *, thread_id: str | None = None) -> dict:
@@ -1841,6 +1898,7 @@ def run_turn(ctx: CtxLike, user_text: str) -> list[dict]:
         system = _append_media_action(system, ctx, speaker, query=str(user_text or ""))
         system += explicit_media_hint(ctx, str(user_text or ""))
         system += repeat_guard(ctx, speaker, user_text=str(user_text or ""))
+        system += _DIALOGUE_OUTPUT
         conversation = [
             *_conversation_history(ctx, speaker, group=(mode == "group_chat")),
             user_line,
@@ -1859,7 +1917,11 @@ def run_turn(ctx: CtxLike, user_text: str) -> list[dict]:
             on_usage=_usage_sink(ctx),
             **sampling,
         )
-        text = _clean_reply(raw, speaker)
+        text, dialogue_result = _structured_dialogue(raw, speaker)
+        if not text:
+            return 0
+        if dialogue_result is not None and cancelled():
+            return 0
         # 预设防拦截会让模型给敏感词插 @()@ 标记；展示/落盘前必须还原。
         text = restore_guard_markers(ctx, text, speaker=speaker, query=str(user_text or ""))
         if mode == "chat":
@@ -1882,14 +1944,17 @@ def run_turn(ctx: CtxLike, user_text: str) -> list[dict]:
             return 0
         emitted = 0
         bubbles = _as_bubbles(text, bubbles_limit)
+        known_replies = (_recent_dialogue_replies(str(ctx.get("thread_id") or ""), speaker)
+                         if dialogue_result is not None else [])
         for index, bubble in enumerate(bubbles):
             if len(results) >= ai_max:
                 break
             last_bubble = index == len(bubbles) - 1
-            saved = _persist(
-                ctx, speaker, bubble,
-                media_request=media_request if last_bubble else None,
-            )
+            dialogue = None
+            if last_bubble and bubble not in known_replies:
+                dialogue = chat_initiative.dialogue_fields(dialogue_result, bubble, chain_from or "用户")
+            saved = _persist(ctx, speaker, bubble, media_request=media_request if last_bubble else None,
+                             dialogue=dialogue)
             item: dict = {
                 "id": saved["id"], "speaker": speaker, "text": bubble, "ts": saved["ts"],
             }
@@ -2051,12 +2116,13 @@ def _proactive_turn_unlocked(
     members = resolve_members(ctx, mode=mode)
     if not members and not speaker:
         return []
-    from app.services import chat_initiative
     speaker = (speaker or members[0]).strip()
     target_thread = str(thread_id or ctx.get("thread_id") or "").strip()
     allowed, reason = chat_initiative.decide(
         ctx, speaker=speaker, thread_id=target_thread,
     )
+    run_trace.emit(ctx, "dialogue.trigger", thread_id=target_thread, speaker=speaker,
+                   recipient="用户", reason=reason, eligible=allowed)
     if not allowed:
         run_trace.emit(ctx, "chat.initiative_skipped", agent="chat",
                        speaker=speaker, reason=reason)
@@ -2068,20 +2134,16 @@ def _proactive_turn_unlocked(
         # 快照先按同一份上下文预算裁剪，避免长聊整段塞进模型。
         history = _thread_prompt_history(ctx, target_thread)
         if isinstance(ctx, dict):
-            work_ctx = {**ctx, "history": history}
+            work_ctx = {**ctx, "history": history, "thread_id": target_thread}
         else:
-            try:
-                import dataclasses
-                work_ctx = dataclasses.replace(ctx, history=history)
-            except Exception:  # noqa: BLE001 [EXC-保留] 复制失败仍用原 ctx，仅历史可能混用
-                work_ctx = ctx
+            work_ctx = replace(ctx, history=history, thread_id=target_thread)
     last_user = _last_user_text(history)
     # 主动开场不是回复用户：最后一条用户消息可能隔夜、已结束或已被拒绝，绝不能当本轮
     # query（它会被防拦截预设的 last_user_message、发图判断复用）。2026-11-12 用户实锤：
     # 隔夜主动消息仍在回应用户昨天的照片请求，并再次拒绝。
     query = "主动找用户聊天"
     # 主动发起永远是 1:1：成员列表只放本人，避免系统提示误判成群聊。
-    system = _system_prompt(work_ctx, speaker, [speaker], query=query, compact=True)
+    system = _system_prompt(work_ctx, speaker, [speaker], query=query, compact=True, thread_id=target_thread)
     system += "\n\n" + read_state_block(work_ctx, target_thread, speaker)
     system += _PROACTIVE_INSTRUCTION
     system += _STALE_TOPIC_INSTRUCTION
@@ -2090,18 +2152,22 @@ def _proactive_turn_unlocked(
     system += _CHAT_TOPIC_REMINDER
     system = _append_media_action(system, work_ctx, speaker, mention_outfit=False)
     system += repeat_guard(work_ctx, speaker)
+    system += _DIALOGUE_OUTPUT
     conversation = _conversation_history(work_ctx, speaker, group=False)
     text = ""
     media_request: dict | None = None
+    dialogue_result = None
     for attempt in range(2):
         try:
-            text = _chat_once(
+            text, dialogue_result = _chat_once(
                 work_ctx, speaker, system + (_STALE_TOPIC_RETRY if attempt else ""),
                 conversation, query=query,
             )
         except Exception as exc:  # noqa: BLE001 [EXC-留痕] 主动消息失败不打扰用户
             run_trace.emit(ctx, "chat.initiative_error", agent="chat",
                            speaker=speaker, error=str(exc)[:200])
+            return []
+        if not text:
             return []
         text, media_request = _split_media_request(text)
         if _stale_topic_reply(text, last_user):
@@ -2126,13 +2192,21 @@ def _proactive_turn_unlocked(
         run_trace.emit(ctx, "chat.initiative_skipped", agent="chat",
                        speaker=speaker, reason="empty_or_duplicate")
         return []
+    cancel_event = ctx.get("cancel_event")
+    if cancel_event is not None and cancel_event.is_set():
+        return []
     results: list[dict] = []
     bubbles = _as_bubbles(text, _BUBBLES_PER_TURN)
+    known_replies = _recent_dialogue_replies(target_thread, speaker) if dialogue_result is not None else []
     for index, bubble in enumerate(bubbles):
         last_bubble = index == len(bubbles) - 1
+        dialogue = None
+        if last_bubble and bubble not in known_replies:
+            dialogue = chat_initiative.dialogue_fields(dialogue_result, bubble, "用户")
         saved = _persist(
             ctx, speaker, bubble, media_request=media_request if last_bubble else None,
             thread_id=target_thread or None,
+            dialogue=dialogue,
         )
         item = {
             "id": saved["id"],
@@ -2386,7 +2460,8 @@ def _followup_turn_unlocked(
         instruction = _FOLLOWUP_SWITCH_INSTRUCTION
     else:
         instruction = _FOLLOWUP_INSTRUCTION
-    system = _system_prompt(_media_off_ctx(work_ctx), speaker, [speaker], query=query, compact=True)
+    system = _system_prompt(_media_off_ctx(work_ctx), speaker, [speaker], query=query,
+                            compact=True, thread_id=thread_id)
     system += "\n\n" + read_state_block(work_ctx, thread_id, speaker)
     system += instruction
     system += _STALE_TOPIC_INSTRUCTION
@@ -2396,7 +2471,7 @@ def _followup_turn_unlocked(
     text = ""
     for attempt in range(2):
         try:
-            text = _chat_once(
+            text, _result = _chat_once(
                 work_ctx, speaker, system + (_STALE_TOPIC_RETRY if attempt else ""),
                 conversation, query=query,
             )

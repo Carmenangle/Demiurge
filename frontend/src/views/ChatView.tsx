@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
 import { ensureChatActivityWatch } from "../lib/chatBackgroundActivity";
 import { configureComfyAutoStart } from "../lib/comfyReadiness";
+import { usePluginModelLabels } from "../lib/pluginProviderCard";
+import { ReadOnlyDelegationButton, ReadOnlyDelegationDialog } from "../components/chat/ReadOnlyDelegationDialog";
 import {
   ArrowDown,
   Boxes,
@@ -20,6 +22,7 @@ import {
   Send,
   Sparkles,
   Film,
+  Server,
   // 音频生成按钮的图标（2026-12-01 用户要求新增 music 选项）。
   AudioLines,
   GripHorizontal,
@@ -43,9 +46,9 @@ import { effectiveGlobalProxyUrl, globalProxyAddress, resolveEndpointProxy } fro
 import { ChatArchiveModal } from "../components/ChatArchiveModal";
 import { KnowledgeModal } from "../components/KnowledgeModal";
 import { NarrativeCiPanel } from "../components/chat/NarrativeCiPanel";
+import { ChatCacheClearDialog } from "../components/chat/ChatCacheClearDialog";
 import { TableModal } from "../components/TableModal";
 import { RichInput, type RichContent, type RichInputHandle } from "../components/RichInput";
-import { shouldDeleteEditSource } from "../lib/chatGeneration";
 import { WorkflowCard } from "../components/WorkflowCard";
 const CanvasStageFlow = lazy(() => import("./CanvasStageFlow").then((m) => ({ default: m.CanvasStageFlow })));
 import { globalPendingToolCreates, canvasBridge } from "../components/canvas/shared";
@@ -69,7 +72,7 @@ import { UserMessage, AssistantMessage, InspirationCard, PortsPlanCard } from ".
 import { ChatRoomView } from "../components/chat/ChatRoomView";
 import { chatRoomThreadId, type ChatRoomMode } from "../lib/chatRoom";
 import { addUnread, getUnread, subscribeUnread } from "../lib/chatRoomUnread";
-import { ModelSwitcher, SizeSwitcher } from "../components/chat/ChatControls";
+import { ChatExtraControls, ModelSwitcher, SizeSwitcher } from "../components/chat/ChatControls";
 import { useMobileViewport } from "../lib/useMobileViewport";
 import { comfyStatus, startComfy, localViewUrl } from "../api/comfyui";
 import { listAgents, type Agent } from "../api/agents";
@@ -79,7 +82,7 @@ import {
   fetchCharacterRoster, type CharacterRosterResult,
 } from "../api/ai";
 import { resolveImageSize, supportsImageQuality } from "../lib/viewRouting";
-import { resolveComfyUrl } from "../lib/comfyMachines";
+import { canChooseCreativeComfyMachine, DEFAULT_MACHINE_ID, listMachines, resolveComfyUrl, resolveCreativeComfyMachine } from "../lib/comfyMachines";
 import { useGenerationPreferences } from "../lib/generationPreferences";
 import { useWorkflowTemplatePicker, templateRefreshState } from "../lib/workflowTemplatePicker";
 import { useResizableChatInput } from "../lib/useResizableChatInput";
@@ -222,6 +225,7 @@ export function ChatView({
   // 对话线 id = 仓库 id（首页用 "home"）：后端按此落盘多轮记忆与 RAG 知识库。
   // P17（2026-09-15）：改走 `threadKey` 单点推导（与 runtime/画布/弹窗共用同一键，禁止各自 `|| "home"`）。
   const threadId = threadKey(repo?.id);
+  const [creativeMachineId, setCreativeMachineId] = useState(DEFAULT_MACHINE_ID);
 
   const [modelId, setModelId] = useState(
     settings.activeImageModelId || settings.imageModels[0]?.id || "",
@@ -230,6 +234,7 @@ export function ChatView({
   const [chatModelId, setChatModelId] = useState(
     settings.activeChatModelId || settings.chatModels[0]?.id || "",
   );
+  const pickerChatModels = usePluginModelLabels(settings.chatModels);
   // 当前卡里选中的模型名（2026-12-01）：选择器摊开后是「卡 + 模型」两级，
   // 高亮要用两者一起算，否则同卡内换模型后高亮不会跟着走。
   const activeChatModelName = (
@@ -321,6 +326,9 @@ export function ChatView({
     } catch { /* ignore */ }
     return "chat";
   });
+  const canChooseExecution = canChooseCreativeComfyMachine(workMode, !!cardName, contentView === "canvas");
+  const executionMachine = resolveCreativeComfyMachine(settings, canChooseExecution ? creativeMachineId : undefined);
+  const workflowExecutionUrl = canChooseExecution ? executionMachine.url : undefined;
   // 对话滚动位置记忆：切画布时 chat-stream 条件渲染卸载会丢 scrollTop，
   // 切回时恢复到离开前的位置（贴底则保持贴底跟随语义）。2026-09-17 用户反馈。
   const chatScrollMemRef = useRef<{ top: number; atBottom: boolean } | null>(null);
@@ -454,6 +462,7 @@ export function ChatView({
   const templatePicker = useWorkflowTemplatePicker(templates);
   // 知识库：手动参考资料入库弹窗
   const [showKnowledge, setShowKnowledge] = useState(false);
+  const [showDelegation, setShowDelegation] = useState(false);
   const [indexingDoc, setIndexingDoc] = useState(false);
   const [showArchives, setShowArchives] = useState(false);
   // 多 Agent（Supervisor/LangGraph）已成为唯一模式：自由文本走 /multi-agent，复用同一生命周期。
@@ -559,11 +568,11 @@ export function ChatView({
     applyWorkflowOps, ignoreWorkflowOps, editWorkflowOp,
     stopGenerating, stopSlotGeneration, guideQueued, cancelQueued,
     confirmReq, compact, compacting, contextReminder, dismissContextReminder,
-    clearHome, clearCache, reloadFromSnapshot,
-    editMessage, deleteMessage, regenerateMessage, createCheckpoint, messagesUpTo,
+    clearHome, clearCache, clearingCache, clearCacheError, dismissClearCacheError, reloadFromSnapshot,
+    editMessage, deleteMessage, regenerateMessage, resendEditedMessage, createCheckpoint, messagesUpTo,
     mergeAudioTracks, finalizeWorkflowRun,
   } = useChatSession({
-    repo, settings, setGeneratedCover, chat, genModel, videoModel, workMode,
+    repo, settings, setGeneratedCover, chat, genModel, videoModel, workMode, workflowExecutionUrl,
     size: resolvedImageSize.size,
     imageQuality: generationPreferences.quality, templates, setShowPicker, atBottomRef,
     promptTemplates: promptTemplateItems,
@@ -609,25 +618,20 @@ export function ChatView({
   repoIdRef.current = repo?.id;
 
   const handleAddToChat = useCallback((url: string) => richRef.current?.insertImage(url), []);
-  // 「复制图文内容到输入框编辑」的来源消息 id：提交该草稿时若来源仍是最后一条用户消息，
-  // 先删原消息再发送（编辑替换语义），避免编辑前后两条用户消息一起进剧情上下文。一次性消费。
-  const editSourceRef = useRef<string | null>(null);
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
+  const [editingSource, setEditingSource] = useState<{ threadId: string; messageId: string } | null>(null);
+  const [submittingEdit, setSubmittingEdit] = useState(false);
   const handleEditMessage = useCallback((content: RichContent, sourceId?: string) => {
     richRef.current?.replaceContent(content);
-    editSourceRef.current = sourceId ?? null;
-  }, []);
-  // 编辑旧楼层不自动删（防止砍断中段剧情引用）；仅替换最后一楼时删除原消息。发送失败
-  // 时原消息已删：输入框内容仍在，重发即可（删除走快照契约，不可复活——与手动删除同域）。
-  const handleComposerSubmit = useCallback((content: RichContent) => {
-    const sourceId = editSourceRef.current;
-    editSourceRef.current = null;
-    if (sourceId && shouldDeleteEditSource(messagesRef.current, sourceId)) {
-      deleteMessageRef.current(sourceId);
-    }
-    sendRef.current(content);
-  }, []);
+    setEditingSource(sourceId ? { threadId, messageId: sourceId } : null);
+  }, [threadId]);
+  const handleComposerSubmit = (content: RichContent) => {
+    if (editingSource?.threadId !== threadId) return send(content);
+    setSubmittingEdit(true);
+    return resendEditedMessage(editingSource.messageId, content).then((accepted) => {
+      if (accepted) setEditingSource((current) => current === editingSource ? null : current);
+      return accepted;
+    }).finally(() => setSubmittingEdit(false));
+  };
   const handleSendImage = useCallback((url: string) => {
     richRef.current?.insertImage(url);
     richRef.current?.focus();
@@ -666,8 +670,6 @@ export function ChatView({
   // ④ AI 消息：编辑 / 检查点 / 分支（回调用 latest-ref 兜住，保持 memo 稳定）
   const editMessageRef = useRef(editMessage);
   editMessageRef.current = editMessage;
-  const sendRef = useRef(send);
-  sendRef.current = send;
   const createCheckpointRef = useRef(createCheckpoint);
   createCheckpointRef.current = createCheckpoint;
   const messagesUpToRef = useRef(messagesUpTo);
@@ -702,6 +704,23 @@ export function ChatView({
   const [showTables, setShowTables] = useState(false);
   // 手机端会话工具浮层（≤720px 时功能按钮组收进浮标；桌面 display:contents 布局不变）
   const [headToolsOpen, setHeadToolsOpen] = useState(false);
+  const [cacheClearOpen, setCacheClearOpen] = useState(false);
+  const chatHeadRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!isMobileViewport || !headToolsOpen) return;
+    const onOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !chatHeadRef.current?.contains(event.target)) setHeadToolsOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHeadToolsOpen(false);
+    };
+    window.addEventListener("pointerdown", onOutside);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [headToolsOpen, isMobileViewport]);
   // 对话区交互模式（2026-11-09）：剧情 / 私聊 / 群聊共用原本的对话界面，不用弹窗。
   const [showMediaInsert, setShowMediaInsert] = useState(false);
   // 关掉多元数据弹窗后定妆才完成：先暂存结果，弹小窗让用户确认插入，再自动定位到该角色行。
@@ -893,7 +912,7 @@ export function ChatView({
           放开把文件加到对话（图片 / 媒体 / 任意文档）
         </div>
       )}
-      <div className="chat-view-head">
+      <div className="chat-view-head" ref={chatHeadRef}>
         {onBack && <button className="back-btn" onClick={onBack}>← 返回</button>}
         <h1>{repo?.name ?? "想生成什么？"}</h1>
         {!repo ? (
@@ -912,7 +931,11 @@ export function ChatView({
           <>
             {/* 三组化（2026-10-28 P1-5）：工作方式 / 生成开关 / 会话维护。
                 宽屏（≥1280px）关键项「图标＋短文字」，1280 以下退回纯图标；激活色只给真正的开启态。 */}
-            <div className={`head-tools${headToolsOpen ? " open" : ""}`}>
+            <div className={`head-tools${headToolsOpen ? " open" : ""}`} onClick={(event) => {
+              if (isMobileViewport && event.target instanceof Element && event.target.closest("button:not(:disabled)")) {
+                setHeadToolsOpen(false);
+              }
+            }}>
             <div className="head-tool-group" style={{ marginLeft: "auto" }} role="group" aria-label="工作方式">
             {/* 对话/画布视图切换（功能栏同款 icon-only，-><- 图标） */}
             <button
@@ -1023,6 +1046,7 @@ export function ChatView({
             )}
             {/* 会话维护组：宽屏扁平铺开，窄屏收进「更多」浮层（压缩/诊断/导入导出/清除） */}
             <div className="head-tool-group head-tools-more" role="group" aria-label="会话维护">
+            <ReadOnlyDelegationButton onClick={() => setShowDelegation(true)} />
             <button
               className="btn icon-only"
               onClick={() => {
@@ -1040,7 +1064,7 @@ export function ChatView({
               <span className="head-tool-text">压缩</span>
             </button>
             {/* Narrative CI：剧情一致性诊断（非阻断，图标 + 待处置徽标，点击展开浮层） */}
-            {repo && <NarrativeCiPanel outputDir={settings.outputDir} repoId={repo.id} />}
+            {repo && <NarrativeCiPanel key={`${repo.id}:${settings.outputDir}`} outputDir={settings.outputDir} repoId={repo.id} />}
             <button
               className="btn icon-only"
               onClick={() => {
@@ -1080,11 +1104,11 @@ export function ChatView({
             <button
               className="btn icon-only"
               onClick={() => {
-                if (interactionMode === "story") clearCache();
+                if (interactionMode === "story") setCacheClearOpen(true);
                 else void clearChatRoom();
               }}
               disabled={interactionMode === "story"
-                ? (compacting || !!streamingId)
+                ? (compacting || clearingCache || !!streamingId)
                 : (chatMaintenanceBusy || chatRoomBusy)}
               title={interactionMode === "story"
                 ? "清除缓存：清空当前对话内容并删除本仓库上传的参考图（reference 文件夹）；资产库与知识库保留"
@@ -1189,6 +1213,7 @@ export function ChatView({
               <CanvasStageFlow
                 repo={repo}
                 settings={settings}
+                workflowExecutionUrl={workflowExecutionUrl}
                 messages={messages}
                 displayRegex={displayRegex}
                 onGenerated={() => void reloadFromSnapshot()}
@@ -1196,9 +1221,9 @@ export function ChatView({
                 onDeleteMessage={(id) => deleteMessage(id)}
                 onSelectActivePreset={(name) => update({ activePresetName: name })}
                 streamingId={streamingId}
-                onDraftSubmit={(prompt) => send(
-                  { parts: [{ type: "text", text: prompt }], text: prompt, images: [] },
-                )}
+                onDraftSubmit={(prompt) => {
+                  send({ parts: [{ type: "text", text: prompt }], text: prompt, images: [] });
+                }}
                 onInsertInspiration={(card) => {
                   // 右键灵感卡「插入对话」→ 输入框图片栏 9:16 卡片；发送时封面图走原始 URL、文本带灵感卡语义
                   richRef.current?.insertInspirationCard({
@@ -1533,6 +1558,7 @@ export function ChatView({
                   title="移回输入框编辑"
                   aria-label="编辑排队消息"
                   onClick={() => {
+                    setEditingSource(null);
                     richRef.current?.replaceContent(q.content);
                     cancelQueued(q.id);
                   }}
@@ -1546,7 +1572,21 @@ export function ChatView({
             ))}
           </div>
         )}
+        {editingSource?.threadId === threadId && (
+          <div className="queue-row">
+            <span className="queue-row-text">{submittingEdit ? "正在保存编辑" : "发送后撤回原消息及其后的对话"}</span>
+            <button className="queue-row-del" type="button" aria-label="取消编辑" title="取消编辑"
+              disabled={submittingEdit}
+              onClick={() => {
+                setEditingSource(null);
+                richRef.current?.replaceContent({ parts: [], text: "", images: [] });
+              }}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
         <RichInput
+          key={threadId}
           ref={richRef}
           height={chatInput.height}
           threadId={threadId}
@@ -1563,7 +1603,8 @@ export function ChatView({
           <button
             className="btn icon-only chat-upload-btn"
             type="button"
-            title="上传图片/文件（也可直接粘贴或拖进输入框）"
+            aria-label="插入文件"
+            title="插入图片或文件（也可直接粘贴或拖进输入框）"
             onClick={() => richRef.current?.openFilePicker()}
           >
             <Plus size={18} />
@@ -1592,7 +1633,7 @@ export function ChatView({
             // 🔴 把渠道卡摊开成"每模型一项"（2026-12-01 用户报障）：
             // 号池一张卡挂多个模型，早先在选择器里只显示一个卡名，
             // 用户根本选不到里面的具体模型。
-            items={expandChatModelCards(settings.chatModels).map((m) => ({
+            items={expandChatModelCards(pickerChatModels).map((m) => ({
               id: m.id ? entryValue(m.id, m.modelName) : m.modelName,
               name: m.name,
               // 只标「视觉」：这个选择器本身就是选对话模型，
@@ -1606,7 +1647,7 @@ export function ChatView({
             // 「地址一致但模型名不一致的帮忙放在一起」——分组规则见
             // `lib/modelGrouping.ts` 的文档。先摊开再分组，
             // 否则组里仍然只有一个卡名。
-            groups={groupChatModels(expandChatModelCards(settings.chatModels)).map((group) => ({
+            groups={groupChatModels(expandChatModelCards(pickerChatModels)).map((group) => ({
               title: group.title,
               subtitle: group.subtitle,
               items: group.items.map((m) => ({
@@ -1647,6 +1688,7 @@ export function ChatView({
             emptyHint="未配置生图模型（去设置添加）"
             onPick={(id) => { setModelId(id); update({ activeImageModelId: id }); }}
           />
+          <ChatExtraControls>
           {/* 🔴 生成音频（2026-12-01 用户要求）：
               位置明确要求「生图和生成视频按钮的中间」。
               以前没有这一类，`audioModels` 是这次新加的设置项。 */}
@@ -1666,6 +1708,19 @@ export function ChatView({
             emptyHint="未配置视频模型（去设置添加）"
             onPick={(id) => update({ activeVideoModelId: id })}
           />
+          {canChooseExecution && (
+            <ModelSwitcher
+              icon={<Server size={18} />}
+              label="执行机台"
+              items={listMachines(settings).filter(({ url }) => !!url).map(({ id, name }) => ({
+                id, name: id === DEFAULT_MACHINE_ID ? "跟随默认机台" : name,
+              }))}
+              activeId={executionMachine.id}
+              emptyHint="未配置 ComfyUI 机台（去设置的路径与代理添加）"
+              usageHint="只切换后续工作流的执行地址；画布留在原机。远程机需有工作流用到的模型、节点与输入文件。"
+              onPick={setCreativeMachineId}
+            />
+          )}
           <SizeSwitcher
             aspect={generationPreferences.aspect}
             resTier={generationPreferences.resTier}
@@ -1707,6 +1762,7 @@ export function ChatView({
               onPick={(id) => update({ activeAgentId: id === "none" ? "" : id })}
             />
           )}
+          </ChatExtraControls>
           {(streamingId || wfRunning || !!slowWatchPromptId) ? (
             <>
               {(wfRunning || !!slowWatchPromptId) && wfProgress !== null && (
@@ -1723,10 +1779,10 @@ export function ChatView({
                 className="btn primary chat-send-btn"
                 title={streamingId ? "加入消息队列，当前 Agent 完成后按序处理" : "发送下一轮对话；ComfyUI 继续在后台运行"}
                 onClick={() => richRef.current?.submit()}
-                disabled={!hasText}
+                disabled={!hasText || submittingEdit}
               >
                 <Send size={16} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                发送
+                <span>发送</span>
               </button>
               <button className="btn danger chat-stop-btn" title="仅停止当前生成，不发送" onClick={stopGenerating}>
                 <X size={16} style={{ marginRight: 6, verticalAlign: "-2px" }} />
@@ -1734,9 +1790,9 @@ export function ChatView({
               </button>
             </>
           ) : (
-            <button className="btn primary chat-send-btn" onClick={() => richRef.current?.submit()} disabled={!hasText}>
+            <button className="btn primary chat-send-btn" onClick={() => richRef.current?.submit()} disabled={!hasText || submittingEdit}>
               <Send size={16} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-              发送
+              <span>发送</span>
             </button>
           )}
         </div>
@@ -1835,6 +1891,10 @@ export function ChatView({
           onClose={() => setShowKnowledge(false)}
         />
       )}
+      {showDelegation && (
+        <ReadOnlyDelegationDialog agents={agents} chat={chat} outputLang={settings.genLang}
+          uiLang={settings.uiLang} onClose={() => setShowDelegation(false)} />
+      )}
       {showArchives && (
         <ChatArchiveModal
           threadId={interactionMode === "story" ? threadId : chatThreadId}
@@ -1851,6 +1911,22 @@ export function ChatView({
           danger
           onConfirm={() => confirmReq.resolve(true)}
           onCancel={() => confirmReq.resolve(false)}
+        />
+      )}
+      {(cacheClearOpen || clearCacheError) && (
+        <ChatCacheClearDialog
+          workName={repo?.name || "当前作品"}
+          mobile={isMobileViewport}
+          busy={clearingCache}
+          error={clearCacheError}
+          onConfirm={() => void clearCache().then((cleared) => {
+            setCacheClearOpen(false);
+            if (cleared) showToast("缓存已清除", "success");
+          })}
+          onClose={() => {
+            setCacheClearOpen(false);
+            dismissClearCacheError();
+          }}
         />
       )}
       {showPromptTemplates && (

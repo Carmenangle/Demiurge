@@ -81,6 +81,10 @@ def install(app: FastAPI, token: str) -> None:
 
     @app.middleware("http")
     async def _require_local_token(request: Request, call_next):
+        from app.services.lan_pairing import paired
+
+        if paired(request.scope):
+            return await call_next(request)
         if request.url.path == BOOTSTRAP_PATH:
             return await call_next(request)
         supplied = request.headers.get(HEADER_NAME, "") or request.cookies.get(COOKIE_NAME, "")

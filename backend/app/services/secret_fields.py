@@ -5,6 +5,8 @@
 - user-state 写入：空密钥不得覆盖盘上非空值（`keep_stored_secrets`）；
 - 手机本机模型写入：同一护栏（`services/mobile_local_models`）。
 """
+from urllib.parse import urlsplit, urlunsplit
+
 SECRET_KEYS = frozenset({
     "apiKey",
     "hfToken",
@@ -18,6 +20,40 @@ SECRET_KEYS = frozenset({
 })
 MODEL_LIST_KEYS = ("chatModels", "imageModels", "videoModels", "vlmPresets", "embedPresets")
 MODEL_OBJ_KEYS = ("embedModel", "vlmModel")
+
+_SECRET_NAMES = frozenset({
+    *(key.lower() for key in SECRET_KEYS),
+    "key", "token", "authorization", "password", "secret", "cookie", "cookies", "headers",
+    "accesskey", "accesstoken", "refreshtoken", "credentials", "credentialmeta",
+})
+
+
+def _normalized_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+def _is_secret(key: str) -> bool:
+    name = _normalized_key(key)
+    return name in _SECRET_NAMES or name.endswith(("apikey", "secret", "token", "password"))
+
+
+def public_projection(value: object, key: str = "") -> object:
+    """Remove sensitive structured fields and URL authentication from shared state."""
+    if isinstance(value, dict):
+        return {name: public_projection(item, name)
+                for name, item in value.items() if not _is_secret(name)}
+    if isinstance(value, list):
+        return [public_projection(item, key) for item in value]
+    if isinstance(value, str) and _normalized_key(key).endswith("url"):
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return ""
+        if parsed.scheme in ("http", "https") and (
+            parsed.username is not None or parsed.query or parsed.fragment
+        ):
+            return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+    return value
 
 
 def keep_stored_secrets(incoming: object, stored: object, key: str = "") -> object:

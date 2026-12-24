@@ -40,7 +40,8 @@ export function useWorkflowResume({
     const resume = async () => {
       for (let i = 0; i < 40 && !loadedRef.current; i++) await new Promise((r) => setTimeout(r, 100));
       if (!alive) return;
-      const list = workflowRuntime.list();
+      const list = await workflowRuntime.recoverList();
+      if (!alive) return;
       for (const p of list) {
         const action = workflowRuntime.recoveryAction(p, resumedRef.current);
         if (action === "skip") continue;  // 本会话已处理过，不重复

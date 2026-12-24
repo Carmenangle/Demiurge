@@ -73,6 +73,7 @@ export function isOllamaEndpoint(baseUrl: string): boolean {
 
 export interface ChatModel {
   id?: string;        // 多模型列表里的唯一 id（单模型旧数据可无）
+  enabled?: boolean;
   displayName?: string;
   source?: ChatModelSource; // 旧数据无此字段 ⇒ 按 baseUrl/ggufPath 推断
   apiKey: string;
@@ -675,6 +676,8 @@ export interface Settings {
   liquidGlass: LiquidGlassSettings; // 液态玻璃独立主题的全套外观配置（其他主题忽略）
   chatModels: ChatModel[];          // 对话模型（可多个供应商）
   activeChatModelId?: string;       // 当前选中的对话模型 id
+  videoDirectorModel?: string;      // 独立视频导演引用的对话模型卡 id，空串关闭
+  videoDirectorProfile?: "" | "kling_4_5";
   providerProfileSemanticsVersion?: number; // v2 起只保留用户明确选择，禁止按模型名猜 wire
   embedModel: EmbedModel;  // 知识库 RAG 嵌入模型（选中存档的运行时镜像）
   embedPresets?: EmbedPreset[];   // 嵌入模型存档库
@@ -1162,6 +1165,9 @@ function migrate(s: Record<string, unknown>): Settings {
   merged.theme = normalizeTheme(s.theme);
   merged.uiLang = normalizeUiLang(s.uiLang);
   merged.genLang = normalizeGenLang(s.genLang);
+  merged.videoDirectorModel = typeof s.videoDirectorModel === "string" ? s.videoDirectorModel : undefined;
+  merged.videoDirectorProfile = s.videoDirectorProfile === "kling_4_5" || s.videoDirectorProfile === ""
+    ? s.videoDirectorProfile : undefined;
   merged.liquidGlass = normalizeLiquidGlass(s.liquidGlass);
   merged.styleLoraGroups = normalizeStyleLoraGroups(s.styleLoraGroups);
   merged.streamOutput = s.streamOutput === true;

@@ -350,6 +350,58 @@ def _temporal_process_errors(prompt: str, scene: Mapping[str, object]) -> list[s
     return []
 
 
+def _anima_subject(scene: Mapping[str, object]) -> tuple[str, bool]:
+    actor_count, count_word = _multi_actor_count(scene)
+    plural = actor_count >= 2
+    subject = "The primary adult woman" if not plural else (
+        "The two adult characters" if actor_count == 2 else f"The {count_word} adult characters"
+    )
+    if scene.get("initial_frame") and not plural:
+        gender = next(iter(_contract_subject_genders(scene)), "")
+        subject = {"女": "The primary adult woman", "男": "The primary adult man"}.get(
+            gender, "The primary subject",
+        )
+    return subject, plural
+
+
+def _anima_fallback_description(
+    scene: Mapping[str, object], facts: list[str],
+) -> str:
+    """兜底自然句：不复述整行 tags，只保留取景、光线与真实动作事实。"""
+    subject, _plural = _anima_subject(scene)
+    camera = _scene_camera_tag(scene) or "medium shot"
+    actions: list[str] = []
+    for fact in facts:
+        cleaned = str(fact).strip(" ,.;")
+        if cleaned and _is_action_fact(cleaned) and not re.match(r"^wearing\b", cleaned, re.I):
+            actions.append(cleaned)
+    for tag in _scene_action_tags(scene):
+        cleaned = str(tag).strip(" ,.;")
+        if cleaned and _is_action_fact(cleaned):
+            actions.append(cleaned)
+    actions = list(dict.fromkeys(actions))
+    count_tags: list[str] = []
+    lighting_tag = ""
+    for fact in facts:
+        cleaned = str(fact).strip(" ,.;")
+        if re.fullmatch(r"(?:\d+\s*(?:girl|boy)s?|solo|no humans)", cleaned, re.I):
+            count_tags.append(cleaned)
+        elif (
+            count_tags and not lighting_tag
+            and re.search(r"\blight(?:ing)?\b", cleaned, re.I)
+        ):
+            lighting_tag = cleaned
+    core = [*count_tags, *([lighting_tag] if lighting_tag else [])]
+    sentence = (
+        f"The frame holds {subject[0].lower() + subject[1:]} in a {camera}, with "
+        + (f"{', '.join(core)}, " if core else "")
+        + "directional light and a layered background"
+    )
+    if actions:
+        sentence += f", while {', '.join(actions)}"
+    return sentence + "."
+
+
 def _anima_content_description(
     scene: Mapping[str, object], facts: list[str], *, include_actions: bool = True,
 ) -> str:
@@ -360,11 +412,7 @@ def _anima_content_description(
     # 单人定格帧会被写成 `The two adult characters is …`（2026-09-19 实锤）。
     # ⚠ 复数主语配 `is` 是语法破损（2026-09-20 真机 L1/L3 成稿实锤）⇒ 动词跟着数走。
     # 2026-09-20 第 24 刀：三人以上不得再写 `The two adult characters`（0 人措辞也按同一函数）。
-    actor_count, count_word = _multi_actor_count(scene)
-    plural = actor_count >= 2
-    subject = "The primary adult woman" if not plural else (
-        "The two adult characters" if actor_count == 2 else f"The {count_word} adult characters"
-    )
+    subject, plural = _anima_subject(scene)
     sentences: list[str] = []
     # 2026-09-20 第 27 刀（用户实锤病句）：`depicted with` 后面只能接**名词短语 / 独立主格**
     # （`both palms pressed against her own buttocks` 是独立主格，合法），接动名词会产出
@@ -444,8 +492,6 @@ def _anima_scene_fallback(scene: Mapping[str, object]) -> str:
         (r"孤儿院.{0,6}门|门.{0,6}孤儿院", "orphanage entrance"),
         (r"院长.{0,12}(?:不安|迟疑|惶然|恐惧)|(?:不安|迟疑|惶然).{0,12}院长",
          "anxious matron"),
-        (r"(?:搬|卸).{0,12}木箱|木箱.{0,12}(?:搬|卸)|搬下|搬到|卸下|卸货",
-         "unloading a wooden medicine crate"),
         (r"跳下", "jumping down from the cart"),
         (r"尘土|扬尘", "dust in the air"),
     )
@@ -530,7 +576,7 @@ def _anima_scene_fallback(scene: Mapping[str, object]) -> str:
                 "herbs while the anxious matron and mule cart recede into softer layers."
             )
         else:
-            description = _anima_content_description(scene, content_tags)
+            description = _anima_fallback_description(scene, content_tags)
         content = f"{content.rstrip(',. ')}. {description}"
     return _normalize("anima_tags", content, scene)
 

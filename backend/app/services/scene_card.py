@@ -5,25 +5,37 @@
 - 只认正文里写出的建筑/陈设/方位/光线/颜色；
 - 没有方位的固定物标 `unspecified`，不猜；
 - 机位缺失时给 establishing shot 默认值并标 `inferred`；
-- `build_scene_prompt` 只拼环境，不写人物/动作。
+- `build_scene_prompt` 使用斜俯全景；按用途补充的布景与正文事实分别编写。
 """
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Iterable, Sequence
 
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
 
 # 地点类型：先匹配长词，避免「礼堂」被「厅」抢走。
 _SPACE_TYPES: tuple[tuple[str, str], ...] = (
+    ("洞内", "natural rock cave"), ("岩洞", "natural rock cave"), ("石洞", "natural rock cave"),
+    ("洞天", "natural rock cave"), ("石窟", "natural rock cave"), ("洞穴", "natural rock cave"),
+    ("洞窟", "natural rock cave"), ("石室", "stone chamber"), ("石房", "stone chamber"),
+    ("瀑布", "outdoor waterfall and rocky terrain"), ("山脚", "outdoor mountain foothills"),
+    ("山林", "forested outdoor terrain"), ("河岸", "outdoor riverbank"),
     ("旧仓库", "warehouse"), ("仓库", "warehouse"), ("礼堂", "ceremony hall"),
     ("教堂", "chapel"), ("卧室", "bedroom"), ("房间", "room"),
-    ("走廊", "corridor"), ("过道", "corridor"), ("庭院", "courtyard"),
+    ("庭院回廊", "courtyard with a covered walkway"), ("庭院", "courtyard"),
+    ("走廊", "corridor"), ("过道", "corridor"),
     ("花园", "garden"), ("街巷", "alley"), ("街道", "street"),
     ("车厢", "train carriage"), ("船舱", "ship cabin"), ("办公室", "office"),
-    ("教室", "classroom"), ("酒吧", "bar"), ("浴室", "bathroom"),
+    ("教室", "classroom"), ("酒吧", "bar"), ("淋浴间", "shower room"),
+    ("浴室", "bathroom"), ("卫生间", "bathroom"), ("盥洗室", "bathroom"),
+    ("主卧", "primary bedroom"), ("次卧", "secondary bedroom"),
+    ("客厅", "living room"), ("书房", "study"), ("餐厅", "dining room"),
     ("厨房", "kitchen"), ("大厅", "hall"), ("地下室", "basement"),
     ("阁楼", "attic"), ("码头", "dock"), ("车站", "station"),
+    ("沙丘", "desert dunes"), ("沙漠", "desert"), ("海面", "open sea"),
+    ("战壕", "outdoor trench"),
 )
 
 # 建筑固定结构。
@@ -31,29 +43,45 @@ _ARCHITECTURE: tuple[tuple[str, str], ...] = (
     ("侧门", "side door"), ("门框", "door frame"), ("木门", "wooden door"),
     ("大门", "main door"), ("门口", "doorway"), ("拱门", "archway"),
     ("窗户", "window"), ("窗", "window"), ("墙壁", "wall"), ("墙", "wall"),
+    ("岩壁", "rock wall"), ("石壁", "rock wall"), ("山崖", "cliff face"),
     ("房梁", "ceiling beam"), ("横梁", "beam"), ("柱子", "pillar"),
-    ("台阶", "steps"), ("楼梯", "staircase"), ("地板", "floor"),
+    ("台阶", "steps"), ("木阶", "steps"), ("楼梯", "staircase"), ("地板", "floor"),
     ("天花板", "ceiling"), ("帷幔", "drapery"), ("窗帘", "curtain"),
     ("吊灯", "chandelier"), ("壁灯", "wall lamp"), ("烛台", "candlestick"),
     ("栏杆", "railing"), ("梯子", "ladder"), ("壁炉", "fireplace"),
+    ("布面隔板", "fabric cubicle partitions"), ("荧光灯", "fluorescent ceiling lights"),
 )
 
 # 可移动但固定摆位的陈设/道具。
 _FIXED_PROPS: tuple[tuple[str, str], ...] = (
-    ("木板台", "wooden platform"), ("台子", "platform"), ("舞台", "stage"),
+    ("半圆形镜面", "large upright semicircular glass display"),
+    ("透明隔面", "full-height upright transparent partition"),
+    ("救生艇", "lifeboat with a long open hull and visible interior"),
+    ("临时救生筏", "small makeshift flotation raft"), ("木筏", "flat wooden raft"),
+    ("铁板桥", "iron plate footbridge"), ("石床", "stone bed"), ("石凳", "stone seats"),
+    ("石碣", "upright stone tablet"), ("石碗", "stone bowls"), ("石盆", "stone basins"),
+    ("樽罍", "ceramic vessels"), ("石案", "stone worktable"),
+    ("石灶", "stone hearth"), ("锅灶", "hearth"), ("格子间", "cubicles"), ("工位", "workstations"),
+    ("显示器", "computer monitors"), ("键盘", "keyboards"), ("滚轮椅", "rolling office chairs"),
+    ("账单", "paper bills"), ("便签", "sticky notes"), ("文件架", "document trays"),
+    ("木板台", "wooden platform"), ("台子", "platform"), ("高台", "platform"), ("舞台", "stage"),
     ("红毯", "red carpet"), ("地毯", "carpet"), ("长桌", "long table"),
     ("桌子", "table"), ("床头柜", "nightstand"), ("柜子", "cabinet"),
+    ("铜水盆", "copper water basins"),
     ("床", "bed"), ("镜子", "mirror"), ("花桶", "flower bucket"),
     ("花篮", "flower basket"), ("长椅", "bench"), ("十字架", "cross"),
     ("祭坛", "altar"), ("蜡烛", "candles"), ("白纱", "white drapery"),
     ("花环", "flower garland"), ("屏风", "folding screen"),
+    ("玻璃隔断", "glass partition"), ("花洒", "showerhead"), ("浴缸", "bathtub"),
+    ("洗手台", "washbasin"), ("炉灶", "stove"), ("灶台", "stove"),
+    ("水槽", "sink"), ("橱柜", "kitchen cabinet"), ("冰箱", "refrigerator"),
 )
 
 # 方位：长词优先。
 _POSITIONS: tuple[tuple[str, str], ...] = (
     ("左侧", "left"), ("左边", "left"), ("左方", "left"), ("左面", "left"),
     ("右侧", "right"), ("右边", "right"), ("右方", "right"), ("右面", "right"),
-    ("中央", "center"), ("中间", "center"), ("正中", "center"),
+    ("正当中", "center"), ("中央", "center"), ("中间", "center"), ("正中", "center"),
     ("尽头", "back"), ("深处", "back"), ("门口", "entrance"),
     ("入口", "entrance"), ("门前", "entrance"), ("窗边", "window side"),
     ("窗前", "window side"), ("墙角", "corner"), ("上方", "upper area"),
@@ -131,9 +159,92 @@ _DOOR_ITEMS = {"wooden door", "main door", "doorway", "archway", "side door"}
 _PATH_CUES = ("红毯", "地毯", "台阶", "楼梯", "走廊", "过道", "通道")
 _LANDMARK_MARKER = "同场景地标："
 
+_ROOM_TYPES = {
+    "bedroom", "primary bedroom", "secondary bedroom", "shower room", "bathroom", "living room", "study", "dining room",
+    "kitchen", "corridor", "office", "classroom", "hall", "basement", "attic",
+}
+_ROOM_NAMES = {name: kind for name, kind in _SPACE_TYPES if kind in _ROOM_TYPES}
+_ROOM_LABELS = "|".join(sorted(_ROOM_NAMES, key=len, reverse=True))
+_ROOM_LOCALE_RE = re.compile(rf"(?P<site>.*?)(?P<room>{_ROOM_LABELS})(?:里面|内部|里|内|中)?$")
+_ROOM_THRESHOLD_RE = re.compile(rf"(?:{_ROOM_LABELS})(?:门口|门边|门前|门外)$")
+_ROOM_EVIDENCE_RE = re.compile(
+    rf"(?:进入|进了|走进|走入|来到|回到|走到|步入|到了|去了|在|于)"
+    rf"\s*(?P<arrival>{_ROOM_LABELS})(?!门外|外|方向)"
+    rf"|(?P<setting>{_ROOM_LABELS})(?:里|内|中)(?!外)"
+)
+_ROOM_CONTINUATION_LOCALES = {"", "室内", "屋内", "房间", "房间内", "房间里", "屋里", "原地", "同一地点"}
+_ROOM_TRANSIENT_RE = re.compile(r"^(?:另一间|另一处|另一个|隔壁|这里|那里)")
+_RESIDENCE_RE = re.compile(r"(?:家|住宅|住所|住处|公寓|别墅|宅邸)$")
+_ROOM_DIALOGUE_RE = re.compile(r"[「『“][\s\S]*?[」』”]")
+_ROOM_SITE_IN_PROSE_RE = re.compile(
+    r"(?:^|[。；;，,\n：:]|走进|来到|回到|进入|在)\s*"
+    r"(?P<site>[\w]{1,12}?(?:家|住宅|住所|住处|公寓|别墅|宅邸))(?:里)?的$"
+)
+
+
+def _room_site(label: str) -> str:
+    return re.sub(r"(?:住宅|住所|住处)$", "", label.strip(" /／>＞·的"))
+
+
+def resolve_scene_locale(locale: str, evidence: str, previous: str, *, require_room_evidence: bool = False) -> str:
+    """用本镜地点和原文落到最小房间，省略地点的续镜才沿用前镜。"""
+    label = unicodedata.normalize("NFKC", locale).strip()
+    inherited = _ROOM_LOCALE_RE.fullmatch(previous)
+    prior_site = inherited["site"] if inherited else previous if _RESIDENCE_RE.search(previous) else ""
+    named = _ROOM_LOCALE_RE.fullmatch(label)
+    evidence = _ROOM_DIALOGUE_RE.sub(lambda match: " " * len(match[0]), evidence)
+    observed = next(reversed(list(_ROOM_EVIDENCE_RE.finditer(evidence))), None)
+    if require_room_evidence:
+        threshold = _ROOM_THRESHOLD_RE.search(label)
+        cue = named["room"] if named else threshold[0] if threshold else ""
+        if cue and cue not in evidence and cue not in previous:
+            label, named = "", None
+    if observed and (named or label in _ROOM_CONTINUATION_LOCALES or _RESIDENCE_RE.search(label)):
+        site_match = _ROOM_SITE_IN_PROSE_RE.search(evidence[:observed.start()])
+        observed_site = site_match["site"] if site_match else ""
+        labelled_site = named["site"] if named else label if _RESIDENCE_RE.search(label) else ""
+        site = _room_site(labelled_site or observed_site or prior_site)
+        return "/".join(filter(None, (site, observed["arrival"] or observed["setting"])))
+    if named:
+        site = _room_site(named["site"] or prior_site)
+        return "/".join(filter(None, (site, named["room"])))
+    if label in _ROOM_CONTINUATION_LOCALES:
+        return previous
+    if inherited and _room_site(label) == _room_site(inherited["site"]):
+        return previous
+    return label
+
+
+def scene_location_identity(locale: str) -> str:
+    """地点身份与回合内的镜头序号分离，保留场所和房间限定词。"""
+    label = unicodedata.normalize("NFKC", locale).strip().casefold()
+    if label in _ROOM_CONTINUATION_LOCALES or _ROOM_TRANSIENT_RE.search(label) or _RESIDENCE_RE.search(label):
+        return ""
+    room = _ROOM_LOCALE_RE.fullmatch(label)
+    if room:
+        return "/".join(filter(None, (_room_site(room["site"]), room["room"])))
+    return label
+
+
+def room_entry_offset(evidence: str, locale: str) -> int | None:
+    """返回正文中新房间的定场句起点，用于裁开同一段中的两个场景。"""
+    room = _ROOM_LOCALE_RE.fullmatch(locale)
+    if room is None:
+        return None
+    prose = _ROOM_DIALOGUE_RE.sub(lambda match: " " * len(match[0]), evidence)
+    for match in reversed(list(_ROOM_EVIDENCE_RE.finditer(prose))):
+        if (match["arrival"] or match["setting"]) == room["room"]:
+            return max(prose.rfind(mark, 0, match.start()) for mark in "。！？!?；;\n") + 1
+    return None
+
 
 def _sentences(text: str) -> list[str]:
     return [part.strip() for part in _SENTENCE_SPLIT_RE.split(text or "") if part.strip()]
+
+
+def without_scene_dialogue(text: str) -> str:
+    """场景图使用观察到的空间，保留换行以区分环境段落。"""
+    return _ROOM_DIALOGUE_RE.sub(" ", text)
 
 
 def _first_match(text: str, table: Iterable[tuple[str, str]]) -> str:
@@ -196,6 +307,13 @@ def _relation_position(sentence: str, cue: str) -> str:
     if hit is None:
         return ""
     target = hit.group(1).strip()
+    if cue in ("红毯", "地毯"):
+        origin = re.match(r"(?:是)?从([^，。；]{1,16}?)(?:一直)?(?:铺到|通向|延伸到|一直到)", tail)
+        if origin and "门" in origin.group(1):
+            origin_label = _first_match(origin.group(1), _ARCHITECTURE) or "entrance"
+            if any(mark in target for mark in ("台阶", "木阶")) and _first_match(target, _FIXED_PROPS) == "platform":
+                place = "central platform" if _nearest_position(target, 0) == "center" else "platform"
+                return f"from the {origin_label} to the steps of the {place}"
     target_prop = _first_match(target, _FIXED_PROPS) or _first_match(target, _ARCHITECTURE)
     if target_prop == "platform" and "木板" in target:
         target_prop = "wooden platform"
@@ -241,15 +359,70 @@ def _condition_for(sentence: str, start: int) -> str:
     return _first_match(sentence[clause_start:clause_end], _CONDITION_CUES)
 
 
+_RELATIVE_SUFFIX = (
+    ("左侧", "to the left of"), ("左边", "to the left of"),
+    ("右侧", "to the right of"), ("右边", "to the right of"),
+    ("下方", "beneath"), ("下面", "beneath"), ("下", "beneath"),
+    ("上方", "above"), ("上面", "on top of"), ("上", "on top of"),
+    ("后面", "behind"), ("前面", "in front of"), ("正对面", "opposite"), ("对面", "opposite"),
+    ("旁边", "beside"), ("旁", "beside"), ("边", "beside"),
+)
+_GEOGRAPHIC_REFERENCES = (
+    ("岩壁", "rock wall"), ("石壁", "rock wall"), ("崖", "cliff face"), ("案", "worktable"),
+    ("岩缝", "rock fissure"), ("石缝", "rock fissure"), ("石窍", "rock fissure"),
+)
+_REFERENCE_ITEMS = sorted(
+    (*_ARCHITECTURE, *_FIXED_PROPS, *_GEOGRAPHIC_REFERENCES), key=lambda pair: -len(pair[0]),
+)
+_BESIDE_PREFIX = re.compile(r"^(?:紧贴|贴着|靠着|靠在|紧靠|紧挨|挨着|傍|靠)(?:那张|那面|这面)?")
+_FACING_PREFIX = re.compile(r"^(?:正对着?|面对着?|朝向)")
+_POSITION_PREFIX = re.compile(r"^(?:放|摆|立|设|位于|就在)?在?")
+_POSSESSION_SUFFIX = re.compile(r"(?:摆着|放着|立着|摆有|放有|有|设有|是一|搁着)(?:一[件只把张块座排对组])?$")
+_POSITIONED_OBJECT = ("摆着", "放着", "立着", "摆有", "放有", "有", "设有", "是一", "搁着")
+
+
+def _object_relative_position(clause: str, cue: str, start: int) -> str:
+    """Resolve a position against the physical object named in the same clause."""
+    before, after = clause[:start], clause[start + len(cue):]
+    attached = _BESIDE_PREFIX.match(after)
+    facing = _FACING_PREFIX.match(after)
+    following = _POSITION_PREFIX.sub("", after, count=1)
+    possession = _POSSESSION_SUFFIX.search(before)
+    preceding = before[:possession.start()] if possession else ""
+    for reference, label in _REFERENCE_ITEMS:
+        if reference == cue:
+            continue
+        if attached and after.startswith(reference, attached.end()):
+            return f"against the {label}"
+        if facing and after.startswith(reference, facing.end()):
+            return f"facing the {label}"
+        for suffix, preposition in _RELATIVE_SUFFIX:
+            target = reference + suffix
+            if (following.startswith(target) and following[len(target):len(target) + 1] not in ("左", "右", "上", "下")
+                    or preceding.endswith(target)):
+                return f"{preposition} the {label}"
+    return ""
+
+
 def _entry(sentence: str, cue: str, english: str, kind: str, start: int) -> dict:
-    position = _relation_position(sentence, cue) or _nearest_position(sentence, start)
+    left, right = _clause_bounds(sentence, start)
+    clause = sentence[left:right]
+    position = _relation_position(sentence, cue) or _object_relative_position(clause, cue, start - left)
+    tail = sentence[start + len(cue):right]
+    is_reference = any(tail.startswith(suffix) and tail[len(suffix):].startswith(_POSITIONED_OBJECT)
+                       for suffix, _ in _RELATIVE_SUFFIX)
+    if not position and not is_reference:
+        position = _nearest_position(sentence, start)
+    if (english in _DOOR_ITEMS and position == "center"
+            and re.search(r"从(?:那扇|这扇|该扇)?$", sentence[:start])):
+        position = "entrance"
     if not position and kind == "architecture" and english in _DOOR_ITEMS:
         position = "entrance"
     return {
         "item": english,
         "kind": kind,
         "position": position or "unspecified",
-        "condition": _condition_for(sentence, start),
+        "condition": "" if english == "wall" else _condition_for(sentence, start),
         "evidence": sentence[:100],
     }
 
@@ -323,6 +496,7 @@ def _actors_present(
 def extract_scene_card(
     window: str, *, scene_key: str = "", locale: str = "", framing: str = "",
     known_actors: Sequence[str] = (), scene_subjects: Sequence[str] = (),
+    room_scoped: bool = False,
 ) -> dict:
     """从场景窗口抽 scene_card（确定性；无证据的项留空/标 inferred）。
 
@@ -400,13 +574,6 @@ def extract_scene_card(
         position = str(entry.get("position") or "")
         if position in layout_keys and position not in layout:
             layout[position] = str(entry["item"])
-    for entry in all_props:
-        item = str(entry["item"])
-        position = str(entry.get("position") or "")
-        for key in layout_keys:
-            if key in position and key not in layout:
-                layout[key] = item
-
     camera_size = _first_match(framing, _CAMERA_SIZE) or "wide"
     camera_angle = _first_match(framing, _CAMERA_ANGLE) or "eye level"
     inferred: list[str] = []
@@ -416,7 +583,8 @@ def extract_scene_card(
         # 正文写「用木板垫高的台子」但没写怎么上去：出图必须给台阶，否则红毯会悬空。
         inferred.append("platform_steps")
 
-    space_type = _first_match(window, _SPACE_TYPES)
+    room = _ROOM_LOCALE_RE.fullmatch(locale) if room_scoped else None
+    space_type = _ROOM_NAMES[room["room"]] if room else _first_match(locale, _SPACE_TYPES) or _first_match(window, _SPACE_TYPES)
     missing: list[str] = []
     if not space_type:
         missing.append("space_type")
@@ -437,12 +605,15 @@ def extract_scene_card(
     do_not_change = list(dict.fromkeys([
         str(entry["item"]) for entry in all_props
     ] + landmarks))
+    overview = _office_overview(window[:1200]) if space_type == "office" else {}
     return {
         "scene_key": scene_key,
         "locale": locale.strip(),
         "window": window[:1200],
         "extractor": "rules",
         "space_type": space_type,
+        **({"overview": overview} if overview else {}),
+        **({"whole_residence_only": True} if room_scoped and not space_type and _RESIDENCE_RE.search(locale) else {}),
         "architecture": architecture,
         "fixed_props": fixed_props,
         "layout": layout,
@@ -471,6 +642,7 @@ def extract_scene_card(
 
 # 家具补足可见细节：只写 bed/nightstand 时，广角图容易把床省掉或画成空房。
 _ITEM_DETAILS: dict[str, str] = {
+    "iron plate footbridge": "iron plate footbridge with a flat deck made from dark gray metal plates",
     "bed": "bed with pillows and blanket",
     "nightstand": "nightstand beside the bed",
     "curtain": "window curtains",
@@ -490,23 +662,113 @@ _ITEM_DETAILS: dict[str, str] = {
 
 _OUTDOOR_SPACE_WORDS = (
     "courtyard", "garden", "street", "alley", "dock", "station", "yard", "field",
-    "forest", "beach", "shore", "square", "plaza", "bridge", "outdoor",
+    "forest", "beach", "shore", "square", "plaza", "bridge", "outdoor", "desert", "open sea",
 )
 
-# 状态词的可视化补写：只写 half-dismantled/half-withered 时，模型仍会画完整门/茂盛树。
-_CONDITION_DETAILS: tuple[tuple[str, str], ...] = (
-    ("half-dismantled",
-     "the half-dismantled door leaf is broken and half missing: jagged planks, "
-     "torn hinges, a large open gap"),
-    ("half-withered",
-     "one side of the tree is bare and dead, dry cracked bark, sparse withered leaves"),
-    ("broken", "shattered with jagged broken edges"),
-    ("worn", "faded surface, scratched and worn edges"),
-    ("ajar", "the door is slightly ajar"),
-    ("open", "the door is wide open"),
-    ("closed", "the door is closed"),
-    ("remaining", "only the remaining frame is left"),
+_REFERENCE_POSITIONS = {
+    "left": "on the left side", "right": "on the right side", "center": "at the center",
+    "entrance": "at the entrance", "back": "at the back", "foreground": "in the foreground",
+    "background": "in the background",
+}
+
+SET_DRESSING_LIMIT = 5
+SCENE_REFERENCE_TILT_DEGREES = 20
+SCENE_OVERVIEW_FIELDS = ("extent", "arrangement", "use", "view")
+
+_OFFICE_OVERVIEW_CUES = (
+    ("extent", r"(?:占据)?整层(?:开阔)?楼面|整层办公室|整层办公区|整片开放办公区",
+     "full open-plan office floor, surrounding office visible beyond the featured workstation"),
+    ("arrangement", r"(?:密集的)?(?:成排|几排|多排|两排)(?:相连的)?(?:格子间|工位|隔板)",
+     "rows of distinct work bays receding from foreground to background"),
+    ("use", r"(?:堆叠的账单|各有滚轮椅|不同程度地摆着便签|桌面各有不同)",
+     "show occupied-looking vacant workstations with visibly varied everyday desk arrangements"),
 )
+
+
+def _office_overview(window: str) -> dict[str, dict[str, str]]:
+    """词表兜底仍须保住办公室的可证范围和重复单元。"""
+    prose = without_scene_dialogue(window)
+    overview = {
+        key: {"text": description, "cue": match[0]}
+        for key, pattern, description in _OFFICE_OVERVIEW_CUES
+        if (match := re.search(pattern, prose))
+    }
+    if route := re.search(r"(?:工位|隔板)之间有一条(?:长)?过道", prose):
+        overview["arrangement"] = {
+            "text": "repeating rows of partitioned workstations on both sides of a continuous main aisle",
+            "cue": route[0],
+        }
+    return overview
+_WEDDING_CUE_RE = re.compile(r"婚礼|婚宴|结婚典礼|成婚典礼|\bwedding\b", re.I)
+_WEDDING_FLOWERS_RE = re.compile(r"鮮花|鲜花|花束|花篮|花环|花饰|\bflowers?\b|\bfloral\b|\bbouquet", re.I)
+_WEDDING_HANGINGS_RE = re.compile(r"挂饰|挂幔|彩带|白纱|帷幔|\bgarland|\bdraper|\bbunting|\bribbon", re.I)
+_NO_DRESSING_RE = re.compile(
+    r"(?:没有|无|不设|不挂|未摆|撤掉|取消|禁止|不得)[^。！？；\n]{0,12}"
+    r"(?:鲜花|花束|花篮|花环|挂饰|挂幔|彩带|白纱|帷幔|装饰|布置)"
+)
+
+
+def _scene_set_dressing(card: dict) -> list[str]:
+    """用独立的布景补全丰富画面，正文卡片仍保留原始地理关系。"""
+    additions = [
+        str(item.get("text") or "").strip()
+        for item in (card.get("set_dressing") or [])
+        if isinstance(item, dict) and str(item.get("text") or "").strip()
+    ]
+    window = without_scene_dialogue(str(card.get("window") or ""))
+    context = f"{card.get('locale') or ''}\n{window}"
+    if _NO_DRESSING_RE.search(context):
+        return []
+    if _WEDDING_CUE_RE.search(context):
+        details = " ".join([context, *additions])
+        if not _WEDDING_FLOWERS_RE.search(details):
+            additions.append("small wedding floral arrangements at the edges of the venue")
+        if not _WEDDING_HANGINGS_RE.search(details):
+            additions.append("light wedding fabric hangings along the venue perimeter")
+    return list(dict.fromkeys(additions))[:SET_DRESSING_LIMIT]
+
+
+def _reference_position(position: str) -> str:
+    if not position or position == "unspecified":
+        return ""
+    return ", ".join(
+        _REFERENCE_POSITIONS.get(part, part if part.startswith(
+            ("from ", "leading to ", "on ", "in ", "near ", "behind ", "inside ", "against ",
+             "along ", "beneath ", "to ", "at ", "next to ", "beside ", "under ", "above ", "opposite ",
+             "below ", "between ", "across ", "over ", "within ", "facing ", "in front of ", "underneath ",
+             "surrounded by "),
+        ) else f"at {part}") for part in (piece.strip() for piece in position.split(";")) if part
+    )
+
+
+def spatial_layout(card: dict, *, include_positions: bool = True) -> list[str]:
+    """Shared geography for the environment image and its video reference."""
+    details = []
+    for item in card.get("relations") or []:
+        details.append(str((item.get("text") if isinstance(item, dict) else item) or "").strip())
+    for entry in [*(card.get("architecture") or []), *(card.get("fixed_props") or [])]:
+        label = str(entry.get("item") or "")
+        position = str(entry.get("position") or "")
+        if label and (include_positions or position.startswith(("from ", "leading to "))):
+            if placement := _reference_position(position):
+                if label in _DOOR_ITEMS and position == "entrance":
+                    placement = "in the wall at the entrance"
+                details.append(f"{label} {placement}")
+    return list(dict.fromkeys(detail for detail in details if detail))
+
+
+def apply_space_context(card: dict, space: dict) -> None:
+    """Use the planned enclosure to disambiguate local objects from the surrounding setting."""
+    kind = space.get("kind")
+    lexical = str(card.get("space_type") or "")
+    if kind == "cave":
+        card["space_type"] = "natural rock cave"
+    elif kind == "outdoor" and not any(word in lexical.lower() for word in _OUTDOOR_SPACE_WORDS):
+        card["space_type"] = "outdoor setting"
+    elif kind == "indoor" and (not lexical or any(word in lexical.lower() for word in _OUTDOOR_SPACE_WORDS)):
+        card["space_type"] = "interior space"
+    if space.get("landmarks"):
+        card["space_brief"] = space["landmarks"]
 
 
 def build_scene_prompt(card: dict, *, style: str = "") -> str:
@@ -515,48 +777,58 @@ def build_scene_prompt(card: dict, *, style: str = "") -> str:
     is_outdoor = any(word in space_type.lower() for word in _OUTDOOR_SPACE_WORDS)
     # 只禁人物，不禁家具：「empty scene」会被模型理解成空房间（真机实锤：卧室只剩床头柜）。
     parts: list[str] = [
-        "unpopulated scene" if is_outdoor else "unpopulated interior",
+        "unpopulated scene" if is_outdoor or not space_type else "unpopulated interior",
         "no people",
         "no characters",
     ]
     if space_type:
         parts.append(space_type)
+    overview = card.get("overview") or {}
+    view = overview.get("view") if isinstance(overview, dict) else None
+    camera_direction = str(view.get("text") or "").strip() if isinstance(view, dict) else ""
+    if isinstance(overview, dict):
+        for key in ("extent", "arrangement", "use"):
+            field = overview.get(key)
+            if isinstance(field, dict) and (text := str(field.get("text") or "").strip()):
+                parts.append(text)
+    if geography := spatial_layout(card):
+        parts.append("fixed spatial layout: " + "; ".join(geography))
+    if brief := str(card.get("space_brief") or "").strip():
+        parts.append(brief)
+    parts.append(
+        "single elevated oblique panorama, camera positioned above the scene and tilted down "
+        f"approximately {SCENE_REFERENCE_TILT_DEGREES} degrees below horizontal, "
+        "real full-scale location, look diagonally across the full space "
+        "so the ground plan and vertical structures are visible together"
+    )
+    if camera_direction:
+        parts.append(camera_direction)
+    if card.get("location_identity") and _ROOM_LOCALE_RE.fullmatch(str(card.get("locale") or "")):
+        parts.append("one room only, show its full interior")
     inventory: list[str] = []
-    inventory_items: set[str] = set()
-    conditions: list[str] = []
     for entry in [*(card.get("architecture") or []), *(card.get("fixed_props") or [])]:
         item = str(entry.get("item") or "").strip()
         position = str(entry.get("position") or "").strip()
         condition = str(entry.get("condition") or "").strip()
         if not item:
             continue
-        inventory_items.add(item)
-        if condition:
-            conditions.append(condition)
         label = _ITEM_DETAILS.get(item, item)
         if condition and "half-dismantled" in condition.lower() and "door" in item.lower():
             # 「wooden door」是强概念，模型会补成完好门；换成「只剩半扇门的破门洞」。
             label = "broken doorway with half a wooden door leaf"
         if condition:
             label = f"{label} ({condition})"
-        render_position = position
-        if (not is_outdoor and position == "entrance"
-                and "door" in item.lower() and "side door" not in item.lower()):
-            # 室内全景里「entrance」会被模型理解成前景门框；把普通门挪到墙上。
-            render_position = "on the room wall, not in the foreground"
-        if not render_position or render_position == "unspecified":
-            inventory.append(label)
-        elif render_position.startswith(
-            ("from ", "leading to ", "on ", "in ", "near ", "behind ", "inside "),
-        ):
-            inventory.append(f"{label} {render_position}")
-        else:
-            inventory.append(f"{label} at {render_position}")
+        if "half-withered" in condition.lower():
+            label += " with sparse withered leaves and one side bare"
+        render_position = _reference_position(position)
+        if not is_outdoor and position == "entrance" and "door" in item.lower():
+            render_position = "in the wall at the entrance"
+        inventory.append(f"{label} {render_position}".strip())
     if inventory:
         # 清单前置：广角提示词太长时，先出现家具名才不会被稀释掉。
         parts.append("room contents: " + ", ".join(inventory))
         if card.get("fixed_props"):
-            parts.append("fully furnished, every listed item visible")
+            parts.append("keep every listed item visible")
         else:
             parts.append("every listed architectural element visible")
     # 稀疏正文里模型补的通用结构（混凝土地面/钢梁/池沿…）要紧跟清单，否则会丢细节。
@@ -569,70 +841,21 @@ def build_scene_prompt(card: dict, *, style: str = "") -> str:
     ]
     if inferred_details:
         parts.append("inferred environment details: " + ", ".join(inferred_details))
-    # 排列信息：物件之间的空间关系（红毯从侧门到台前台阶、梯子靠在横梁下…）。
-    for relation in card.get("relations") or []:
-        if isinstance(relation, dict):
-            text = str(relation.get("text") or "").strip()
-        else:
-            text = str(relation or "").strip()
-        if text:
-            parts.append(text)
-    if inventory:
-        condition_details: list[str] = []
-        for condition in conditions:
-            low = condition.lower()
-            for key, detail in _CONDITION_DETAILS:
-                if key in low and detail not in condition_details:
-                    condition_details.append(detail)
-        parts.extend(condition_details)
-        low_items = {item.lower() for item in inventory_items}
-        # 词根识别：LLM 会写 raised wooden platform / stone platform，不能只认精确词。
-        has_platform = any("platform" in item or item == "stage" for item in low_items)
-        has_door = any("door" in item or item in {"doorway", "archway"} for item in low_items)
-        has_carpet = any("carpet" in item for item in low_items)
-        has_side_door = any("side door" in item for item in low_items)
-        if has_platform and has_door:
-            # 真机实锤：只说「门在入口、台在中央」时，模型把门画到台子正后方，
-            # 看起来像门长在台上；必须显式写「台独立于墙、门嵌在墙里」。
-            parts.append("central platform is freestanding with clear floor around it")
-            parts.append(
-                "no door stands on the platform, doors are set into the surrounding walls"
-            )
-        if has_platform and has_carpet:
-            parts.append("wooden steps at the middle of the platform front edge")
-            parts.append("red carpet leads up those steps onto the platform")
-        if has_platform and has_carpet and has_side_door:
-            # 红毯必须是一条直线，且起点要看得见侧门：给确定性舞台调度（前景左侧门），
-            # 否则模型会把地毯画成两段/绕台一圈，或让地毯从画面外凭空出现。
-            parts.append("one single continuous straight red carpet")
-            parts.append("side door in the foreground left wall, open and clearly visible")
-            parts.append(
-                "red carpet runs in a straight diagonal line from that side door "
-                "to the middle of the platform front edge"
-            )
-            parts.append("red carpet does not split, branch, bend, or run around the platform")
-            parts.append("the other door is closed and has no carpet")
-    # 场景图是「整场全景」而不是从门口看进去：16:9、无遮挡机位、整间/整院可见。
+    # 先给构图的地理事实，再让可选陈设占用它们之外的空间。
     if is_outdoor:
-        parts.extend([
-            "wide-angle exterior panorama",
-            "full exterior view from an unobstructed corner of the space",
-            "entire scene layout visible",
-            "ground and skyline included",
-            "complete scene inventory",
-        ])
-    else:
-        parts.extend([
-            "wide-angle interior panorama",
-            "full room view from a corner inside the room",
-            "camera stands inside the room, no doorway frame in the foreground",
-            "any door is on the side or back wall, not in the foreground",
-            "roomy composition with visible floor area around the furniture",
-            "entire room layout visible",
-            "unobstructed view, doorway at the room edge",
-            "floor and ceiling included",
-            "complete room inventory",
-        ])
+        parts.append("wide-angle exterior panorama showing the full relevant terrain and its boundaries")
+    elif space_type == "natural rock cave":
+        parts.append(
+            "wide-angle view showing the naturally formed rock floor and walls, "
+            "visible passages and their changes in elevation"
+        )
+    elif not space_type:
+        parts.append("wide-angle view preserving the stated landmarks and boundaries")
+    elif not camera_direction:
+        parts.append(
+            "wide-angle interior panorama from high near a room corner, showing the full floor, adjacent walls, "
+            "wall openings and furniture placement in one view"
+        )
     layout = card.get("layout") or {}
     layout_labels = {
         "entrance": "entrance area", "center": "central area", "left": "left side",
@@ -644,6 +867,21 @@ def build_scene_prompt(card: dict, *, style: str = "") -> str:
         value = str(layout.get(key) or "").strip()
         if value:
             parts.append(f"{label}: {value}")
+    parts.append(
+        "keep all described landmarks and both endpoints of each route visible together, "
+        "preserve the stated relative positions, connections and level changes"
+    )
+    for entry in card.get("fixed_props") or []:
+        item = str(entry.get("item") or "")
+        position = str(entry.get("position") or "")
+        if "carpet" in item and position.startswith("from ") and " to " in position:
+            parts.append(f"one continuous run of {item} with exactly two ends: {position}")
+    set_dressing = _scene_set_dressing(card)
+    if set_dressing:
+        parts.append(
+            "supporting set dressing in unused space: " + "; ".join(set_dressing)
+            + "; leave the established routes, steps, sightlines and landmarks clear"
+        )
     lighting = card.get("lighting") or {}
     has_light = any(
         lighting.get(key) for key in ("sources", "direction", "quality", "time")
@@ -661,13 +899,8 @@ def build_scene_prompt(card: dict, *, style: str = "") -> str:
         # 场景卡已标 inferred=lighting：给一个中性照明，避免出图死黑/纯平光。
         parts.append("soft ambient lighting")
     parts.extend(str(item) for item in (card.get("palette") or []) if item)
-    camera = card.get("camera") or {}
-    # 环境图是全场景共用底图：统一给广角全景，不沿用某一镜的中近景。
-    parts.append("ultra-wide panoramic establishing shot, 16:9 landscape composition")
-    for key in ("angle", "height", "depth"):
-        if camera.get(key):
-            parts.append(str(camera[key]))
+    parts.append("deep focus across the entire set, 16:9 landscape composition")
     if style:
         parts.append(style)
-    parts.append("highly detailed environment, coherent perspective, cinematic composition")
+    parts.append("coherent perspective, readable scene geography")
     return ", ".join(dict.fromkeys(part for part in parts if part))

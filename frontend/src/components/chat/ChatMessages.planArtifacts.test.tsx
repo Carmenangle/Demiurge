@@ -31,7 +31,7 @@ vi.mock("../../api/artifacts", () => ({
 }));
 
 import { AssistantMessage } from "./ChatMessages";
-import { getPlanTask, type PlanTask } from "../../lib/planTaskActivity";
+import { cancelPlanTask, getPlanTask, type PlanTask } from "../../lib/planTaskActivity";
 import { listArtifacts } from "../../api/artifacts";
 
 let container: HTMLDivElement;
@@ -80,6 +80,7 @@ describe("计划任务终态产物卡（2026-09-09 实锤：批准执行后对�
     );
     expect(listArtifacts).not.toHaveBeenCalled();
     expect(container.textContent || "").not.toContain("交付产物");
+    expect(container.textContent).toContain("批准执行");
   });
 
   it("没有 [[plan:]] 标记的普通消息不查询、不渲染", async () => {
@@ -108,6 +109,27 @@ describe("计划任务运行中已完成缩略图（2026-09-09 方向4：放宽�
   };
   const doneTask: PlanTask = { ...runningTask, status: "done" };
 
+  it("状态未知不显示批准；撤回未确认不报取消成功并可重试", async () => {
+    let resolveTask: (task: PlanTask) => void = () => {};
+    vi.mocked(getPlanTask).mockImplementationOnce(() => new Promise((resolve) => { resolveTask = resolve; }));
+    await mount(<AssistantMessage
+      msg={{ id: "assistant-stop", role: "assistant", text: "已交给后台\n\n[[plan:task-run]]" }}
+      onSendImage={() => {}}
+    />);
+    expect(container.textContent).not.toContain("批准执行");
+    await act(async () => { resolveTask(runningTask); });
+    vi.mocked(cancelPlanTask).mockResolvedValue({ ok: false });
+    vi.mocked(getPlanTask).mockResolvedValue({
+      ...runningTask, status: "cancelled", error: "未能确认 ComfyUI 已撤回，请重试取消",
+    });
+    const cancel = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("取消计划"));
+    await act(async () => { cancel?.click(); });
+    expect(cancelPlanTask).toHaveBeenCalledWith("task-run");
+    expect(container.textContent).not.toContain("已取消计划");
+    expect(container.textContent).toContain("未能确认 ComfyUI 已撤回");
+    expect(container.textContent).toContain("取消计划");
+  });
+
   it("运行中任务 → 轮询把已完成产物以缩略图展示在消息下（不渲染交付卡、不拉产物）", async () => {
     vi.mocked(getPlanTask).mockResolvedValue(runningTask);
     await mount(
@@ -124,6 +146,8 @@ describe("计划任务运行中已完成缩略图（2026-09-09 方向4：放宽�
     expect(thumbs[0].getAttribute("src")).toBe("local://01-a.png");
     expect(listArtifacts).not.toHaveBeenCalled();          // running 不拉交付产物
     expect(container.textContent || "").not.toContain("交付产物");
+    expect(container.textContent).not.toContain("批准执行");
+    expect(container.textContent).toContain("取消计划");
   });
 
   it("任务推进到 done → 缩略图让位交付产物卡（不重复展示两遍）", async () => {

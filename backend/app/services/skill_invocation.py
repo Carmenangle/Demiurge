@@ -46,7 +46,7 @@ def _candidates() -> list[dict]:
         keys = {k.lower() for k in (stem, slug) if k}
         if not keys:
             continue
-        out.append({"keys": keys, "source": "knowledge", "name": stem,
+        out.append({"keys": keys, "source": "knowledge", "name": stem, "skill": slug,
                     "label": stem or slug, "tools": list(doc.get("tools") or [])})
     for s in skills_store.load_skills():
         if not s.get("enabled"):
@@ -74,7 +74,7 @@ def _match(token: str, candidates: list[dict]) -> dict | None:
 
 
 def resolve(text: str) -> dict | None:
-    """解析并匹配技能调用。命中返回 slim 标记 {source,name,label,tools,rest}；否则 None。
+    """解析并匹配技能调用。命中返回 slim 标记（本地知识技能附现有 skill ID）；否则 None。
 
     标记不含正文（正文由 load_body 按 source+name 现读）——便于随 checkpoint 持久化，
     续跑时只凭它恢复能力面解锁，不必把技能全文塞进断点。
@@ -89,7 +89,7 @@ def resolve(text: str) -> dict | None:
     if hit is None:
         return None
     return {"source": hit["source"], "name": hit["name"], "label": hit["label"],
-            "tools": hit["tools"], "rest": rest}
+            "tools": hit["tools"], "rest": rest, **({"skill": hit["skill"]} if hit.get("skill") else {})}
 
 
 def load_body(invoked: dict) -> str:

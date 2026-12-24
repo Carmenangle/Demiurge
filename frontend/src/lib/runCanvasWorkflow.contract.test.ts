@@ -109,6 +109,12 @@ describe("P10 · 编排链的单一属主", () => {
 // 审计原文：「把『是否预检』显式做成入参开关，**不要**统一成其中一侧的行为」。
 // 收口后差异从「两份代码各自不同」变成「调用点两个字面值不同」，锁的形态随之改变。
 describe("P10 · 两条路径的刻意差异（不得统一）", () => {
+  it("已投影画布卡点击时读取最新机台，弹窗仍分开传执行地址与编辑地址", () => {
+    expect(canvasCode).toContain("executionUrlRef.current = workflowExecutionUrl ?? settings.comfyuiUrl");
+    expect(canvasCode).toContain("comfyuiUrl: executionUrlRef.current");
+    expect(modalCode).toContain("comfyuiUrl: workflowExecutionUrl ?? settings.comfyuiUrl");
+    expect(modalCode).toContain('comfyUrl={settings.comfyuiUrl || ""}');
+  });
   it("comfyStatus 预检：弹窗开、画布关", () => {
     expect(modalCode).toMatch(/precheckComfyStatus:\s*true/);
     expect(canvasCode).toMatch(/precheckComfyStatus:\s*false/);

@@ -12,6 +12,7 @@ zh 恒为缺省：所有消费点在 lang="zh" 时必须与改前输出**字节�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from app.services import repo_meta
@@ -86,8 +87,14 @@ def ctx_output_lang(ctx: Any) -> str:
 
 def output_lang_from_payload(payload: dict[str, Any] | None) -> str:
     """wire `output_lang`（前端已解析 follow 的具体语言）优先；空/非法回退 user_state。"""
-    payload = payload if isinstance(payload, dict) else {}
+    return payload_output_language(payload)[0]
+
+
+def payload_output_language(payload: Mapping[str, Any] | None) -> tuple[str, str]:
+    """解析请求语言，并保留设置回退原因供运行 Trace 关联。"""
+    payload = payload if isinstance(payload, Mapping) else {}
     raw = str(payload.get("output_lang") or "").strip().lower()
     if raw in OUTPUT_LANGS:
-        return raw
-    return output_lang_from_state()
+        return raw, ""
+    reason = "unsupported_request_language" if raw else "missing_request_language"
+    return output_lang_from_state(), reason

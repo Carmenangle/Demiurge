@@ -48,6 +48,9 @@ export type ProviderModelRef = {
   providerProfile?: ChatModel["providerProfile"];
   /** 用户在设置里显式指定的类别（有则优先）。 */
   kind?: string;
+  source?: string;
+  /** 对话渠道卡的原始目录。展开视图时保留它，回写仍更新原卡。 */
+  models?: { id: string; label?: string; channel?: string; kind?: string }[];
 };
 
 /** 一家 provider 及其名下的模型。 */
@@ -64,6 +67,10 @@ export type ProviderGroup = {
 };
 
 export type ProviderGroupModel = ProviderModelRef & {
+  /** 展开目录项所属的原始模型卡 id。 */
+  sourceId?: string;
+  /** 展开目录项的真实模型 id。 */
+  catalogId?: string;
   /** 推断出的类别（用户显式指定优先）。 */
   kind: ModelKind;
   /** 是否用到了用户显式指定的类别（界面上可以标"自定义"）。 */
@@ -144,17 +151,26 @@ export function groupByProvider(input: {
         };
         groups.set(key, group);
       }
-      const explicit = detectModelKind(model.modelName, model.kind);
-      group.models.push({
-        ...model,
-        // slot 以**它所在的数组**为准，不信任传入对象上的同名字段
-        // （settings 里的模型对象本来就没有 slot）。
-        slot,
-        kind: explicit,
-        // 显式指定 = 配置里有合法 kind 或 slot 与推断结果不一致
-        // （比如放在 imageModels 里但名字像对话，那也算"人定的"）。
-        kindExplicit: isExplicit(model),
-      });
+      const entries = slot === "chat" && model.models?.length
+        ? model.models
+        : [{ id: model.modelName, label: model.displayName, kind: model.kind }];
+      for (const entry of entries) {
+        const modelName = String(entry.id || model.modelName || "").trim();
+        if (!modelName) continue;
+        const hintedKind = entry.kind || model.kind;
+        const inferred = detectModelKind(modelName, hintedKind);
+        group.models.push({
+          ...model,
+          id: entries.length > 1 ? `${model.id}::${modelName}` : model.id,
+          sourceId: entries.length > 1 ? model.id : undefined,
+          catalogId: entries.length > 1 ? modelName : undefined,
+          modelName,
+          displayName: entry.label || (entries.length > 1 ? undefined : model.displayName),
+          kind: inferred,
+          slot,
+          kindExplicit: isExplicit({ ...model, modelName, kind: hintedKind }),
+        });
+      }
     }
   }
 
@@ -213,10 +229,31 @@ export function providerPatch(
       fields.displayName = patch.customName || undefined;
     }
     if (Object.keys(fields).length) {
-      out.push({ slot: model.slot, id: model.id, patch: fields });
+      out.push({ slot: model.slot, id: model.sourceId || model.id, patch: fields });
     }
   }
   return out;
+}
+
+export function applyProviderPatch<T extends {
+  chatModels: { id?: string }[]; imageModels: { id?: string }[];
+  videoModels?: { id?: string }[]; audioModels?: { id?: string }[];
+}>(input: T, group: ProviderGroup, patch: Parameters<typeof providerPatch>[1]): T {
+  const patches = new Map(providerPatch(group, patch).map(
+    (item) => [`${item.slot}:${item.id}`, item.patch],
+  ));
+  const apply = <M extends { id?: string }>(slot: ProviderModelRef["slot"], models: M[]): M[] =>
+    models.map((m) => {
+      const next = patches.get(`${slot}:${m.id ?? ""}`);
+      return next ? { ...m, ...next } : m;
+    });
+  return {
+    ...input,
+    chatModels: apply("chat", input.chatModels),
+    imageModels: apply("image", input.imageModels),
+    videoModels: input.videoModels && apply("video", input.videoModels),
+    audioModels: input.audioModels && apply("audio", input.audioModels),
+  };
 }
 
 // ══ 合并「同一家」的两个地址（2026-12-01 用户要求） ═══════════════════════

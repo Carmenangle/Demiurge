@@ -926,6 +926,47 @@ def test_video_batch_三阶段全失败仍回落在线地址(monkeypatch):
     assert result["complete"] is False
 
 
+def test_video_batch_新视频归档到videos并保留历史pictures文件(tmp_path, monkeypatch, _capture_generation_index):
+    """新增视频产物落 <repo>/videos/；历史 pictures/ 文件不迁移、不删除。"""
+    generation_store._MEMORY_DONE.clear()
+    repo_root = tmp_path / "repo"
+    legacy_dir = repo_root / "pictures"
+    legacy_dir.mkdir(parents=True)
+    legacy = legacy_dir / "legacy_old.mp4"
+    legacy_bytes = b"LEGACY_VIDEO_BYTES"
+    legacy.write_bytes(legacy_bytes)
+
+    monkeypatch.setattr(generation_store.repo_meta, "repo_folder", lambda *a, **k: repo_root)
+    fetched: list[tuple] = []
+    new_bytes = b"\x00\x00\x00\x18ftypmp42NEW_VIDEO_BYTES"
+
+    def fake_fetch(url, filename, dest, type="output", subfolder="", timeout=120):
+        fetched.append((url, filename, type, subfolder))
+        with open(dest, "wb") as handle:
+            handle.write(new_bytes)
+        return "video/mp4"
+
+    monkeypatch.setattr(generation_store.image_store.comfyui_client, "fetch_view_to_file", fake_fetch)
+    monkeypatch.setattr(generation_store, "_record_generation_asset", lambda *a, **k: True)
+    monkeypatch.setattr(generation_store.chat_snapshot, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(generation_store.chat_memory, "append_message", lambda *a, **k: None)
+    video = {"filename": "new.mp4", "subfolder": "", "type": "output"}
+
+    result = generation_store.finalize_workflow_batch(**_args(
+        images=[], audios=[], videos=[video], repo_id="repo", output_dir=str(tmp_path / "out"),
+    ))
+
+    row = result["images"][0]
+    assert row["persisted"] is True and row["errors"] == []
+    video_files = list((repo_root / "videos").glob("workflow_*.mp4"))
+    assert len(video_files) == 1
+    assert video_files[0].read_bytes() == new_bytes
+    assert row["display_url"] == generation_store.view_urls.local_view(str(video_files[0]))
+    assert fetched == [("http://comfy", "new.mp4", "output", "")]
+    assert list(legacy_dir.iterdir()) == [legacy]
+    assert legacy.read_bytes() == legacy_bytes
+
+
 def test_video_batch_home无持久化副作用(monkeypatch):
     generation_store._MEMORY_DONE.clear()
     boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError())  # noqa: E731

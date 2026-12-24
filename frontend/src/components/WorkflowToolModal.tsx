@@ -29,6 +29,7 @@ interface Props {
   /** 当前画布作品 id（用于 finalize 入库） */
   repoId: string;
   settings: Settings;
+  workflowExecutionUrl?: string;
   onClose: () => void;
   onUpdate: (updates: Partial<CanvasNode>) => void;
   onNotify: (msg: string) => void;
@@ -48,7 +49,7 @@ interface ChatMsg {
   text: string;
 }
 
-export function WorkflowToolModal({ node: nodeProp, repoId, settings, onClose, onUpdate, onNotify, onGenerated, onFinalizeWorkflow, autoConfirm = false }: Props) {
+export function WorkflowToolModal({ node: nodeProp, repoId, settings, workflowExecutionUrl, onClose, onUpdate, onNotify, onGenerated, onFinalizeWorkflow, autoConfirm = false }: Props) {
   useOverlayRoute("workflow-tool", onClose);
   // P17（2026-09-15）：runtime 的线程键统一走 `threadKey`。本组件的 `repoId` prop 由画布透传
   // （`ChatView` 传 `repo?.id || ""`），首页会是 `""`，而约定键是 `"home"` ⇒ 否则弹窗在首页运转的任务
@@ -140,7 +141,7 @@ export function WorkflowToolModal({ node: nodeProp, repoId, settings, onClose, o
     }
     runCanvasWorkflow({
       captured: capturedOverride ?? node.wfCaptured,
-      comfyuiUrl: settings.comfyuiUrl,
+      comfyuiUrl: workflowExecutionUrl ?? settings.comfyuiUrl,
       templateName: node.templateName,
       wfDraft: node.wfDraft,
       threadId,

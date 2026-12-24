@@ -164,3 +164,38 @@ def test_探测时真的带上代取的口令(monkeypatch):
     model_calls = [call for call in sent if call["url"].endswith("/v1/models")]
     assert model_calls, "没有发出探测请求"
     assert model_calls[-1]["headers"].get("Authorization") == "Bearer SECRET-GW"
+
+
+# ── 聊天缺 key：只代取「已声明的本地插件网关」口令（2026-12-16） ──────────
+
+def test_聊天缺key只代取已声明的本地插件网关(monkeypatch):
+    class KeyResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"ok": True, "key": "SECRET-GW"}
+
+    calls: list[str] = []
+
+    def fake_get(url, _base, _headers):
+        calls.append(url)
+        return KeyResponse()
+
+    monkeypatch.setattr(plugin_runtime, "plugin_providers", lambda: [
+        {"id": "freepool", "plugin_id": "freepool", "base_url": "http://127.0.0.1:18326/v1"},
+        {"id": "ext", "plugin_id": "ext", "base_url": "https://api.example.com/v1"},
+    ])
+    monkeypatch.setattr(plugin_runtime, "_probe_get", fake_get)
+
+    # 带 /v1、不带 /v1、尾斜杠都认同一张声明
+    assert plugin_runtime.resolve_chat_gateway_key("http://127.0.0.1:18326/v1") == "SECRET-GW"
+    assert plugin_runtime.resolve_chat_gateway_key("http://127.0.0.1:18326/v1/") == "SECRET-GW"
+    assert plugin_runtime.resolve_chat_gateway_key("http://127.0.0.1:18326") == "SECRET-GW"
+    assert calls == ["http://127.0.0.1:18326/admin/gateway-key"] * 3
+
+    # 未声明的回环端点（如本机 Ollama）与外部网关都不代取、不发请求
+    assert plugin_runtime.resolve_chat_gateway_key("http://127.0.0.1:11434/v1") == ""
+    assert plugin_runtime.resolve_chat_gateway_key("http://localhost:18001/v1") == ""
+    assert plugin_runtime.resolve_chat_gateway_key("https://api.example.com/v1") == ""
+    assert len(calls) == 3

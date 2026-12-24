@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { CSSProperties } from "react";
 
 import type { PanelWidget, PluginPanel } from "../types";
 import { channelAccent, channelLogo } from "../lib/channelLogos";
@@ -63,6 +64,47 @@ const GROUP_BTN: React.CSSProperties = {
   background: "rgba(120,150,255,0.16)",
   color: "#c8d4ff",
 };
+
+/** 组级项：普通按钮，或代理下拉（2026-12-06）。 */
+type GroupProxyItem = {
+  action: string; label: string; hint?: string; tone?: string;
+  kind?: "select";
+  value?: string;
+  options?: { value: string; label: string }[];
+};
+
+/** 渠道组标题栏上的代理下拉：选中即 `onPick(action, value)`。 */
+function GroupProxySelect({ item, group, onPick, busy }: {
+  item: GroupProxyItem;
+  group: string;
+  onPick?: (action: string, value: string) => void;
+  busy?: boolean;
+}) {
+  // 后端每次刷新都会带新的 value；group key 变化（面板重挂）时也要同步。
+  const [draft, setDraft] = useState(String(item.value ?? ""));
+  useEffect(() => setDraft(String(item.value ?? "")), [item.value, group]);
+  const options = Array.isArray(item.options) ? item.options : [];
+  return (
+    <select
+      aria-label={item.label || "上游连接方式"}
+      title={item.hint || "直连 / 继承全局 / 指定代理"}
+      value={draft}
+      disabled={!onPick || busy}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => {
+        const value = e.target.value;
+        setDraft(value);
+        if (item.action && onPick) onPick(item.action, value);
+      }}
+      style={GROUP_BTN}
+    >
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>{o.label}</option>
+      ))}
+    </select>
+  );
+}
+
 
 /**
  * 渠道图标配色：按 id 哈希取一个稳定色相（v0.6）。
@@ -152,16 +194,17 @@ function ProgressBar({ value }: { value: number }) {
   );
 }
 
-/** 顶部统计条：大数值 + 小标签，卡片化。 */
+/** 顶部统计条：大数值 + 小标签，卡片化。
+ *  列数按**可用宽度**收敛（2026-12-06 真机）：写死 `repeat(4, 1fr)` 时 370px 手机上每张卡
+ *  内容宽只剩 27px，「当前可接请求」被挤成逐字竖排。列数继续由 `cols` 决定（桌面等价原样），
+ *  手机段在 styles.css 里把 `.plugin-stats` 改成 flex 流式（每张 basis 130px ⇒ 2×2）。 */
 function StatsWidget({ items }: { items: { label: string; value: string; hint?: string; tone?: string }[] }) {
   const cols = Math.min(Math.max(items.length, 1), 4);
   return (
-    <div style={{
-      display: "grid",
-      gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-      gap: 12,
-      marginBottom: 16,
-    }}>
+    <div
+      className="plugin-stats"
+      style={{ "--plugin-stat-cols": cols } as CSSProperties}
+    >
       {items.map((item, index) => (
         <div key={`${item.label}-${index}`} style={{
           position: "relative",
@@ -296,6 +339,8 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
       {groups.map((group, gi) => {
         // 不可折叠的分组永远展开；可折叠的按用户状态（默认用 `defaultOpen`）。
         const key = groupKey(group.title, gi);
+        const groupId = group.channel || group.title;
+        const groupBusy = busyId === `group:${groupId}`;
         const expanded = group.collapsible
           ? (openGroups[key] ?? Boolean(group.defaultOpen))
           : true;
@@ -306,7 +351,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
           borderRadius: 12,
           overflow: "hidden",
         }}>
-          <div style={{
+          <div className="plugin-list-group-header" style={{
             display: "flex", justifyContent: "space-between", alignItems: "center",
             padding: "10px 16px", gap: 8,
             background: "rgba(255,255,255,0.04)",
@@ -330,16 +375,27 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
               ) : null}
               {String(group.title ?? "")}
             </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div className="plugin-list-group-controls" style={{ display: "flex", alignItems: "center", gap: 6 }}>
               {/* 分组级按钮（2026-12-01 用户要求）：数组形态，
                   顺序即界面顺序 —— 「刷新凭证」在「一键领取」左侧。
                   早先只支持单个 `groupAction`，放不下两个按钮。 */}
               {(group.groupActions && group.groupActions.length > 0
                 ? group.groupActions.map((one) => (
+                  // 🔴 代理下拉（2026-12-06）：`kind:"select"` 的组项渲染成
+                  //   <select> 而不是按钮，放在「刷新凭证 / 一键领取」旁边。
+                  (one as { kind?: string }).kind === "select" ? (
+                    <GroupProxySelect
+                      key={one.action}
+                      item={one as GroupProxyItem}
+                      group={group.channel || group.title!}
+                      onPick={onGroupAction}
+                      busy={groupBusy}
+                    />
+                  ) : (
                   <button
                     key={one.action}
                     type="button"
-                    disabled={!onGroupAction || busyId === `group:${group.title}`}
+                    disabled={!onGroupAction || groupBusy}
                     onClick={(event) => {
                       event.stopPropagation();
                       onGroupAction?.(one.action, group.channel || group.title!);
@@ -353,15 +409,16 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                         : GROUP_BTN
                     }
                   >
-                    {busyId === `group:${group.title}` ? "进行中…" : one.label}
+                    {groupBusy ? "进行中…" : one.label}
                   </button>
+                  )
                 ))
                 : null)}
               {/* 兼容旧的单按钮形态（插件还没升级时仍能显示）。 */}
               {!group.groupActions && group.groupAction ? (
                 <button
                   type="button"
-                  disabled={!onGroupAction || busyId === `group:${group.title}`}
+                  disabled={!onGroupAction || groupBusy}
                   // 阻止冒泡：否则点按钮会同时把分组折叠掉。
                   onClick={(event) => {
                     event.stopPropagation();
@@ -370,7 +427,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                   title={group.groupActionHint || group.groupAction}
                   style={GROUP_BTN}
                 >
-                  {busyId === `group:${group.title}`
+                  {groupBusy
                     ? "进行中…" : (group.groupActionLabel || "一键领取")}
                 </button>
               ) : null}
@@ -380,7 +437,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
               {group.refreshModels ? (
                 <button
                   type="button"
-                  disabled={!onGroupAction || busyId === `refresh:${group.title}`}
+                  disabled={!onGroupAction || busyId === `refresh:${groupId}`}
                   onClick={(event) => {
                     event.stopPropagation();
                     onGroupAction?.(group.refreshModels!, group.channel || group.title!);
@@ -388,7 +445,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                   title={group.refreshModelsHint || "重新拉取该渠道的模型列表"}
                   style={GROUP_BTN}
                 >
-                  {busyId === `refresh:${group.title}`
+                  {busyId === `refresh:${groupId}`
                     ? "刷新中…" : (group.refreshModelsLabel || "刷新模型")}
                 </button>
               ) : null}
@@ -396,7 +453,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                 <>
                   <button
                     type="button"
-                    disabled={!onGroupAction || busyId === `group:${group.title}`}
+                    disabled={!onGroupAction || groupBusy}
                     onClick={(event) => {
                       event.stopPropagation();
                       onGroupAction?.(group.bulkEnable!, group.channel || group.title!);
@@ -406,7 +463,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                   >一键启用</button>
                   <button
                     type="button"
-                    disabled={!onGroupAction || busyId === `group:${group.title}`}
+                    disabled={!onGroupAction || groupBusy}
                     onClick={(event) => {
                       event.stopPropagation();
                       onGroupAction?.(group.bulkDisable!, group.channel || group.title!);
@@ -438,7 +495,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
           {!expanded ? null : (
           <div>
             {(group.items || []).map((item, ii) => (
-              <div key={`${item.id}-${ii}`} style={{
+              <div key={`${item.id}-${ii}`} className="plugin-list-row" style={{
                 display: "flex", alignItems: "center", gap: 10,
                 padding: "9px 16px",
                 borderTop: ii === 0 ? "none" : "1px solid rgba(255,255,255,0.05)",
@@ -447,9 +504,9 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                   <ChannelIcon id={String(item.icons)} fallback={String(item.label ?? "")} />
                 ) : null}
                 {item.tone ? <StatusDot tone={item.tone} /> : null}
-                <span style={{ fontSize: 13, ...toneStyle(item.tone) }}>{String(item.label ?? "")}</span>
+                <span className="plugin-list-label" style={{ fontSize: 13, ...toneStyle(item.tone) }}>{String(item.label ?? "")}</span>
                 {item.hint ? (
-                  <span style={{
+                  <span className="plugin-list-hint" style={{
                     fontSize: 11, color: "var(--text-muted)",
                     background: "rgba(255,255,255,0.06)", borderRadius: 6, padding: "1px 7px",
                   }}>
@@ -460,6 +517,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                     **不显示 0** —— 「0 额度」和「查不到」是两件事。 */}
                 {item.quota ? (
                   <span
+                    className="plugin-list-quota"
                     title={item.quota_supported === false ? "该渠道不支持额度查询" : "当前剩余额度"}
                     style={{
                       fontSize: 11, borderRadius: 6, padding: "1px 7px",
@@ -567,6 +625,7 @@ function ListWidget({ groups, unresolved, onRowAction, onGroupAction, busyId }: 
                     }}
                   >{item.health === "invalid" ? "凭据失效"
                     : item.health === "expired" ? "凭据过期"
+                    : item.health === "rejected" ? "访问令牌被拒"
                     : "未验证"}</span>
                 ) : null}
                 {/* 方框打勾（2026-12-01 用户要求"直接的方框打勾表示开关"）。
@@ -927,6 +986,61 @@ function CodeWidget({ text, copy }: { text: string; copy?: boolean }) {
   );
 }
 
+/** 下拉选择（2026-12-06 代理模式）：选中即把 value 交给 `onPick(action, value)`。
+ *
+ * 复用 `onGroupAction` 的双参数签名，避免为一个控件新增一整条 prop 链。
+ * `value` 受控于后端返回的 widget.value（面板重新加载后能显示当前选择）。
+ */
+function SelectWidget({ widget, onPick, busy }: {
+  widget: Extract<PanelWidget, { type: "select" }>;
+  onPick?: (action: string, value: string) => void;
+  busy?: boolean;
+}) {
+  const [draft, setDraft] = useState(String(widget.value ?? ""));
+  const options = Array.isArray(widget.options) ? widget.options : [];
+  const current = options.find((o) => o && o.value === draft);
+  return (
+    <div style={{ margin: "10px 0", display: "flex", flexDirection: "column", gap: 5 }}>
+      {(widget.label || widget.hint) && (
+        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+          {String(widget.label ?? "")}
+          {widget.hint ? ` · ${String(widget.hint)}` : ""}
+        </div>
+      )}
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <select
+          aria-label={String(widget.label ?? widget.id ?? "select")}
+          value={draft}
+          disabled={busy}
+          onChange={(e) => {
+            const value = e.target.value;
+            setDraft(value);
+            if (widget.action && onPick) onPick(widget.action, value);
+          }}
+          style={{
+            padding: "5px 9px", borderRadius: 7, fontSize: 12,
+            border: "1px solid rgba(255,255,255,0.18)",
+            background: "rgba(255,255,255,0.06)", color: "var(--text)",
+            cursor: busy ? "not-allowed" : "pointer", minWidth: 180,
+          }}
+        >
+          {options.map((o, i) => (
+            <option key={`${o?.value ?? i}`} value={String(o?.value ?? "")}>
+              {String(o?.label ?? o?.value ?? "")}
+            </option>
+          ))}
+        </select>
+        {busy && <span style={{ fontSize: 11, color: "var(--text-muted)" }}>保存中…</span>}
+        {!busy && current && (
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            当前：{String(current.label)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** 单个控件的分派。未知类型降级成一行说明（后端也会拦，这里是第二道）。 */
 function renderWidget(widget: PanelWidget, index: number, props: Props) {
   switch (widget.type) {
@@ -947,6 +1061,11 @@ function renderWidget(widget: PanelWidget, index: number, props: Props) {
     case "actions":
       return <ActionsWidget key={index} items={widget.items || []}
                             onAction={props.onAction} busyAction={props.busyAction} />;
+    case "select":
+      return (
+        <SelectWidget key={index} widget={widget}
+                      onPick={props.onGroupAction} busy={props.busyAction === widget.action} />
+      );
     case "code":
       return <CodeWidget key={index} text={String(widget.text ?? "")} copy={widget.copy} />;
     case "hint":

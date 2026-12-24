@@ -3,10 +3,14 @@
 // 真实缺陷（2026-12-01 用户实锤）：在设置里禁用插件后，侧栏的「账号池」入口仍然挂着。
 // 根因是导航只在启动时注入一次、之后从不撤销——后端 `/views` 已返回空数组，
 // 前端却还留着上一轮注册的那一格。这组测试钉住「声明即事实」。
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NAV_SECTIONS, isPluginNavSection, resetPluginNavSections } from "./viewRouting";
 import { registerPluginViews, syncPluginViews } from "./pluginViews";
 import type { PluginView } from "../types";
+
+const listViews = vi.hoisted(() => vi.fn<() => Promise<PluginView[]>>());
+vi.mock("../api/plugins", () => ({ listPluginViews: listViews }));
+vi.mock("./mobileProfile", () => ({ MOBILE_PROFILE: false }));
 
 const view = (over: Partial<PluginView> = {}): PluginView => ({
   plugin_id: "freepool",
@@ -25,6 +29,7 @@ function builtinIds(): string[] {
 
 afterEach(() => {
   resetPluginNavSections();
+  listViews.mockReset();
 });
 
 describe("插件导航跟随声明", () => {
@@ -66,19 +71,30 @@ describe("插件导航跟随声明", () => {
     await syncWith(async () => { throw new Error("backend down"); });
     expect(NAV_SECTIONS.some((s) => s.id === "freepool")).toBe(false);
   });
+
+  it("视图接口返回非列表时安全清空插件项", async () => {
+    registerPluginViews([view()]);
+    expect(await syncWith(async () => ({}) as PluginView[])).toEqual({
+      added: [], updated: [], rejected: [],
+    });
+    expect(isPluginNavSection("freepool")).toBe(false);
+  });
+
+  it("请求期间保留账号池，只应用最新声明", async () => {
+    registerPluginViews([view()]);
+    let finishOld: (views: PluginView[]) => void = () => {};
+    const oldSync = syncWith(() => new Promise((resolve) => { finishOld = resolve; }));
+    expect(isPluginNavSection("freepool")).toBe(true);
+    await syncWith(async () => []);
+    finishOld([view()]);
+    await oldSync;
+    expect(isPluginNavSection("freepool")).toBe(false);
+  });
 });
 
-/**
- * 测试用替身：`syncPluginViews` 内部调 `listPluginViews`，这里把同一套
- * 「先 reset 再按声明重建」的语义复刻出来，避免为测试引入网络层。
- */
-async function syncWith(fetch: () => Promise<PluginView[]>) {
-  resetPluginNavSections();
-  try {
-    return registerPluginViews(await fetch());
-  } catch {
-    return { added: [], updated: [], rejected: [] };
-  }
+function syncWith(fetch: () => Promise<PluginView[]>) {
+  listViews.mockImplementationOnce(fetch);
+  return syncPluginViews();
 }
 
 describe("syncPluginViews 确实存在且可调用", () => {

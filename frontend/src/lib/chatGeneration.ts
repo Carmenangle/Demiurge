@@ -207,20 +207,6 @@ export function prepareConversationRegeneration(
   };
 }
 
-// 「复制图文内容到输入框编辑」提交决策（2026-08-31 用户要求）：仅当来源消息仍是
-// 最后一条用户消息时删除原消息（编辑替换语义，避免编辑前后两条用户消息一起进剧情
-// 上下文）；编辑旧楼层不删——中段删除会砍断后续楼层对它的引用。
-export function shouldDeleteEditSource(
-  messages: readonly ChatMessage[], sourceId: string | null | undefined,
-): boolean {
-  if (!sourceId) return false;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i].role === "user") return messages[i].id === sourceId;
-  }
-  return false;
-}
-
-
 export function triggersForSelectedLora(
   items: readonly LoraTriggerRecord[], selectedLoraName: string,
 ): string[] {

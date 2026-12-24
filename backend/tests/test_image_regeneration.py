@@ -1,3 +1,6 @@
+import pytest
+from fastapi import HTTPException
+
 from app.routers import ai_agent
 from app.services import generation_store, image_gen, repo_meta
 
@@ -100,6 +103,19 @@ def _cloud_image_req(tmp_path, **overrides):
     }
     base.update(overrides)
     return ai_agent.RegenerateImageRequest(**base)
+
+
+@pytest.mark.parametrize("images", [[], ["fixture.png"]])
+def test_regeneration_rejects_wrong_work_root_before_upstream(monkeypatch, tmp_path, images):
+    _wire_configured_root(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(image_gen, "generate", lambda *a, **kw: calls.append("text"))
+    monkeypatch.setattr(image_gen, "generate_with_images", lambda *a, **kw: calls.append("ref"))
+
+    with pytest.raises(HTTPException) as denied:
+        ai_agent.regenerate_image(_cloud_image_req(tmp_path / "different", images=images))
+    assert denied.value.status_code == 400
+    assert not calls
 
 
 def _capture_persist_and_slot(monkeypatch, resolved=True):

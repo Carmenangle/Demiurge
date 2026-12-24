@@ -70,13 +70,19 @@ def plugin_gateway_status(provider_id: str) -> dict[str, Any]:
 
 
 @router.get("/providers/{provider_id}/models")
-def probe_provider_models(provider_id: str, api_key: str = "") -> dict[str, Any]:
+def probe_provider_models(provider_id: str) -> dict[str, Any]:
+    """兼容早期无凭据的模型目录读取。"""
+    return plugin_runtime.probe_provider_models(provider_id)
+
+
+@router.post("/providers/{provider_id}/models")
+def probe_provider_models_with_credentials(provider_id: str, body: dict[str, Any]) -> dict[str, Any]:
     """**核心代探**该网关的模型列表（M2-3）。
 
     `models_ref` 是插件的**声明**，真正发 HTTP 的是核心（插件代码不执行）。
     `api_key` 由前端从**用户自己那张模型卡**带过来——插件始终拿不到密钥。
     """
-    return plugin_runtime.probe_provider_models(provider_id, api_key)
+    return plugin_runtime.probe_provider_models(provider_id, str(body.get("api_key") or ""))
 
 
 @router.post("/providers/{provider_id}/refresh-models")
@@ -264,6 +270,27 @@ def toggle_plugin_model(provider_id: str, body: dict[str, Any]) -> dict[str, Any
     if not model:
         return {"ok": False, "reason": "缺 model"}
     return plugin_gateway_host.toggle_model(provider_id, model, bool(body.get("enabled", True)))
+
+
+@router.post("/providers/freepool/routing-policy")
+def freepool_routing_policy(body: dict[str, Any]) -> dict[str, Any]:
+    return plugin_gateway_host.freepool_routing_policy(body)
+
+
+@router.post("/providers/{provider_id}/proxy-mode")
+def set_plugin_proxy_mode(provider_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """设置上游代理模式（2026-12-06 用户要求的下拉选项）。
+
+    `{"mode": "direct" | "system" | "proxy", "url": "http://host:port"}`。
+
+    🔴 **默认 `direct`（直连）**。用户定案：不猜、不自动继承系统代理，
+    由用户显式选择——"是代理就用代理，不是就直连"。
+    """
+    mode = str(body.get("mode") or "").strip()
+    if not mode:
+        return {"ok": False, "reason": "缺 mode"}
+    return plugin_gateway_host.set_proxy_mode(
+        provider_id, mode, str(body.get("url") or ""))
 
 
 @router.post("/providers/{provider_id}/login/start")

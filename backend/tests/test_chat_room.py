@@ -66,6 +66,74 @@ def test_persona_block_contains_character_and_agent_duties(monkeypatch):
     assert "使用工具" in block
 
 
+def test_group_interaction_stays_with_visible_message_and_speaker(monkeypatch, tmp_path):
+    from app.services import chat_snapshot
+
+    monkeypatch.setattr(chat_snapshot, "_path", lambda thread: tmp_path / f"{thread}.json")
+    monkeypatch.setattr(chat_snapshot, "_persist_revisions", lambda _revisions: None)
+    monkeypatch.setattr(chat_snapshot, "_REVISIONS", {})
+    requests: list[str] = []
+    replies = iter([
+        '{"reply":"我会去北门。","relation_delta":-20,"memory_event":"我会去北门"}',
+        '{"reply":"知道了。","memory_event":"未经证实的计划"}',
+        '我们已经说好了。', '收到。',
+    ])
+
+    def reply(_base, _key, _model, messages, **_kwargs):
+        requests.append(messages[0]["content"])
+        return next(replies)
+
+    monkeypatch.setattr(chat_room.llm, "chat_messages", reply)
+    ctx = _ctx()
+    published = chat_room.run_turn(ctx, "我们在哪儿见？")
+    assert {item["text"] for item in published} == {"我会去北门。", "知道了。"}
+    snapshot = chat_snapshot.load(ctx.thread_id)
+    first = snapshot[0]
+    assert first["dialogue"]["relation_delta"] == -5.0
+    assert first["dialogue"]["memory_candidate"] == "我会去北门"
+    assert "dialogue" not in snapshot[1]
+
+    # 模拟客户端保存只提交已有界面字段，不带服务端互动记录。
+    before_edit = [{k: v for k, v in item.items() if k not in {"dialogue", "route"}} for item in snapshot]
+    assert chat_snapshot.save_if_newer(ctx.thread_id, before_edit, 1)
+    chat_room.run_turn(ctx, "那就这样？")
+    assert len(requests) == 4
+    assert "【本线程互动记录】" in requests[2]
+    assert "我会去北门" in requests[2]
+    assert "【本线程互动记录】" not in requests[3]
+    assert "【本线程互动记录】" not in chat_room._system_prompt(
+        _ctx(thread_id="other"), "甲", ["甲", "乙"],
+    )
+
+    assert chat_snapshot.edit_message(ctx.thread_id, {**first, "text": "今天改了安排。"})
+    assert chat_snapshot.edit_message(ctx.thread_id, first)
+    assert "dialogue" not in chat_snapshot.load(ctx.thread_id)[0]
+    assert chat_snapshot.save_if_newer(ctx.thread_id, before_edit[1:], 2)
+    assert not chat_snapshot.save_if_newer(ctx.thread_id, snapshot, 1)
+    chat_snapshot.save(ctx.thread_id, snapshot)
+    assert "dialogue" not in chat_snapshot.load(ctx.thread_id)[0]
+
+
+def test_group_duplicate_and_silence_do_not_repeat_interaction(monkeypatch, tmp_path):
+    from app.services import chat_snapshot
+
+    monkeypatch.setattr(chat_snapshot, "_path", lambda thread: tmp_path / f"{thread}.json")
+    replies = iter([
+        '{"reply":"明早见。","relation_delta":2,"memory_event":"明早见"}',
+        '{"reply":"[NO_MESSAGE]","relation_delta":3,"memory_event":"应忽略"}',
+        '{"reply":"明早见。","relation_delta":2,"memory_event":"明早见"}',
+        '{"reply":"我迟些到。","thought":"内部计划"',
+    ])
+    monkeypatch.setattr(chat_room.llm, "chat_messages", lambda *_a, **_k: next(replies))
+    ctx = _ctx()
+
+    assert [item["text"] for item in chat_room.run_turn(ctx, "几点？")] == ["明早见。"]
+    chat_room.run_turn(ctx, "知道了。")
+    only_record, = chat_snapshot.load_dialogue(ctx.thread_id, "甲")
+    assert only_record["relation_delta"] == 2
+    assert chat_snapshot.load_dialogue(ctx.thread_id, "乙") == []
+
+
 def _stub_preset(monkeypatch):
     """最小预设：chatHistory 前是防拦截头，之后是剧情专用输出格式。"""
     from app.services import preset_store

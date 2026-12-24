@@ -53,25 +53,60 @@ def _fake(data: dict):
     return generate_text
 
 
+def test_scene_composition_keeps_evidenced_relations_and_one_camera_direction():
+    source = "卧室左墙的矮柜上放着水杯，床正对木门。"
+    payload = {
+        "relations": [
+            {"subject": "a drinking cup", "relation": "on", "reference": "the low cabinet",
+             "evidence": "矮柜上放着水杯"},
+            {"subject": "stone bench", "relation": "right_of", "reference": "bed", "evidence": "床正对木门"},
+            {"subject": "bed", "relation": "opposite", "reference": "wooden door", "evidence": "床正对木门"},
+            {"subject": "sconce", "relation": "above", "reference": "cabinet", "evidence": "矮柜上方有壁灯"},
+        ],
+        "overview": {"view": {"text": "from beside the door looking diagonally at the cabinet and bed",
+                              "cue": "床正对木门"}},
+    }
+    card = scene_card_llm.enrich_scene_card(scene_card.extract_scene_card(source), generate_text=_fake(payload))
+    assert [relation["text"] for relation in card["relations"]] == [
+        "a drinking cup on the low cabinet", "bed opposite the wooden door",
+    ]
+    prompt = scene_card.build_scene_prompt(card)
+    assert "from beside the door looking diagonally at the cabinet and bed" in prompt
+    assert "from high near a room corner" not in prompt
+    assert "approximately 20 degrees below horizontal" in prompt
+
+
+def test_model_summary_cannot_relocate_a_hearth_bound_to_the_rock_face():
+    card = scene_card.extract_scene_card("锅灶傍崖存火迹，正当中有一石碣。石座石床真可爱。", locale="石房")
+    enriched = scene_card_llm.enrich_scene_card(card, generate_text=_fake({
+        "fixed_props": [{"item": "stone hearth", "position": "center", "evidence": "锅灶傍崖存火迹"}],
+        "overview": {"arrangement": {"text": "multiple rows of stone beds", "cue": "石座石床真可爱"}},
+        "relations": [{"text": "stone tablet above the hearth", "evidence": "正当中有一石碣"}],
+    }))
+    layout = scene_card.spatial_layout(enriched)
+    assert "stone hearth against the cliff face" in layout
+    assert "upright stone tablet at the center" in layout
+    assert not any("above the hearth" in relation for relation in layout)
+    assert "multiple rows of stone beds" not in scene_card.build_scene_prompt(enriched)
+
+
 def test_enrich_scene_card_merges_llm_facts_and_keeps_rule_landmarks():
     card = scene_card_llm.enrich_scene_card(_baseline(), generate_text=_fake(_payload()))
 
     assert card["extractor"] == "llm"
     items = {entry["item"] for entry in [*card["architecture"], *card["fixed_props"]]}
-    assert "iron buckets" in items
+    assert "2 iron buckets" in items
     # 规则卡里的同场景地标「侧门」不能被 LLM 漏项挤掉。
     assert "side door" in items
     assert card["relations"][0]["text"].startswith("red carpet runs from the side door")
     assert "platform_steps" in card["inferred"]
-    assert "iron buckets" in card["do_not_change"]
+    assert "2 iron buckets" in card["do_not_change"]
 
     prompt = scene_card.build_scene_prompt(card)
     assert "iron buckets" in prompt
     assert "red carpet runs from the side door" in prompt
     assert "central area: raised wooden platform" in prompt
-    assert "wooden steps at the middle of the platform front edge" in prompt
-    assert "red carpet leads up those steps onto the platform" in prompt
-    assert "one single continuous straight red carpet" in prompt
+    assert "onto the platform" not in prompt
     assert card["architecture"][0]["condition"].count("half-dismantled") == 1
     assert "palette" not in card["missing"]
 
@@ -152,6 +187,29 @@ def test_enrich_scene_card_falls_back_on_invalid_json():
     assert card["space_type"] == "warehouse"
 
 
+def test_enrich_scene_card_rejects_rewritten_quotes_foreign_layout_and_left_right_flip():
+    window = "右墙门边放着两只铜水盆。蓝光从右墙狭窗斜照进来。她说：“隔壁放了一架钢琴。”"
+    card = scene_card.extract_scene_card(window, scene_key="scene-0", locale="厨房")
+    data = _payload(
+        architecture=[],
+        fixed_props=[
+            {"item": "copper basins", "position": "near the door on the right wall",
+             "evidence": "右墙门边放着两只铜水盆"},
+            {"item": "grand piano", "evidence": "隔壁放了一架钢琴"},
+            {"item": "gold basins", "evidence": "右墙门边放着两只金水盆"},
+        ],
+        relations=[{"text": "the two basins are against the left wall", "evidence": "右墙门边放着两只铜水盆"}],
+        lighting={"quality": "cool blue light", "direction": "from the narrow right-wall window",
+                  "evidence": "蓝光从右墙狭窗斜照进来"},
+        layout={"left": "piano", "center": "unused chandelier"},
+    )
+    enriched = scene_card_llm.enrich_scene_card(card, generate_text=_fake(data))
+    prompt = scene_card.build_scene_prompt(enriched)
+    assert "2 copper basins near the door on the right wall" in prompt
+    assert "cool blue light" in prompt
+    assert all(value not in prompt for value in ("grand piano", "gold basins", "left wall", "chandelier"))
+
+
 def test_enrich_scene_card_falls_back_when_model_raises():
     def generate_text(system: str, user: str) -> str:
         raise RuntimeError("model down")
@@ -159,6 +217,64 @@ def test_enrich_scene_card_falls_back_when_model_raises():
     card = scene_card_llm.enrich_scene_card(_baseline(), generate_text=generate_text)
 
     assert card["extractor"] == "rules"
+
+
+def test_scene_model_adds_contextual_dressing_without_promoting_it_to_geography():
+    window = "庭院回廊在右侧拐向庭院门。婚礼会场就设在院内。"
+    original = scene_card.extract_scene_card(window, locale="庭院回廊")
+    output = {
+        "set_dressing": [
+            {"text": "white ribbon swags along the existing railing", "cue": "婚礼会场"},
+            {"text": "new doors beside the courtyard entrance", "cue": "庭院回廊"},
+            {"text": "silk banners beside the pillars", "cue": "新年祭典"},
+        ],
+    }
+    result = scene_card_llm.enrich_scene_card(original, generate_text=_fake(output))
+    assert result["extractor"] == "llm"
+    assert result["set_dressing"] == [output["set_dressing"][0]]
+    for key in ("architecture", "fixed_props", "layout", "relations", "do_not_change"):
+        assert result[key] == original[key]
+    prompt = scene_card.build_scene_prompt(result)
+    assert "white ribbon swags along the existing railing" in prompt
+    assert "silk banners" not in prompt
+
+
+def test_scene_overview_preserves_repeated_layout_before_the_near_desk():
+    text = (
+        "这是占据整层楼面的办公室。成排工位从前方延伸到后墙。"
+        "近处工位的桌面上放着键盘。两排之间的过道向右拐。"
+    )
+    card = scene_card.extract_scene_card(text, locale="办公室")
+    enriched = scene_card_llm.enrich_scene_card(card, generate_text=_fake({
+        "overview": {
+            "extent": {"text": "a full open-plan office floor", "cue": "占据整层楼面"},
+            "arrangement": {"text": "rows of cubicles recede toward the back wall", "cue": "成排工位从前方延伸到后墙"},
+            "use": {"text": "work surfaces show varied stacks of paperwork", "cue": "办公室"},
+            "view": {"text": "show the aisle turning left", "cue": "过道向右拐"},
+        },
+        "fixed_props": [{"item": "keyboard", "position": "on the foreground desk", "evidence": "桌面上放着键盘"}],
+    }))
+    prompt = scene_card.build_scene_prompt(enriched)
+    assert prompt.index("a full open-plan office floor") < prompt.index("keyboard")
+    assert prompt.index("rows of cubicles recede toward the back wall") < prompt.index("keyboard")
+    assert "varied stacks of paperwork" in prompt
+    assert "show the aisle turning left" not in prompt
+    assert all("paperwork" not in value for value in enriched["do_not_change"])
+
+
+def test_scene_model_does_not_move_a_room_feature_to_an_additional_axis():
+    door = "右侧的侧门紧闭"
+    route = "红毯从那扇侧门一直铺到中央高台的木阶"
+    light = "窄窗斜照进一束冷蓝色的光"
+    card = scene_card.extract_scene_card(f"旧仓库里，{door}。{route}。{light}。")
+    enriched = scene_card_llm.enrich_scene_card(card, generate_text=_fake({
+        "architecture": [{"item": "side door", "position": "right; center", "evidence": route}],
+        "lighting": {"sources": [{"text": "narrow window", "evidence": light}], "evidence": light},
+    }))
+    side_door = next(entry for entry in enriched["architecture"] if entry["item"] == "side door")
+    assert side_door["position"] == "right; entrance"
+    assert side_door["condition"] == "closed"
+    assert enriched["lighting"]["sources"] == ["narrow window"]
 
 
 def test_enrich_scene_cards_keeps_one_scene_failure_isolated():

@@ -456,6 +456,8 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
   const [menuOpen, setMenuOpen] = useState(false);
   const [mergingAudio, setMergingAudio] = useState(false);
   const [planActions, setPlanActions] = useState<Record<string, string>>({});
+  const [planErrors, setPlanErrors] = useState<Record<string, string>>({});
+  const [planRefresh, setPlanRefresh] = useState(0);
   const [planImages, setPlanImages] = useState<Record<string, string[]>>({});
   const [planStatus, setPlanStatus] = useState<Record<string, string>>({});
   // 消息里的计划任务 id（hooks 区提前解析，供下面的终态查询用；只读原文标记，不受显示正则影响）
@@ -472,33 +474,9 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
     }
     return out;
   }, [msg.parts, msg.text]);
-  // 计划任务终态恢复（2026-09-09 实锤：点「批准执行」后对话里没有任何结果展示）：
-  // 后端 /plans 只返回未终态任务（done 后从活动面板消失），刷新又丢掉 planActions，
-  // 所以这里按消息里的 [[plan:]] 主动查一次真实状态；done/partial 时在下方渲染产物卡
-  // （autoLoad 按作品目录拉产物），用户不必去翻执行面板。
+  // 统一用详情状态驱动操作按钮和产物。后台活动列表不包含终态，不能用列表推断是否待批。
   useEffect(() => {
-    if (!planIdsInMsg.length) return;
-    let alive = true;
-    (async () => {
-      for (const id of planIdsInMsg) {
-        try {
-          const task = await getPlanTask(id);
-          if (alive && task?.status) {
-            setPlanStatus((prev) => (prev[id] === task.status ? prev : { ...prev, [id]: task.status }));
-          }
-        } catch { /* 查不到（已清理/后端离线）就不展示 */ }
-      }
-    })();
-    return () => { alive = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [planIdsInMsg.join(",")]);
-  // 计划任务「边跑边看」（2026-09-09 方向 4：放宽产物 done/partial 门）：任务
-  // queued/running/awaiting_approval 期间轮询任务，把已落盘产物的图片 URL 累积到
-  // planImages（按钮行下实时显示已完成缩略图 + 「生成中」），终态停表交
-  // CollectionArtifacts 交付卡（done/partial）接管。内联「批准执行」自带 2.5s 轮询
-  // → planActions 已置位的任务不重复拉，避免双轮询。
-  useEffect(() => {
-    const active = planIdsInMsg.filter((id) => !planActions[id]);
+    const active = planIdsInMsg.filter((id) => !["正在批准…", "正在取消…"].includes(planActions[id]));
     if (!active.length) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -526,13 +504,17 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
           const task = await getPlanTask(id);
           if (!alive || !task) continue;
           setPlanStatus((prev) => (prev[id] === task.status ? prev : { ...prev, [id]: task.status }));
+          setPlanErrors((prev) => ({ ...prev, [id]: task.error || "" }));
+          if (task.status === "cancelled") {
+            setPlanActions((prev) => prev[id] === "正在核对取消结果" ? { ...prev, [id]: "" } : prev);
+          }
           const imgs = collectImages(task);
           setPlanImages((prev) => {
             const cur = prev[id];
             if (cur && cur.length === imgs.length && cur.every((u, i) => u === imgs[i])) return prev;
             return { ...prev, [id]: imgs };
           });
-          if (ACTIVE.has(task.status)) stillActive = true;
+          if (ACTIVE.has(task.status) || (task.status === "cancelled" && task.error)) stillActive = true;
         } catch { /* 查不到（已清理/后端离线）→ 该任务停轮询 */ }
       }
       if (alive && stillActive) timer = setTimeout(() => { void tick(); }, 3000);
@@ -540,7 +522,7 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
     void tick();
     return () => { alive = false; if (timer) clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [planIdsInMsg.join(","), planActions]);
+  }, [planIdsInMsg.join(","), planActions, planRefresh]);
   // 固化询问卡动作状态：undefined=待选择，kept/removed=已处理
   const [recipeActions, setRecipeActions] = useState<Record<string, "kept" | "removed">>({});
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -1118,6 +1100,16 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
         {onFabricApprove && !streaming && /执行未完成（step_limit|执行未完成（error）/.test(cleanText) && (
           <div className="fabric-approval-bar">
             <span className="fabric-approval-hint">智能编造未完成（达到步数上限/出错），断点已保留，可接续补写</span>
+            {/* 🔴 代理问题提示（2026-12-06 用户要求「多次重试失败弹窗说明代理问题」）。
+                只有错误文本里真的出现 network / 代理 / 冷却 等字样才提示，
+                避免每次普通失败都弹、变成噪音。不自动改路由——只告诉用户去哪改。 */}
+            {/network|连接失败|代理|proxy|冷却/.test(cleanText) && (
+              <span className="fabric-approval-hint" style={{ color: "var(--warn, #d09a2a)" }}>
+                ⚠️ 多次重试都失败，可能是代理问题（网络错误/账号进冷却）。
+                可在「插件 → FreePool 账号池 → 额度与凭据 → 上游连接方式」切换
+                「直连 / 继承全局 / 指定代理」后重试。
+              </span>
+            )}
             <button type="button" className="cmd-chip" onClick={() => onFabricApprove(true, "continue")}>📝 接续补写</button>
             <button type="button" className="cmd-chip" onClick={() => onFabricApprove(false)}>✖ 取消中止</button>
           </div>
@@ -1140,78 +1132,56 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
         )}
         {(planTaskIds.length > 0 || recipeOffers.length > 0) && (
           <div className="cmd-suggest">
-            {planTaskIds.map((taskId) => planActions[taskId] ? (
-              <span key={taskId} className="cmd-chip" style={{ opacity: 0.8 }}>
-                {planActions[taskId] === "approved" ? "已批准，等待执行" : "已取消计划"}
-              </span>
-            ) : (
+            {planTaskIds.map((taskId) => (
               <span key={taskId} style={{ display: "inline-flex", gap: 8 }}>
-                <button
+                {planActions[taskId] && <span className="cmd-chip">{planActions[taskId]}</span>}
+                {planStatus[taskId] === "awaiting_approval" && <button
                   className="cmd-chip"
+                  disabled={planActions[taskId] === "正在批准…" || planActions[taskId] === "正在取消…"}
                   onClick={async () => {
+                    setPlanActions((p) => ({ ...p, [taskId]: "正在批准…" }));
                     try {
                       await approvePlanTask(taskId);
-                      setPlanActions((p) => ({ ...p, [taskId]: "执行中…" }));
-                      const timer = setInterval(async () => {
-                        try {
-                          const task = await getPlanTask(taskId);
-                          const imgs: string[] = [];
-                          for (const st of task.steps || []) {
-                            const outs = (st.outputs || {}) as Record<string, unknown>;
-                            const results = outs.results;
-                            if (Array.isArray(results)) {
-                              for (const r of results) {
-                                if (r && typeof r === "object") {
-                                  const u = (r as Record<string, unknown>).url;
-                                  if (typeof u === "string" && u) imgs.push(u);
-                                }
-                              }
-                            }
-                          }
-                          if (imgs.length) setPlanImages((prev) => ({ ...prev, [taskId]: imgs }));
-                          const label = task.progress || `${task.steps.length} 步`;
-                          if (["done", "partial", "error", "cancelled", "blocked"].includes(task.status)) {
-                            clearInterval(timer);
-                            const endLabel = task.status === "done" ? "已完成"
-                              : task.status === "cancelled" ? "已取消"
-                              : task.status === "error" ? "执行失败"
-                              : task.status === "blocked" ? "已受阻" : "部分完成";
-                            setPlanActions((p) => ({ ...p, [taskId]: `${endLabel}（${label}）` }));
-                            setPlanStatus((p) => ({ ...p, [taskId]: task.status }));
-                          } else {
-                            setPlanActions((p) => ({ ...p, [taskId]: `${task.status === "awaiting_approval" ? "待审批" : "执行中"} ${label}` }));
-                          }
-                        } catch {
-                          clearInterval(timer);
-                        }
-                      }, 2500);
+                      setPlanStatus((p) => ({ ...p, [taskId]: "queued" }));
+                      setPlanActions((p) => ({ ...p, [taskId]: "" }));
                     } catch (e) {
                       setPlanActions((p) => ({ ...p, [taskId]: `批准失败：${(e as Error).message}` }));
+                    } finally {
+                      setPlanRefresh((n) => n + 1);
                     }
                   }}
                   title="批准执行该计划（durable/expensive 步骤将获得一次性租约）"
                 >
                   <Check size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
                   批准执行
-                </button>
-                <button
+                </button>}
+                {(["queued", "running", "awaiting_approval", "blocked", "partial", "error"].includes(planStatus[taskId])
+                  || (planStatus[taskId] === "cancelled" && planErrors[taskId])) && <button
                   className="cmd-chip"
+                  disabled={planActions[taskId] === "正在取消…" || planActions[taskId] === "正在批准…"}
                   onClick={async () => {
+                    setPlanActions((p) => ({ ...p, [taskId]: "正在取消…" }));
                     try {
                       const res = await cancelPlanTask(taskId);
-                      setPlanActions((p) => ({
-                        ...p,
-                        [taskId]: res?.ok ? "cancelled" : "无法取消（任务已在执行）",
-                      }));
+                      if (res?.ok) {
+                        setPlanStatus((p) => ({ ...p, [taskId]: "cancelled" }));
+                        setPlanErrors((p) => ({ ...p, [taskId]: "" }));
+                      }
+                      setPlanActions((p) => ({ ...p, [taskId]: res?.ok ? "" : "正在核对取消结果" }));
                     } catch (e) {
                       setPlanActions((p) => ({ ...p, [taskId]: `取消失败：${(e as Error).message}` }));
+                    } finally {
+                      setPlanRefresh((n) => n + 1);
                     }
                   }}
                   title="取消该计划"
                 >
                   <X size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
                   取消计划
-                </button>
+                </button>}
+                {planStatus[taskId] === "cancelled" && (
+                  <span className="cmd-chip">{planErrors[taskId] || "已取消计划"}</span>
+                )}
               </span>
             ))}
             {/* 运行中/失败后的已完成缩略图（方向 4）：done/partial 让位给下方完整
@@ -1256,7 +1226,7 @@ function AssistantMessageBase({ msg, streaming, avatarState = "default", portrai
                       console.warn("keepRecipe failed", e);
                     }
                   }}
-                  title="保存后成为可复用 skill，后续同类目标可整条重放（省 token，durable/expensive 步骤照常审批）"
+                  title="保存后可复用；只有不依赖旧素材的已登记机械流程可整条重放"
                 >
                   <Check size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
                   保留

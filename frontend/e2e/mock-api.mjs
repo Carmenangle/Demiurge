@@ -66,7 +66,7 @@ createServer((request, response) => {
       const pid = String(body.prompt_id || "");
       const tgt = body.target && body.target.slot_id
         ? body.target
-        : { message_id: "assistant-scene", slot_id: "slot-1" };
+        : { message_id: body.target_message_id || "assistant-scene", slot_id: body.target_slot_id || "slot-1" };
       const video = pid === "mock-video-prompt";
       return send(response, video
         ? {

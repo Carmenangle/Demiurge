@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from app.services.agent_contracts import CtxLike
+import json
 import re
 import time
 
@@ -216,6 +217,8 @@ def _resolve_prev_tail_desc(ctx: CtxLike) -> str:
 _ANCHOR_INTENT_TIMEOUT_SECONDS = 60.0
 # shots 全文覆盖：本地 12B 一次要写整本分镜（实测云端 3.7 万字），60s 物理不够。
 _STORYBOARD_ANCHOR_TIMEOUT_SECONDS = 300.0
+_STORYBOARD_LOCAL_CONTEXT = 12288
+_STORYBOARD_LOCAL_OUTPUT = 4800
 
 def _frame_subject_names(raw) -> list[str]:
     """归一化「本帧主体名集合」（判据档 `subjects` / 词表档在场角色全集）。
@@ -336,11 +339,34 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
             reason="model_config_missing",
         )
         return "", {}
-    actors = [str(name).strip() for name in (sig.get("present") or []) if str(name).strip()]
+    raw_present = sig.get("present") or []
+    if isinstance(raw_present, str):
+        from app.services import shot_plan
+
+        actors = [
+            name for clause in shot_plan.split_top_level(raw_present)
+            if (name := shot_plan._norm_actor_name(clause))
+        ]
+    else:
+        actors = [str(name).strip() for name in raw_present if str(name).strip()]
     # 第 113 刀：shots 模式走「生成型全文覆盖」——编剧序言 + 编号正文 + 长超时 +
     # 截断续写 + 有界补段；非 shots 模式的 system/user/超时/调用次数逐字不变。
     storyboard = str(ctx.get("video_mode") or "") == "shots"
-    viewpoint_hint = _anchor_intent_viewpoint_hint(ctx)
+    if storyboard:
+        from app.services import worldbook_store
+
+        narrator, _ = worldbook_store.repo_protagonist_name(
+            str(ctx.get("output_dir") or ""), str(ctx.get("repo_id") or ctx.get("thread_id") or ""),
+            str(ctx.get("user_name") or ""),
+        )
+        preference = str(ctx.get("illustration_viewpoint") or "")
+        viewpoint_hint = "\n".join(part for part in (
+            f"本作主角：{narrator}" if narrator else "",
+            "本轮使用第三人称旁观机位。" if preference == "third_person" else
+            "逐拍判定视角。只有主角视野明确展开的拍才可用 pov。" if preference == "first_person" else "",
+        ) if part)
+    else:
+        viewpoint_hint = _anchor_intent_viewpoint_hint(ctx)
     user = "\n\n".join(part for part in (
         # 第 57 刀 ④：画面人称（只 disclose，不约束判据正文）。未手选 ⇒ 空串 ⇒ 逐字不变。
         viewpoint_hint,
@@ -351,9 +377,17 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
     started = time.monotonic()
     _lang = str(ctx.get("output_lang") or "").strip().lower()
     _lang = _lang if _lang in ("zh", "en", "ja", "ko") else output_lang.output_lang_from_state()
-    system = scene_illustration.anchor_intent_system(rubric, storyboard=storyboard, lang=_lang)
-    if storyboard:
+    scene_linked = storyboard and scene_illustration.reference_form(
+        str(ctx.get("reference_form_override") or ""), ctx.get("template_disabled_slots"),
+    ) == "cloud"
+    system = scene_illustration.anchor_intent_system(
+        rubric, storyboard=storyboard, lang=_lang, scene_linked=scene_linked,
+        include_rubric=rubric.strip() != illustration_prompt_store.DEFAULT_CLIMAX_ANCHOR_RUBRIC.strip(),
+    )
+    if storyboard and not scene_linked:
         system = scene_illustration.STORYBOARD_GENERATION_PREAMBLE + system
+        if sig.get("storyboard_first_frame_only"):
+            system += "\n当前视频工作流只接受起始帧。该轮的 image_timing 用 first，image_source 留空。"
     # 第 121 刀（2026-11-15 DeepSeek 消融实锤）：防拦截预设按**模型来源**条件挂载。
     # 2026-10-19 的「不要套」是用**本机模型**测的（套上 → 空话且更贵）⇒ 本机继续跳过；
     # 云端模型**无预设 ⇒ 自我净化**（消融对照：NSFW 锚 8→0、image_facts 99→23、
@@ -371,55 +405,156 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
             note="本机端点跳过防拦截预设（第 121 刀口径）；若 chat_base 是本机中转"
                  "转发云端模型，预设被跳过会导致云端静默净化，请改直连或等待显式来源配置",
         )
-    if _preset_dir.strip() and _preset_name.strip() and not _local_model:
-        _preset_report: dict = {}
+    def _configured_system(rules: str) -> str:
+        if not (_preset_dir.strip() and _preset_name.strip()) or _local_model:
+            return rules
+        report: dict = {}
         try:
             from app.services import image_prompt_profiles
-            system = image_prompt_profiles.system_with_preset(
-                system,
+            wrapped = image_prompt_profiles.system_with_preset(
+                rules,
                 {"actors": actors, "appearance": "", "narrative": text[:2000]},
                 preset_dir=_preset_dir, preset_name=_preset_name,
                 user_name=str(ctx.get("user_name") or ""),
                 task_label="内部分镜判据任务",
-                report=_preset_report,
+                report=report,
             )
             # 第 126 刀：送达 canary——组装失败/文件缺失不再静默裸奔。
-            if _preset_report.get("preset") != "assembled":
+            if report.get("preset") != "assembled":
                 run_trace.emit(
                     ctx, "illustration.anchor_intent", status="warning",
-                    warning=f"防拦截预设未送达（{_preset_report.get('preset')}）"
+                    warning=f"防拦截预设未送达（{report.get('preset')}）"
                             "——本跑按无预设口径归因",
                 )
+            return wrapped
         except Exception as exc:  # noqa: BLE001 预设组装失败不阻断（与生图链同口径）
             run_trace.emit(
                 ctx, "illustration.anchor_intent", status="warning",
                 warning=f"防拦截预设组装失败：{type(exc).__name__}: {exc}"[:200],
             )
+            return rules
+
+    if not scene_linked:
+        system = _configured_system(system)
     timeout = (
         _STORYBOARD_ANCHOR_TIMEOUT_SECONDS if storyboard
         else _ANCHOR_INTENT_TIMEOUT_SECONDS
     )
+    # 本项目 Ollama 设置使用固定占位 key。其他兼容端点继续走文本 JSON 合同。
+    structured = scene_illustration.storyboard_response_format(
+        first_frame_only=bool(sig.get("storyboard_first_frame_only")),
+        scene_linked=scene_linked,
+    ) if (
+        storyboard and _local_model and ctx.get("chat_key") == "ollama"
+    ) else None
+    if scene_linked:
+        from app.services import scene_space_plan
+
+        def plan_chat(rules: str, prompt: str, schema: dict, budget: int) -> str:
+            return _llm.chat(
+                ctx["chat_base"], ctx["chat_key"], ctx["chat_model"], _configured_system(rules), prompt,
+                temperature=0.1, timeout=timeout, retries=1, **_proxy_kw(ctx),
+                response_format=schema if structured else None,
+                ollama_context=_STORYBOARD_LOCAL_CONTEXT if structured else None,
+                max_tokens=budget,
+                on_usage=lambda stats: run_trace.emit(
+                    ctx, "model.usage", agent=schema["json_schema"]["name"],
+                    model=str(ctx.get("chat_model") or ""), usage=stats,
+                ),
+            )
+
+        try:
+            anchors = scene_space_plan.plan(
+                text, context="\n".join([viewpoint_hint, f"在场候选：{'、'.join(actors)}"]),
+                camera_rules="\n" + scene_illustration._STORYBOARD_PRESENTATION_CONTRACT
+                + scene_illustration._STORYBOARD_VIEWPOINT_CONTRACT,
+                chat=plan_chat,
+                on_spaces=lambda visits: run_trace.emit(
+                    ctx, "illustration.scene_spaces", status="planned",
+                    visits=[{"locale": visit.locale, "start": visit.start, "end": visit.end} for visit in visits],
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 — 失败留痕，不能改用未分块的地点图
+            run_trace.emit(ctx, "illustration.scene_spaces", status="error",
+                           error_type=type(exc).__name__, error_message=str(exc)[:300])
+            return "", {}
+        ctx["illustration_anchor_intents"] = anchors
+        run_trace.emit(ctx, "illustration.anchor_intent", status="ok" if anchors else "invalid",
+                       anchors=anchors[:8], elapsed_seconds=round(time.monotonic() - started, 1))
+        return (str(anchors[0]["anchor"]), anchors[0]) if anchors else ("", {})
     # ⚠ 2026-10-19 实测：这里**不要**套 `system_with_preset`（生图/视频链那层防拦截预设）。
     # 用同一段 R-18 正文对照过：不套 → 模型明确拒答「I can't analyze this content…」（311 字）；
     # 套上 → 变成一句空话「What can I help you with?」（25 字），**更糟且更贵**（+7,319 字预设）。
     # 锚点判定是「可选增强」，拒答时词表兜底本来就是正确路径，不必为它加防拦截层。
+    recovered_prefix = False
+
     def _chat(prompt: str) -> str:
-        return _llm.chat(
-            ctx["chat_base"], ctx["chat_key"], ctx["chat_model"],
-            system, prompt,
-            temperature=0.2, timeout=timeout, **_proxy_kw(ctx),
-            # 成本观测（第 150 刀审计）：判据单次可能 190s、输出巨大，此前不落 usage
-            # ⇒ 一轮对话的成本无法归因（真机 40 次调用只有 roleplay 1 条 usage）。
-            on_usage=lambda stats: run_trace.emit(
-                ctx, "model.usage", agent="anchor_intent",
-                model=str(ctx.get("chat_model") or ""), usage=stats,
-            ),
-        )
+        nonlocal structured, recovered_prefix
+
+        def invoke() -> str:
+            return _llm.chat(
+                ctx["chat_base"], ctx["chat_key"], ctx["chat_model"], system, prompt,
+                temperature=0.2, timeout=timeout, **_proxy_kw(ctx),
+                response_format=structured,
+                ollama_context=_STORYBOARD_LOCAL_CONTEXT if structured else None,
+                max_tokens=_STORYBOARD_LOCAL_OUTPUT if structured else None,
+                on_usage=lambda stats: run_trace.emit(
+                    ctx, "model.usage", agent="anchor_intent",
+                    model=str(ctx.get("chat_model") or ""), usage=stats,
+                ),
+            )
+
+        try:
+            answer = invoke()
+            if structured and not shot_reliability.json_complete(answer):
+                if recovered := scene_illustration.complete_storyboard_prefix(answer):
+                    recovered_prefix = True
+                    run_trace.emit(ctx, "illustration.clip_boundaries", status="truncated_prefix")
+                    return recovered
+            return answer
+        except Exception as exc:
+            cause = exc.__cause__ or exc
+            if structured and type(cause).__name__ == "LengthFinishReasonError":
+                completion = getattr(cause, "completion", None)
+                choices = getattr(completion, "choices", [])
+                partial = getattr(choices[0].message, "content", "") if choices else ""
+                if recovered := scene_illustration.complete_storyboard_prefix(str(partial or "")):
+                    recovered_prefix = True
+                    run_trace.emit(ctx, "illustration.clip_boundaries", status="truncated_prefix")
+                    return recovered
+            message = str(exc).lower()
+            if structured is None or not any(term in message for term in ("schema", "response_format", "grammar")):
+                raise
+            structured = None
+            return invoke()
+
+    def _review_handoff(items: list[dict]) -> list[dict]:
+        clips = scene_illustration.storyboard_handoff_inputs(text, items)
+        if not clips:
+            return items
+        review_system = scene_illustration.STORYBOARD_HANDOFF_SYSTEM
+        review_format = scene_illustration.storyboard_handoff_format() if structured else None
+        try:
+            raw_review = _llm.chat(
+                ctx["chat_base"], ctx["chat_key"], ctx["chat_model"], review_system,
+                json.dumps(clips, ensure_ascii=False), temperature=0.1, timeout=timeout, retries=1, **_proxy_kw(ctx),
+                response_format=review_format,
+                on_usage=lambda stats: run_trace.emit(
+                    ctx, "model.usage", agent="storyboard_handoff",
+                    model=str(ctx.get("chat_model") or ""), usage=stats,
+                ),
+            )
+            reviewed, changed = scene_illustration.apply_storyboard_handoff_review(raw_review, items, clips)
+            run_trace.emit(ctx, "illustration.storyboard_handoff", status="ok", reviewed=len(clips), changed=changed)
+            return reviewed
+        except Exception as exc:  # noqa: BLE001 提示词审阅失败时保留首次分镜
+            run_trace.emit(ctx, "illustration.storyboard_handoff", status="error", error_type=type(exc).__name__)
+            return items
 
     try:
         # 本地小模型 num_predict 有物理上限：截断的多锚点 JSON 只解析出 1 条，
         # 必须续写拼全（shots 专用；非 shots 保持单次调用逐字不变）。
-        raw = shot_reliability.chat_json(_chat, user) if storyboard else _chat(user)
+        raw = shot_reliability.chat_json(_chat, user) if storyboard and not structured else _chat(user)
     except Exception as exc:  # noqa: BLE001 判据是可选增强：任何失败都必须静默降级到词表
         run_trace.emit(
             ctx, "illustration.anchor_intent", status="error",
@@ -427,6 +562,89 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
             elapsed_seconds=round(time.monotonic() - started, 1),
         )
         return "", {}
+    if storyboard:
+        initial = scene_illustration.parse_anchor_intents(raw or "")
+        presentation = recovered_prefix or any(
+            "focus" in beat for item in initial for beat in item.get("video_beats") or []
+        )
+        if presentation and initial:
+            initial = scene_illustration.ordered_presentation_clips(text, initial)
+            if initial:
+                raw = json.dumps({"anchors": initial}, ensure_ascii=False)
+            # 覆盖号宣布完成也可能漏掉长自然段的结尾。逐字定位剩余片段，限次补拍。
+            for _ in range(3):
+                gaps = scene_illustration.storyboard_uncovered_text(text, initial)
+                if not gaps:
+                    break
+                gap = gaps[-1]
+                try:
+                    missing = _chat(
+                        f"{viewpoint_hint}\n只补以下原文，已完成的镜头不重拍。"
+                        "这段的第一拍和最后一拍都要保留。anchor 从以下文本开头逐字摘，"
+                        "clip_end 从文本最后一句逐字摘，末拍的 source 必须包含该 clip_end。"
+                        "只输出该缺口的 anchors JSON，优先 1–2 段。\n\n"
+                        f"{gap}"
+                    )
+                except Exception as exc:  # noqa: BLE001 — 留下已完成分镜供诊断
+                    run_trace.emit(ctx, "illustration.clip_boundaries", status="gap_repair_error",
+                                   error_type=type(exc).__name__)
+                    break
+                extra = scene_illustration.storyboard_gap_clips(
+                    gap, scene_illustration.parse_anchor_intents(missing),
+                )
+                combined = scene_illustration.ordered_presentation_clips(text, [*initial, *extra])
+                remaining = scene_illustration.storyboard_uncovered_text(text, combined)
+                if sum(map(len, remaining)) >= sum(map(len, gaps)):
+                    break
+                initial = combined
+                raw = json.dumps({"anchors": initial}, ensure_ascii=False)
+                run_trace.emit(ctx, "illustration.clip_boundaries", status="gap_repaired",
+                               remaining=sum(map(len, remaining)))
+        issues = scene_illustration.storyboard_clip_issues(text, initial)
+        if issues and not recovered_prefix:
+            try:
+                diagnostics = "\n".join(issues[:12])
+                reference_repair = ""
+                if any(item.get("image_timing") == "at" for item in initial):
+                    draft = json.dumps(initial, ensure_ascii=False)
+                    if len(draft) <= 12000:
+                        reference_repair = (
+                            f"\n\n上一次的分镜草稿：\n{draft}\n"
+                            "沿用草稿中已正确的段界和节拍。修正中段参考图时，先在已有的后续拍中找关键构图，"
+                            "复制该拍的 source 作为 image_source，再按这一个画面填写 image_facts。"
+                        )
+                revised = _chat(
+                    f"{user}\n\n请一次重做完整 JSON，修正这份上次结果的检查项：\n"
+                    f"{diagnostics}{reference_repair}"
+                )
+                candidate = scene_illustration.parse_anchor_intents(revised or "")
+                problems = scene_illustration.storyboard_clip_issues(text, candidate)
+                old_gaps = scene_illustration.storyboard_uncovered_ranges(text, initial) if presentation else []
+                chosen = (
+                    bool(candidate)
+                    and any(item.get("clip_end") for item in candidate)
+                    and (not presentation or any(
+                        "focus" in beat for item in candidate for beat in item.get("video_beats") or []
+                    ))
+                    and len(problems) < len(issues)
+                    and (not presentation or all(
+                        any(left <= start and end <= right for left, right in old_gaps)
+                        for start, end in scene_illustration.storyboard_uncovered_ranges(text, candidate)
+                    ))
+                    and scene_illustration.paragraph_coverage(text, candidate)["covered"]
+                    >= scene_illustration.paragraph_coverage(text, initial)["covered"]
+                )
+                if chosen:
+                    raw = (
+                        json.dumps({"anchors": scene_illustration.ordered_presentation_clips(text, candidate)},
+                                   ensure_ascii=False)
+                        if presentation else revised
+                    )
+                run_trace.emit(ctx, "illustration.clip_boundaries", status="revised" if chosen else "warning",
+                               issues=problems if chosen else issues)
+            except Exception as exc:  # noqa: BLE001 初稿仍可按既有方式消化
+                run_trace.emit(ctx, "illustration.clip_boundaries", status="warning", issues=issues,
+                               error_type=type(exc).__name__)
     # 第 156 刀：出处闸观测（判据凭空补的手被丢弃了多少）。整轮一份，随 trace 出。
     pose_report: dict = {}
     anchor, detail = scene_illustration.resolve_anchor_intent(text, raw or "", pose_report)
@@ -438,28 +656,40 @@ def _illustration_anchor_intent(ctx: CtxLike, clean: str, sig: dict) -> tuple[st
     #   （`resolve_anchor_intent` 仍是「分最高那条」的老语义 —— 零回归锁）。
     if anchor:
         if storyboard:
-            items = scene_illustration.dedupe_anchor_intents(
-                scene_illustration.parse_anchor_intents(raw or ""), text,
-            )
+            items = scene_illustration.parse_anchor_intents(raw or "")
+            if not presentation:
+                items = scene_illustration.dedupe_anchor_intents(items, text)
             # 覆盖账本补段（有界：≤6 轮、每轮 ≤4 批、无进展即停、总墙钟 20 分钟——
             # 轮×批×单判据超时叠出来最坏 ~2h，同 thread 排队消息会一直让位重试，
             # 2026-11-18 加总预算）；补段失败不拖垮主判定——退回初始锚点，
             # 缺口如实进 trace 与 ctx，由分镜层显式告警。
             error = ""
+            gap_diag: dict
             try:
-                items, gap_diag = scene_illustration.fill_storyboard_gaps(
-                    text, items, chat=_chat, viewpoint_hint=viewpoint_hint,
-                    budget_seconds=1200.0, report=pose_report,
-                )
+                if presentation:
+                    gap_diag = {"gap_passes": 0, "added": 0,
+                                "coverage": scene_illustration.paragraph_coverage(text, items)}
+                else:
+                    items, gap_diag = scene_illustration.fill_storyboard_gaps(
+                        text, items, chat=_chat, viewpoint_hint=viewpoint_hint,
+                        budget_seconds=1200.0, report=pose_report,
+                    )
             except Exception as exc:  # noqa: BLE001 同上：可选增强必须有失败上界
                 error = f"{type(exc).__name__}: {exc}"[:500]
                 gap_diag = {
                     "gap_passes": 0, "added": 0,
                     "coverage": scene_illustration.paragraph_coverage(text, items),
                 }
+            if not scene_linked:
+                items = _review_handoff(items)
             ctx["illustration_anchor_intents"] = scene_illustration.coverage_anchor_intents(
                 items, 0,
             )
+            if presentation:
+                final_issues = scene_illustration.storyboard_clip_issues(text, ctx["illustration_anchor_intents"])
+                final_gaps = scene_illustration.storyboard_uncovered_text(text, ctx["illustration_anchor_intents"])
+                run_trace.emit(ctx, "illustration.presentation", status="warning" if final_issues or final_gaps else "ok",
+                               issues=final_issues, uncovered_chars=sum(map(len, final_gaps)))
             coverage = gap_diag["coverage"]
             ctx["illustration_coverage_gaps"] = list(coverage["gaps"])
             run_trace.emit(

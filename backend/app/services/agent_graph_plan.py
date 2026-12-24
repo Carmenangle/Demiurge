@@ -13,9 +13,10 @@ import re
 from typing import Any
 
 from app.config import COMFYUI_BASE_URL
-from app.services import plan_compiler, run_trace, agent_context
+from app.services import plan_compiler, plan_validator, run_trace, agent_context
 from app.services.agent_fabric import _knowledge_catalog_text, _recipe_catalog_text, _flow_doc_hint, _live_chat, _live_trace, _run_fabric_content_loop, _task_session_continuation, _fabric_finalize, _fabric_knowledge_history, _fabric_run_args, _recipe_hard_replay, _recipe_offer_pending, _fabric_approval_word, _recipe_offer_answer
 from app.services.agent_graph_state import AgentState
+from app.services.agent_fabric import _check_repaint_progress, _repaint_approval_pending, _repaint_progress_checkpoint, _workspace_file_approval_checkpoint
 from app.services.agent_support import _proxy_kw
 
 _LOG = logging.getLogger("uvicorn.error")
@@ -60,7 +61,7 @@ def _pc_judge_text(intent_text: str, history) -> str:
     逐字自 `plan_compiler_node` 搬移（判定逻辑与字面值零改动）。
     """
     judge = intent_text
-    if not plan_compiler.is_doc_delegation_intent(judge):
+    if not (plan_compiler.is_doc_delegation_intent(judge) or plan_compiler.is_workspace_file_intent(judge)):
         for h in (history or []):
             if isinstance(h, dict) and h.get("role") == "user":
                 judge = str(h.get("content") or "") + "\n" + judge
@@ -135,8 +136,9 @@ def _pc_collect_attachments(ctx: CtxLike, text: str, attachments: list[dict]) ->
     except Exception as exc:  # noqa: BLE001 [EXC-留痕] 目录不可用时跳过，但编译上下文缺 LoRA 清单
         _LOG.warning("LoRA 目录读取失败（编译上下文缺 LoRA 清单，近似名无法对号）: %s", exc)
     try:
-        from app.services import template_store
-        templates = template_store.list_templates()
+        from app.services.capability_handlers import list_templates
+        catalog = list_templates()
+        templates = catalog["templates"]
         if templates:
             lines = "\n".join(
                 f"- {t.get('id')} {t.get('name') or ''}".rstrip()
@@ -155,7 +157,7 @@ def _pc_collect_attachments(ctx: CtxLike, text: str, attachments: list[dict]) ->
                     if isinstance(f, dict) and f.get('field'))
                 if brief:
                     field_lines.append(f"- {t.get('id')} {t.get('name') or ''} 暴露字段：{brief}")
-            catalog_text = f"共 {len(templates)} 个：\n{lines}\n"
+            catalog_text = f"共 {catalog['total']} 个（下列 {len(templates)} 个）：\n{lines}\n"
             if field_lines:
                 catalog_text += ("暴露字段（variants 里按 field 名写值；binding 标注语义落点——"
                                  "如 width 的 binding 是 latent_width 即潜在尺寸节点；用户提到 "
@@ -170,7 +172,7 @@ def _pc_collect_attachments(ctx: CtxLike, text: str, attachments: list[dict]) ->
         _LOG.warning("模板库读取失败（编译上下文缺模板清单）: %s", exc)
     recipe_catalog = _recipe_catalog_text()
     if recipe_catalog:
-        # 固化流程清单进编译上下文：意图高度一致时编译器可编排 plan.instantiate_recipe 整条重放
+        # 清单区分机械重放与骨架参考；重放资格由统一提交入口检查。
         attachments.append({"name": plan_compiler.RECIPE_CATALOG_NAME,
                             "text": recipe_catalog})
     knowledge = _knowledge_catalog_text()
@@ -348,13 +350,13 @@ def _pc_register_delegation(ctx: CtxLike, *, intent_text: str, judge_text: str,
         _LOG.warning("委派任务登记失败（委派继续，但任务会话缺该登记）: %s", exc)
 
 def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text: str,
-                      output_dir: str, configured: set, trace: list) -> dict | None:
+                      output_dir: str, configured: set, trace: list, intent_text: str | None = None) -> dict | None:
     """full 访问模式：跑自由循环（ReAct），step_limit/error 中断后自动续跑（上限 2 次）。
 
     仅在 `_agent_access_mode() == ACCESS_FULL` 时生效，否则返回 None 交给下游分派。
     逐字自 `plan_compiler_node` 搬移（判定逻辑与文案字面值零改动）。
     """
-    from app.services import capability_sandbox, fabric_loop, plan_tasks
+    from app.services import capability_sandbox, fabric_delivery, fabric_loop, plan_tasks
     if plan_tasks._agent_access_mode() != capability_sandbox.ACCESS_FULL:
         return None
     from app.services import fabric_checkpoint
@@ -369,6 +371,7 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
         return {"result_text": f"完全访问授权失败：租约存储写入失败（{exc}）。"
                                "请确认后端数据目录可写后重试。", "trace": trace}
     history_text = _fabric_knowledge_history(ctx, text)
+    intent = intent_text if intent_text is not None else text
     cp_id = f"fabric:{ctx.get('thread_id') or ctx.get('message_id') or 'sess'}"
     thread_id = str(ctx.get("thread_id") or "")
     repo_id = str(ctx.get("repo_id") or ctx.get("thread_id") or "")
@@ -376,7 +379,7 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
     def _cp_fn_full(step: int, msgs: list, steps: list, status: str) -> None:
         fabric_checkpoint.save({
             "id": cp_id, "status": status,
-            "intent": text, "history": history_text,
+            "intent": intent, "history": history_text,
             "delivery_intent": judge_text,
             "messages": msgs, "steps": steps,
             "lease_id": lease["id"], "pending_tool": "",
@@ -386,7 +389,9 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
 
     _resume_full: dict | None = None
     _cpf = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
-    if _cpf is not None:
+    delivery_skill = str((ctx.get("_invoked_skill") or {}).get("skill") or "")
+    if _cpf is not None and fabric_delivery.can_resume(intent, _cpf, delivery_skill):
+        intent = fabric_delivery.resumed_intent(intent, _cpf, delivery_skill)
         _resume_full = {"messages": list(_cpf.get("messages") or []),
                         "steps": list(_cpf.get("steps") or [])}
         # 续跑沿用断点里的技能标记（本轮无斜杠时），保证能力面解锁与断点 manifest 一致。
@@ -398,7 +403,7 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
     _auto = 0
     while True:
         outcome = fabric_loop.run_loop(**_fabric_run_args(
-            ctx, intent=text, history=history_text,
+            ctx, intent=intent, history=history_text,
             access_mode=capability_sandbox.ACCESS_FULL,
             lease_id=lease["id"], output_dir=output_dir,
             repo_id=repo_id,
@@ -406,9 +411,9 @@ def _pc_run_full_loop(ctx: CtxLike, state: AgentState, *, text: str, judge_text:
             resume=_resume_full, checkpoint_fn=_cp_fn_full,
             delivery_intent=judge_text,
         ))
-        if outcome.status in ("step_limit", "error") and _auto < 2:
+        if outcome.status in ("step_limit", "error") and outcome.can_auto_resume and _auto < 2:
             _cp2 = fabric_checkpoint.resumable(output_dir=output_dir, thread_id=thread_id)
-            if _cp2 is None:
+            if _cp2 is None or not fabric_delivery.can_resume(intent, _cp2, delivery_skill):
                 break
             _auto += 1
             _resume_full = {"messages": list(_cp2.get("messages") or []),
@@ -490,6 +495,11 @@ def _pc_approval_word_reply(ctx: CtxLike, text: str, output_dir: str, trace: lis
     _word = _pc_approval_word(text)
     if not _word:
         return None
+    if checkpoint := _workspace_file_approval_checkpoint(ctx):
+        return _fabric_approval_word(_word, ctx, output_dir, trace, checkpoint=checkpoint)
+    # 当前会话明确等待重绘审批，不能误批同作品另一个机械计划。
+    if _repaint_approval_pending(ctx):
+        return _fabric_approval_word(_word, ctx, output_dir, trace)
     from app.services import plan_tasks as _pt
     _pending = [t for t in _pt.list_tasks(output_dir=output_dir, limit=10)
                 if t["status"] == "awaiting_approval"]
@@ -518,6 +528,8 @@ def plan_compiler_node(state: AgentState) -> dict:
     output_dir = str(ctx.get("output_dir") or "").strip()
     if not output_dir:
         return {"result_text": "请先选择作品（计划文档需要落盘到作品文件夹）。", "trace": trace}
+    if repaint_cp := _repaint_progress_checkpoint(ctx, str(ctx.get("message") or text or "")):
+        return _check_repaint_progress(repaint_cp, output_dir, trace)
     configured = _pc_configured_models(ctx)
     # 审批词直通车：对话里发「批准/同意/执行/取消」不再编译新计划，
     # 直接审批/取消最近一个 awaiting_approval 计划（修复 2026-09-02 实锤：
@@ -569,21 +581,27 @@ def plan_compiler_node(state: AgentState) -> dict:
         # 显式调用既有技能＝流程已固化，不再问「要不要固化」（问与不问结果一样＝噪声）。
         ctx["_suppress_recipe"] = True
     _fabric_judge = _pc_judge_text(intent_text, ctx.get("history"))
+    _repaint = plan_validator.requires_repaint(intent_text)
+    if _repaint:
+        configured.add("image")  # ComfyUI 不需要另配云端生图模型；提交前探测目标机。
     # ── 事前固化询问（2026-09-10）：值得固化且清单无同类时先问一句（详见接缝 docstring）
     # 技能调用轮跳过询问（上面已 suppress）。
-    _offer_reply = None if _invoked else _pc_ask_recipe_offer(
+    workspace_file = not _invoked and plan_compiler.is_workspace_file_intent(intent_text)
+    if workspace_file:
+        ctx["_suppress_recipe"] = True
+    _offer_reply = None if _invoked or _repaint or workspace_file else _pc_ask_recipe_offer(
         ctx, output_dir=output_dir, trace=trace, intent_text=intent_text,
         judge_text=_fabric_judge, recovered=_offer_recovered)
     if _offer_reply is not None:
         return _offer_reply
     _full_reply = _pc_run_full_loop(ctx, state, text=text, judge_text=_fabric_judge,
                                     output_dir=output_dir, configured=configured,
-                                    trace=trace)
+                                    trace=trace, intent_text=intent_text)
     if _full_reply is not None:
         return _full_reply
     _pc_register_delegation(ctx, intent_text=intent_text, judge_text=_fabric_judge,
                             output_dir=output_dir)
-    if _invoked or plan_compiler.is_doc_delegation_intent(_fabric_judge):
+    if _invoked or _repaint or workspace_file or plan_compiler.is_doc_delegation_intent(_fabric_judge):
         # approval 内容生成型：自由循环断点审批（读文件/写条目/落盘逐个确认）。
         # 技能斜杠调用同样走此循环（技能＝内容生成型固化流程），不依赖交付强命令命中。
         return _run_fabric_content_loop(ctx, state, intent_text=intent_text,

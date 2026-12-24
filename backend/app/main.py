@@ -20,6 +20,8 @@ from app.db import init_db
 from app.services import comfy_hosts, comfy_launcher, repo_meta
 from app.services import comfy_watchdog
 from app.services import local_auth, remote_gate
+from app.services.lan_pairing import LanPairing, PairingError, paired
+from app.routers import lan_pairing as lan_pairing_api
 from app.services import mcp_capability
 from app.services import request_guard
 from app.services.workflow_build_tasks import start_worker as start_workflow_build_worker
@@ -169,6 +171,13 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     mcp_capability.install()
     # v0.3 插件运行时（2026-11-29 M0）：装载内置清单 + 扫 DATA_DIR/plugins 并建四态视图。
     # 单插件失败只记 failed，**不得**挡住核心启动；本调用幂等（POST /api/plugins/reload 同源）。
+    #
+    # 装载前先播种**随包出厂**的插件（2026-12-06）：手机端没有 python CLI，插件要能在
+    # 核心进程内起网关，就必须有"出厂"这一档身份（见 plugin_runtime 的 `.bundled.json`）。
+    # 桌面开发树里没有 `_bundled_plugins/` ⇒ 这一步空转，行为与之前一致。
+    seeded_plugins = plugin_runtime.seed_bundled_plugins()
+    if seeded_plugins:
+        _LOG.warning("已播种随包出厂插件：%s", ", ".join(seeded_plugins))
     plugin_runtime.load_all()
     # M4 第一段：内置插件声明的渲染器进插画渲染表（外部插件只声明、不注册）。
     _install_plugin_renderers()
@@ -189,7 +198,15 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         threading.Thread(target=_autostart_comfyui, name="comfy-autostart", daemon=True).start()
     comfy_watchdog.start_watchdog()
     install_connection_reset_filter(asyncio.get_running_loop())
+    lan = getattr(_app.state, "lan_pairing", None)
+    if lan is not None:
+        try:
+            lan.restore()
+        except PairingError as exc:
+            _LOG.warning("未恢复局域网配对服务：%s", exc)
     yield
+    if lan is not None:
+        lan.stop()
     # 退出路径：把我们拉起的插件网关都关掉，不留孤儿进程（M5）。
     plugin_gateway_host.stop_all()
     # 关闭 ComfyUI（2026-11-30 用户实锤「关闭项目 comfyui 怎么没有一起关闭」）。
@@ -226,7 +243,7 @@ async def _loopback_only(request: Request, call_next):
         client_host=request.client.host if request.client else "",
         origin=request.headers.get("origin", ""),
         host_header=request.headers.get("host", ""),
-        allow_remote=_ALLOW_REMOTE,
+        allow_remote=_ALLOW_REMOTE or paired(request.scope),
         path=request.url.path,
         sec_fetch_site=request.headers.get("sec-fetch-site", ""),
         sec_fetch_mode=request.headers.get("sec-fetch-mode", ""),
@@ -241,7 +258,7 @@ async def _loopback_only(request: Request, call_next):
 # PC 本机（回环对端）零变化。
 @app.middleware("http")
 async def _remote_capability_gate(request: Request, call_next):
-    if _ALLOW_REMOTE and request.client:
+    if _ALLOW_REMOTE and request.client and not paired(request.scope):
         host = request.client.host or ""
         if remote_gate.is_remote(host):
             detail = remote_gate.verdict(
@@ -368,6 +385,10 @@ app.include_router(docs.router, prefix="/api/docs", tags=["docs"])
 app.include_router(artifacts.router, prefix="/api/artifacts", tags=["artifacts"])
 app.include_router(transfer.router, prefix="/api/transfer", tags=["transfer"])
 app.include_router(config_transfer.router, prefix="/api/config", tags=["config"])
+
+if os.environ.get("LAF_MOBILE_REMOTE", "") != "1":
+    app.state.lan_pairing = LanPairing(app)
+    app.include_router(lan_pairing_api.router, prefix="/api/pairing", tags=["pairing"])
 
 # 手机独立模式（壳层设 LAF_MOBILE_REMOTE=1）：联机同库配置端点 + 反向代理。
 # PC 后端不设该变量 ⇒ 不注册、不装中间件，行为与既有完全一致。

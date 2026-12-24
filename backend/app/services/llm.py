@@ -12,7 +12,9 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -23,6 +25,9 @@ def normalize_base_url(base_url: str) -> str:
     if not url.endswith("/v1") and "/chat/completions" not in url:
         url += "/v1"
     return url
+
+
+freepool_session: ContextVar[str] = ContextVar("freepool_session", default="")
 
 
 def flatten_content(content: Any) -> str:
@@ -60,6 +65,12 @@ def build_model(base_url: str, api_key: str, model: str,
     """
     if not base_url or not model:
         raise ValueError("请先在「设置 → 对话模型」配置接口地址与模型")
+    if not (api_key or "").strip():
+        # 漏网的聊天/摘要/后台调用兜底：空 key + 已声明的本地插件网关 → 代取口令。
+        # 主路径已在 agent_request_context 代取；这里保证直接调 llm 的路径也不 401。
+        from app.plugin_gateway_keys import resolve_chat_gateway_key
+
+        api_key = resolve_chat_gateway_key(base_url) or api_key
     from langchain.chat_models import init_chat_model
     kw = dict(
         model_provider="openai",
@@ -79,6 +90,8 @@ def build_model(base_url: str, api_key: str, model: str,
         # ChatOpenAI 都等价于「原样并进请求体」，后者依赖版本，且我们要的只是这个请求字段。
         kw["model_kwargs"] = {"stream_options": {"include_usage": True}}
     p = (proxy or "").strip()
+    if not p and kw["base_url"] == "http://127.0.0.1:18326/v1" and (session := freepool_session.get()):
+        kw["default_headers"] = {"X-FreePool-Session": session}
     # 流式读超时（「多久一个字节都没收到就判死」）。
     # 2026-08-31 定 30s，依据是「正常吐字 1 秒都不到，30s 无 token 必然上游卡死」。
     # ⚠ 2026-10-20 实测该假设已失效：中转改为**缓冲式下发**，同一轮内三次调用
@@ -151,6 +164,14 @@ def _is_local_url(base_url: str) -> bool:
     return False
 
 
+def local_ollama_endpoint(base_url: str, api_key: str) -> bool:
+    """显式 Ollama 本机配置，排除一般兼容网关和远程地址。"""
+    if api_key != "ollama":
+        return False
+    url = urlsplit(base_url.rstrip("/"))
+    return url.hostname in {"localhost", "127.0.0.1", "::1"} and url.path in ("", "/v1")
+
+
 class StreamInterrupted(RuntimeError):
     """流式调用中途失败：携带已收到的**原始增量**（已付费 token 不得作废）。
 
@@ -167,9 +188,91 @@ class StreamInterrupted(RuntimeError):
         self.partial = partial or ""
 
 
+def _status_code(err: Exception) -> int | None:
+    """从异常里取 HTTP 状态码（OpenAI SDK `.status_code` / httpx `.response.status_code`）。"""
+    code = getattr(err, "status_code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+        return code
+    response = getattr(err, "response", None)
+    code = getattr(response, "status_code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+        return code
+    return None
+
+
+# 与 OpenAI SDK 默认重试集对齐：408/409/429 + 5xx 值得重试；其余 4xx 是确定性错误。
+_TRANSIENT_HTTP = frozenset({408, 409, 425, 429})
+
+
+def is_auth_rejected(err: BaseException | None) -> bool:
+    """识别 SDK 401 及保留在异常原因链里的 401，不从日志文案猜测。"""
+    seen: set[int] = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if isinstance(err, Exception) and _status_code(err) == 401:
+            return True
+        err = err.__cause__
+    return False
+
+
+_TRAE_4011 = re.compile(r"^TRAE 上游错误[（(]码\s*4011[）)]")
+
+
+def _pool_error(err: BaseException | None) -> tuple[str, str]:
+    """读取 OpenAI 风格号池错误；兼容 SDK 已解包和保留外层 envelope 两种形态。"""
+    seen: set[int] = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        body = getattr(err, "body", None)
+        if isinstance(body, dict):
+            item = body.get("error", body)
+            if isinstance(item, dict) and item.get("type") == "pool_error":
+                code = item.get("code")
+                if isinstance(code, str) and code:
+                    message = str(item.get("message") or "")
+                    if code == "upstream_failed" and _TRAE_4011.match(message):
+                        code = "model_rate_limited"
+                    return code, message
+        err = err.__cause__
+    return "", ""
+
+
+def pool_error_code(err: BaseException | None) -> str:
+    return _pool_error(err)[0]
+
+
+def _chat_rate_limit_detail(err: Exception | None) -> str | None:
+    code, message = _pool_error(err)
+    if code == "model_rate_limited":
+        if _TRAE_4011.match(message):
+            return "TRAE 拒绝本次对话（4011）。请在 TRAE 客户端检查此账号的对话状态。"
+        return "当前模型触发上游限流，请稍后重试或选择其他模型。"
+    if code == "account_rate_limited":
+        return "当前账号触发上游限流，请稍后重试。"
+    return None
+
+
 def _is_transient(err: Exception) -> bool:
-    """判断是否上游临时故障（值得重试）：502/503/504、timeout、connection、upstream 等。
-    中转对大请求/长耗时请求常临时 502(upstream_error)，短对话不触发——退避重试多能自愈。"""
+    """判断是否上游临时故障（值得重试）：状态码优先，文本兜底。
+
+    2026-12-07：此前只看错误文本子串——`Error code: 582` 判非瞬时、
+    业务错误文本里的 "upstream" 判瞬时，都靠巧合。现在先读结构化状态码：
+    408/409/425/429 与 5xx 瞬时，其余 4xx 确定性；
+    没有状态码的连接/超时异常与旧文本白名单仍兜底。
+    """
+    pool_code = pool_error_code(err)
+    if pool_code:
+        # 429/冷却需要等号池恢复；老网关 pool_unavailable 也不是网络重连能修复的。
+        return pool_code == "upstream_failed" and (_status_code(err) or 0) >= 500
+    code = _status_code(err)
+    if code is not None:
+        if code in _TRANSIENT_HTTP or 500 <= code <= 599:
+            return True
+        if 400 <= code <= 499:
+            return False
+    name = type(err).__name__.lower()
+    if "timeout" in name or "connection" in name:
+        return True
     s = str(err).lower()
     return any(t in s for t in (
         "502", "503", "504", "upstream", "timeout", "timed out",
@@ -185,8 +288,11 @@ def _attempt_note(index: int | str, err: Exception, seconds: float, *, transient
     根本分不清哪些是我们的、哪些是 SDK 的（真机：23:07 表格整理 3 发、
     插画判据一次调用 432.7s，都栽在这上面）。
 
-    判据：**单次尝试的耗时 vs 该次配置的读超时**——若一次 `invoke` 耗时约为超时的
-    2～3 倍，多出来的就是 SDK 的重试；配合「本层尝试 N 次」即可反推总发数。
+    2026-12-07 起 `chat_messages` / `chat_messages_stream` 都显式 `sdk_retries=0`，
+    「本层尝试 N 次」就是全部发数；摘要格式保留供既有排障习惯使用。
+
+    判据：**单次尝试的耗时 vs 该次配置的读超时**——若一次 `invoke` 明显超过超时，
+    说明本层之外仍有隐藏重试（外部调用方自行构造模型时才会出现）。
 
     ⚠ 摘要文本刻意不新增 "timeout" / "upstream" / "5xx" 这类字面：整串会随异常
     再次被 `_is_transient` / `is_client_rejected` 读取，不能污染上游判定
@@ -558,16 +664,20 @@ def chat_messages(base_url: str, api_key: str, model: str, messages: list[dict],
                   provider_profile: str = "",
                   timeout_override: float | None = None,
                   on_usage: Callable[[dict], None] | None = None,
-                  on_retry: Callable[[int, Exception], None] | None = None) -> str:
+                  on_retry: Callable[[int, Exception], None] | None = None,
+                  response_format: dict | None = None) -> str:
     """多消息单轮对话：messages=[{"role":"system|user|assistant","content":..}]，保留各条 role
     发给模型（不折叠成单 system 串），返回展平后的回复文本。空/无 content 的条目跳过。
     上游临时故障退避重试；调用失败抛 RuntimeError。`chat` 是它 system+user 两条的特例。
     on_usage: 可选回调，成功后收到解析后的 usage dict（prompt/completion/cached/total/cache_hit_ratio）。"""
     max_tokens = cap_max_tokens(model, max_tokens)  # 模型输出上限收敛（min 语义，见 cap_max_tokens）
     payload = _payload(model, messages, provider_profile=provider_profile)
+    # sdk_retries=0：SDK 默认再试 2 次会把本层重试预算乘成最多 6 发（2026-12-07 收口）。
     llm = build_model(base_url, api_key, model, temperature=temperature, proxy=proxy,
-                      top_p=top_p, max_tokens=max_tokens,
+                      top_p=top_p, max_tokens=max_tokens, sdk_retries=0,
                       timeout_override=timeout_override)
+    if response_format is not None:
+        llm = llm.bind(response_format=response_format, stop=["<tool_call|>"])
     last: Exception | None = None
     attempts: list[str] = []
     for i in range(max(1, retries)):
@@ -607,14 +717,14 @@ def chat_messages(base_url: str, api_key: str, model: str, messages: list[dict],
     # 退回与仓库对话完全相同的构造。代理本身好用的人不会走到这里（第一轮就成功了）。
     attempted_plain = False
     plain_note = ""
-    if proxy and isinstance(last, Exception) and _is_proxy_side_error(last):
+    if proxy and isinstance(last, Exception) and not pool_error_code(last) and _is_proxy_side_error(last):
         attempted_plain = True
         _LOG.warning("代理调用失败（%s），回退直连再试一次：%s", proxy, last)
         plain_started = time.monotonic()
         try:
             plain = build_model(base_url, api_key, model, temperature=temperature,
                                 proxy="", top_p=top_p, max_tokens=max_tokens,
-                                timeout_override=timeout_override)
+                                sdk_retries=0, timeout_override=timeout_override)
             resp = plain.invoke(payload)
             return flatten_content(resp.content).strip()
         except Exception as e:  # noqa: BLE001
@@ -626,11 +736,13 @@ def chat_messages(base_url: str, api_key: str, model: str, messages: list[dict],
     # 「已经直连也连不上」——这两种的处理方式完全相反。
     hint = "（已尝试去代理直连，仍失败 ⇒ 该接口必须走代理，问题在代理本身）" if attempted_plain else ""
     # 2026-10-20 观测补口：把「本层到底试了几次、每次多久」写进错误信息——
-    # 非流式链的重试此前完全不可见（SDK 层还会偷偷再试 2 次），网关看到 N 发请求时
-    # 无法归因。这里只加描述、不改控制流，重试与否仍由 `_is_transient` 决定。
+    # 非流式链的重试此前完全不可见（当时 SDK 层还会偷偷再试 2 次；2026-12-07 起
+    # 显式 sdk_retries=0，本层摘要即全部发数）。这里只加描述、不改控制流，
+    # 重试与否仍由 `_is_transient` 决定。
     digest = "（本层尝试 {} 次：{}{}）".format(len(attempts), " ｜ ".join(attempts), plain_note)
     _LOG.warning("chat_messages 失败汇总：%s", digest)
-    raise RuntimeError(f"调用对话模型失败：{last}{hint}{digest}")
+    detail = _chat_rate_limit_detail(last) or f"{last}{hint}{digest}"
+    raise RuntimeError(f"调用对话模型失败：{detail}") from last
 
 
 def _stop_reason(chunk: Any) -> str:
@@ -766,10 +878,15 @@ def chat_messages_stream(base_url: str, api_key: str, model: str, messages: list
                          timeout_override: float | None = None,
                          on_usage: Callable[[dict], None] | None = None,
                          on_finish: Callable[[dict], None] | None = None,
-                         should_abort: Callable[[], bool] | None = None) -> str:
+                         on_retry: Callable[[int, Exception], None] | None = None,
+                         should_abort: Callable[[], bool] | None = None,
+                         response_format: dict | None = None,
+                         request_stream_usage: bool = True) -> str:
     """流式调用多消息对话，并把每个正文增量交给调用方；同时返回完整原文供后处理。
 
     仅在本次尝试尚未产生任何增量时重试，避免连接中断后把已显示的半段正文重复输出。
+    on_retry: 可选回调，**确定还要重试时**收到 (刚失败的尝试序号, 异常)；
+      与 `chat_messages` 同语义（2026-12-07 补齐：此前流式逐次失败完全不可见）。
     timeout_override: 显式覆盖流式默认读超时（30s）——2026-09-04 非流式可取消收口：
       关闭流式输出的场景也走本通道做本地聚合（外部语义仍是整段返回），首 token 慢的
       模型需要沿用原非流式的宽限（120s 代理 / 200s 公网），否则被 30s 误掐。
@@ -777,21 +894,25 @@ def chat_messages_stream(base_url: str, api_key: str, model: str, messages: list
     on_finish: 可选回调，成功结束后收到 {"finish_reason": …}；流被中途掐断时为空串。
     should_abort: 可选取消探针（用户点停止）。**每 0.2s 在无增量时也会查**——
       为真即关闭底层连接并抛 StreamAborted，不再依赖「等到下一个 token」（2026-10-21）。
+    response_format: 已知支持该能力的上游可用 JSON Schema 约束流式输出。
+    request_stream_usage: 禁用时不额外请求 usage 字段，仍读取上游主动返回的用量。
     """
     max_tokens = cap_max_tokens(model, max_tokens)  # 模型输出上限收敛（min 语义，见 cap_max_tokens）
     payload = _payload(model, messages, provider_profile=provider_profile)
     _read_timeout = timeout_override if timeout_override is not None else _stream_read_timeout()
 
-    def _build():
+    def _build(send_usage_opt: bool):
         # stream_usage：不显式要 usage，OpenAI 兼容网关在流式末块不回该字段（观测恒为 0）。
         client = _make_http_client(base_url, proxy, _read_timeout) if should_abort is not None else None
         try:
             llm = build_model(
                 base_url, api_key, model, temperature=temperature, streaming=True, proxy=proxy,
                 top_p=top_p, max_tokens=max_tokens, sdk_retries=0,
-                timeout_override=timeout_override, stream_usage=_stream_usage_enabled(),
+                timeout_override=timeout_override, stream_usage=send_usage_opt,
                 http_client=client,
             )
+            if response_format is not None:
+                llm = llm.bind(response_format=response_format)
         except Exception:  # noqa: BLE001 - 建模型失败（配置缺失等）也要释放刚建的 client
             _close_quietly(client)
             raise
@@ -801,12 +922,14 @@ def chat_messages_stream(base_url: str, api_key: str, model: str, messages: list
     # 已收到的原始增量。断流时随异常带走（StreamInterrupted.partial），
     # 让上层能「从断点续写」而不是整段重掷（2026-10-20 定案，见 StreamInterrupted）。
     last_partial = ""
+    attempts: list[str] = []
     attempt = 0
     while attempt < max(1, retries):
         attempt += 1
-        sent_usage_opt = _stream_usage_enabled()
+        started = time.monotonic()
+        sent_usage_opt = request_stream_usage and _stream_usage_enabled()
         parts: list[str] = []
-        llm, client = _build()
+        llm, client = _build(sent_usage_opt)
         try:
             # 流式模式：LangChain stream 返回 Iterator[AIMessageChunk]，usage 在收尾块里。
             last_chunk_usage = None
@@ -854,10 +977,16 @@ def chat_messages_stream(base_url: str, api_key: str, model: str, messages: list
             raise
         except Exception as e:  # noqa: BLE001
             last = e
+            elapsed = time.monotonic() - started
             # 断流现场留档：本次尝试已吐出的增量。重试会从零再来，这里只保**最后一次**——
             # 拼接续写要的是「最接近断点的那份残缺输出」。
             last_partial = "".join(parts)
-            if sent_usage_opt and _looks_like_stream_options_rejected(e):
+            degrade = sent_usage_opt and not pool_error_code(e) and _looks_like_stream_options_rejected(e)
+            # 降级不是瞬时错误（多为 400），但确实会再发一次，按「降级」单独记。
+            attempts.append(_attempt_note(
+                "降级" if degrade else attempt, e, elapsed,
+                transient=True if degrade else _is_transient(e)))
+            if degrade:
                 # 上游明确不要 stream_options：关掉开关、不带该字段重建模型再试一次。
                 # 这次降级**不消耗重试预算**（attempt 回退），否则 retries=1 时整条流直接废。
                 _disable_stream_usage()
@@ -865,8 +994,19 @@ def chat_messages_stream(base_url: str, api_key: str, model: str, messages: list
                 continue
             if parts or attempt >= max(1, retries) or not _is_transient(e):
                 break
+            if callable(on_retry):
+                try:
+                    on_retry(attempt, e)
+                except Exception as exc:  # noqa: BLE001 [EXC-留痕] on_retry 回调失败不阻断重试，但该次重试未上报
+                    _LOG.warning("on_retry 回调失败（退避重试继续，但该次重试未上报）: %s", exc)
             time.sleep(2 ** (attempt - 1))
-    raise StreamInterrupted(f"调用对话模型失败：{last}", last_partial)
+    if attempts:
+        # 逐次错误细节只进日志：拼进异常文本会被 `is_client_rejected` 的文本兜底
+        # 重新读取，前一次 5xx 的字面足以把最终 4xx 判成「瞬时」（判死失效）。
+        _LOG.warning("chat_messages_stream 失败汇总：%s", " ｜ ".join(attempts))
+    count = f"（本层尝试 {len(attempts)} 次）" if attempts else ""
+    detail = _chat_rate_limit_detail(last) or f"{last}{count}"
+    raise StreamInterrupted(f"调用对话模型失败：{detail}", last_partial) from last
 
 
 def _disable_stream_usage() -> None:
@@ -880,17 +1020,43 @@ def chat(base_url: str, api_key: str, model: str, system: str, user: str,
          top_p: float | None = None, max_tokens: int | None = None,
          timeout: float | None = None,
          on_retry: Callable[[int, Exception], None] | None = None,
-         on_usage: Callable[[dict], None] | None = None) -> str:
+         on_usage: Callable[[dict], None] | None = None,
+         response_format: dict | None = None, ollama_context: int | None = None) -> str:
     """非流式单轮对话（system+user 两条），返回展平后的回复文本。多角色片段用 chat_messages。
 
     on_usage: 可选回调，成功后收到解析后的 usage dict（2026-09-12 P0 补——此前只有
         chat_messages / chat_messages_stream 有，fabric 自由循环的每条决策走的就是本函数，
     结果整个循环的成本与命中率都观测不到）。
     """
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if ollama_context and response_format and local_ollama_endpoint(base_url, api_key):
+        import httpx
+
+        url = urlsplit(base_url.rstrip("/"))
+        schema = response_format.get("json_schema", {}).get("schema")
+        if schema:
+            with httpx.Client(trust_env=False, timeout=timeout) as client:
+                response = client.post(url._replace(path="/api/chat").geturl(), json={
+                    "model": model, "messages": messages, "stream": False, "think": False,
+                    "format": schema,
+                    "options": {"num_ctx": ollama_context, "num_predict": max_tokens or -1,
+                                "temperature": temperature},
+                })
+            if response.is_success:
+                payload = response.json()
+                if on_usage:
+                    on_usage(_collect_usage({
+                        "input_tokens": payload.get("prompt_eval_count"),
+                        "output_tokens": payload.get("eval_count"),
+                    }))
+                return flatten_content(payload["message"]["content"]).strip()
+            # 本机内存不足或服务只支持兼容端点时，仍允许调用方消费兼容结果。
+            if response.status_code not in (404, 405, 500, 503):
+                response.raise_for_status()
     return chat_messages(
-        base_url, api_key, model,
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        base_url, api_key, model, messages,
         temperature=temperature, proxy=proxy, retries=retries,
         top_p=top_p, max_tokens=max_tokens, timeout_override=timeout,
         on_retry=on_retry, on_usage=on_usage,
+        response_format=response_format,
     )

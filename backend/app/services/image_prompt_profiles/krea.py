@@ -139,6 +139,15 @@ def _first_person_krea_guards(prompt: str, scene: Mapping[str, object]) -> str:
 
 def _krea_scene_fallback(scene: Mapping[str, object]) -> str:
     """连续硬失败时给出两段式纯英文剧情插画描述（第一段 tags、第二段内容文段）。"""
+    if scene.get("establish"):
+        camera = _scene_camera_tag(scene)
+        facts = _concrete_scene_facts(scene)
+        content = ". ".join(facts) if facts else _environment_phrase(scene, default="the surrounding space")
+        return (
+            f"{camera}, unoccupied setting, clear spatial layout\n"
+            f"Frame {content}. Show the location or object at the stated scale with clear edges "
+            "and readable spatial relations. The frame contains only the setting and objects."
+        )
     multi_sentences = _fallback_multi_actor_sentences(scene)
     concrete_facts = _concrete_scene_facts(scene)
     fact_sentence = (

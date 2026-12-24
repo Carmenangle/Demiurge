@@ -810,7 +810,7 @@ _SCENE_ACTION_RULES = (
     (r"(?:口交|口含|含住|吞入|舔舐|舔净).{0,12}(?:阳具|肉棒|柱身|龟头)|(?:阳具|肉棒|柱身|龟头).{0,12}(?:含住|吞入|舔舐|舔净)", "fellatio with the shaft in the mouth"),
     (r"(?:指尖|手指).{0,12}(?:挑开|挑逗|爱抚|抚摸)", "fingertips teasing"),
     (r"(?:冰凤|灵力|阳元).{0,12}(?:灌入|灌顶|注入)", "channeling spiritual energy into the body"),
-    (r"(?:搬|卸).{0,12}木箱|木箱.{0,12}(?:搬|卸)|搬下|搬到|卸下|卸货",
+    (r"(?:搬|卸)[^。！？\n]{0,12}木箱|木箱[^。！？\n]{0,12}(?:搬|卸)",
      "unloading a wooden medicine crate"),
     (r"扛着|背着|搬着", "carrying"),
     # 2026-09-20 第 27 刀（用户实锤：「只说了一个角色跪下掰开臀部，但本应该是弯腰翘起屁股掰开臀部」）
@@ -1118,6 +1118,10 @@ _VISUAL_FACT_RULES: tuple[tuple[str, str, str], ...] = (
     # 只翻译可视属性、不含角色专名；输出判据放宽到「银发 + 马尾/头发」同句，避免模型写
     # `silver high ponytail` 却被判「没写银发」而重复补一条。
     (r"银发|银色?(?:长发|秀发|高马尾)|一头银色", "silver hair", r"\bsilver\b[^.]{0,24}\b(?:hair|ponytail)\b"),
+    (r"银灰(?:色)?(?:齐耳)?短发|银灰(?:色)?[^，。]{0,4}短发", "silver-gray short hair", r"\bsilver[- ]?(?:gray|grey)\b[^.]{0,24}\b(?:short hair|cropped hair|bob)\b"),
+    (r"琥珀色?(?:的)?(?:眼睛|眼|双眸|眼眸)|琥珀色?眼", "amber eyes", r"\bamber\b[^.]{0,16}\beyes\b"),
+    (r"左眼下方.{0,4}小痣|左眼下.{0,3}小痣|眼下.{0,3}小痣|泪痣", "a small mole below the left eye", r"\b(?:small )?mole\b[^.]{0,24}\b(?:below|under)\b[^.]{0,12}\b(?:left )?eye\b"),
+    (r"高挑.{0,3}纤细|身材高挑|高挑苗条", "a tall slender figure", r"\btall\b[^.]{0,18}\bslender\b|\bslender\b[^.]{0,18}\bfigure\b"),
     # 第 112 刀（用户实锤「发色外貌特征丢失」）：卡稳定外貌此前零映射 ⇒ 账本 appearance
     # 期望空 ⇒ LLM 漏写时无机械补全（上一版碰巧 LLM 写了，这一版去写动作把外貌丢了）。
     # 与 2026-11-11 银发/狐耳同族：只翻译可视属性、不含角色专名；输出判据放宽到同句。
@@ -4442,7 +4446,7 @@ _FIELD_PATTERNS = {
     "wardrobe": re.compile(r"\b(?:dress|robe|skirt|shirt|jacket|coat|stockings?|socks?|fabric|garment|clothing)\b", re.I),
     "location": re.compile(r"\b(?:bedchamber|chamber|room|cell|corridor|railing|gate|entrance|forest|street|hall|enclosure|village|outdoors?)\b", re.I),
     "camera": re.compile(r"\b(?:shot|view|angle|lens|focal|perspective|depth of field|camera)\b", re.I),
-    "composition": re.compile(r"\b(?:composition|foreground|background|negative space|visual focus|frame|thirds?|diagonal)\b", re.I),
+    "composition": re.compile(r"\b(?:composition|foreground|background|negative space|visual focus|frame|thirds?|diagonal|perspective|medium shot|medium close-up|close-up|wide shot|full shot|long shot|three-quarter view)\b", re.I),
     "lighting": re.compile(r"\b(?:light|lighting|shadow|highlight|backlit|rim light|color temperature)\b", re.I),
     "material": re.compile(r"\b(?:material|texture|fabric|silk|gauze|folds?|skin|hair|wood|metal|wet|moisture)\b", re.I),
     "quality": re.compile(r"\b(?:anatomy|contours?|clean edges?|fine detail|fidelity|polished|best quality|masterpiece)\b", re.I),
@@ -4451,6 +4455,7 @@ _FIELD_PATTERNS = {
 
 _LOCATION_RULES = (
     (r"寝殿|卧室", "bedchamber"),
+    (r"钟表铺|钟表店|钟表行", "an old clock shop"),
     (r"挤奶室|挤奶房", "a milking room"),
     (r"天牢|牢房|囚室|禁闭室", "confinement cell"),
     (r"长廊|走廊", "corridor"),
@@ -4504,10 +4509,15 @@ _ANCHOR_WARDROBE_RULES = (
     (r"长裙|短裙|纱裙", "a long dress"),
     (r"长袍|袍服|袍", "a robe"),
     (r"西装", "a suit"),
+    (r"深蓝(?:色)?[^、，。；;]{0,4}(?:短外套|外套)|藏青(?:色)?[^、，。；;]{0,4}(?:短外套|外套)", "a dark blue short jacket"),
+    (r"短外套", "a short jacket"),
+    (r"黑(?:色)?[^、，。；;]{0,4}长裤", "black pants"),
+    (r"长裤", "pants"),
     (r"制服", "a uniform"),
     (r"铠甲|甲胄", "armor"),
     (r"披风|斗篷", "a cloak"),
     (r"高跟鞋", "high heels"),
+    (r"棕(?:色)?短靴|棕(?:色)?靴", "brown boots"),
     (r"靴", "boots"),
     (r"丝袜", "stockings"),
     (r"项圈", "a collar"),
@@ -4523,6 +4533,10 @@ _ANCHOR_WARDROBE_RULES = (
 _FALLBACK_WARDROBE_RULES = (
     (r"婚纱", "white wedding gown"),
     (r"头纱|面纱", "bridal veil"),
+    (r"深蓝(?:色)?[^、，。；;]{0,4}(?:短外套|外套)|藏青(?:色)?[^、，。；;]{0,4}(?:短外套|外套)", "a dark blue short jacket"),
+    (r"短外套", "a short jacket"),
+    (r"黑(?:色)?[^、，。；;]{0,4}长裤", "black pants"),
+    (r"棕(?:色)?短靴|棕(?:色)?靴", "brown boots"),
     (r"裙摆勾破|勾破|勾出一道口子", "torn hem"),
     (r"蚕丝白袜|白丝袜|白色丝袜|白丝", "white silk stockings"),
     (r"白色高跟|白高跟", "white high heels"),
