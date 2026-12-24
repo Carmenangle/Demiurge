@@ -3,7 +3,7 @@
   "entries": [
     {
       "tool": "pip-audit",
-      "id": "GHSA-rr9w-vmjp-9cg9",
+      "id": "CVE-2026-137940",
       "package": "pillow",
       "reason": "CVE-2026-137940；pip-audit 当前报告无已知修复版本。项目通过 image_guard 限制 Pillow 解码像素规模，输入路径受现有作品根与上传校验约束；该条目仅作短期门禁豁免，待上游发布修复版本立即复核并升级，禁止永久保留。",
       "expires": "2027-01-31"
