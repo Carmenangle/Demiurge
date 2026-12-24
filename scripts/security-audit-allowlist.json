@@ -3,6 +3,13 @@
   "entries": [
     {
       "tool": "pip-audit",
+      "id": "GHSA-rr9w-vmjp-9cg9",
+      "package": "pillow",
+      "reason": "CVE-2026-137940；pip-audit 当前报告无已知修复版本。项目通过 image_guard 限制 Pillow 解码像素规模，输入路径受现有作品根与上传校验约束；该条目仅作短期门禁豁免，待上游发布修复版本立即复核并升级，禁止永久保留。",
+      "expires": "2027-01-31"
+    },
+    {
+      "tool": "pip-audit",
       "id": "PYSEC-2026-311",
       "package": "chromadb",
       "reason": "CVE-2026-45829（服务端预认证代码注入，GHSA-f4j7-r4q5-qw2c）；上游 last_affected = 1.5.9（当前最新版），无修复版本可升；本工程 Chroma 只以嵌入式 PersistentClient 读本机目录（rag_backend / repo_meta / scenario_lab / output_path_migration），不起 chromd、不经 HttpClient ⇒ 预认证代码注入路径不在本产品暴露面上",

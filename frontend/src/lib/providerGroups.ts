@@ -44,7 +44,6 @@ export type ProviderModelRef = {
   displayName?: string;
   baseUrl: string;
   apiKey: string;
-  models?: ChatModel["models"];
   providerProfile?: ChatModel["providerProfile"];
   /** 用户在设置里显式指定的类别（有则优先）。 */
   kind?: string;
