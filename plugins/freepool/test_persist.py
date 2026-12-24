@@ -18,17 +18,22 @@ P0-1 的缺陷链跨了三层：适配器 `done` → `_login_status` 取渠道 �
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import serve  # noqa: E402
+from trae_sender import build_headers  # noqa: E402
 
 
 # ── 起服务 ────────────────────────────────────────────────────────────────
@@ -39,11 +44,11 @@ class _Client:
     def __init__(self, base: str):
         self.base = base
 
-    def _open(self, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def _open(self, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             f"{self.base}{path}", data=data,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})},
             method="POST" if data is not None else "GET",
         )
         # 回环探测：显式禁用代理，否则 Clash 会把 127.0.0.1 也带走。
@@ -55,10 +60,10 @@ class _Client:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def post(self, path: str, body: dict) -> tuple[int, dict]:
-        return self._open(path, body)
+        return self._open(path, body, "test-admin")
 
     def get(self, path: str) -> tuple[int, dict]:
-        return self._open(path)
+        return self._open(path, token="test-admin")
 
 
 @pytest.fixture()
@@ -71,6 +76,8 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(serve, "STORE", store, raising=False)
     monkeypatch.setattr(serve, "ADMIN_KEY", "test-admin", raising=False)
     serve.LOGIN_CHANNEL.clear()
+    serve._LOGIN_RECEIPTS.clear()
+    serve._LOGIN_DEADLINES.clear()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -82,6 +89,129 @@ def server(tmp_path, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         serve.LOGIN_CHANNEL.clear()
+        serve._LOGIN_RECEIPTS.clear()
+        serve._LOGIN_DEADLINES.clear()
+
+
+def test_loopback_without_admin_key_cannot_read_or_manage_pool(server):
+    client, _ = server
+    assert client._open("/ready")[0] == 200
+    assert client._open("/admin/gateway-key")[0] == 401
+    assert client._open("/admin/panel-data")[0] == 401
+    assert client._open("/admin/toggle-model", {"model": "test", "enabled": False})[0] == 401
+    assert client.get("/admin/panel-data")[0] == 200
+    assert client.get("/admin/gateway-key")[1]["key"] == serve.STORE.gw_key
+
+
+def test_routing_policy_is_persisted_and_used_by_chat_http(server, monkeypatch):
+    client, state_path = server
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    del state["routing_policy"]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    store = serve.Store(state_path)
+    monkeypatch.setattr(serve, "STORE", store)
+    for ref in ("a", "b"):
+        store.upsert(serve.pool.Account(
+            ref, "openai", ref, "http://upstream.local", f"TEST-secret-{ref}", ["m"],
+        ))
+
+    path = "/admin/routing-policy"
+    assert client.post(path, {})[1]["policy"]["strategy"] == "round_robin"
+    status, body = client.post(path, {"policy": {"strategy": "weighted_round_robin", "weights": {"a": 3}}})
+    assert status == 200 and body["ok"]
+    assert "TEST-secret" not in json.dumps(body)
+    assert serve.Store(state_path).routing_settings() == body
+    assert not client.post(path, {"policy": {"max_credentials": True}})[1]["ok"]
+    assert client.post(path, {})[1] == body
+
+    class Response:
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    attempts = []
+
+    def sender(**kwargs):
+        attempts.append(kwargs["account"].id)
+        return Response()
+
+    monkeypatch.setitem(serve.gateway.SENDERS, "openai", sender)
+    for _ in range(8):
+        assert client._open("/v1/chat/completions", {"model": "m"}, store.gw_key)[0] == 200
+    assert attempts.count("a") == 6
+    assert attempts.count("b") == 2
+
+    def cannot_save():
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(store, "_save", cannot_save)
+    assert client.post(path, {"policy": {"strategy": "fill_first"}})[0] == 500
+    assert client.post(path, {})[1] == body
+
+
+@pytest.mark.parametrize("automatic_starts", [True, False])
+def test_manual_and_automatic_renewal_share_one_in_flight_per_account(server, monkeypatch, automatic_starts):
+    client, state_path = server
+    entered = threading.Event()
+    release = threading.Event()
+    seen = []
+    now = time.time()
+    account = serve.pool.Account("renew-race", "trae", "测试号", "http://upstream.local", "TEST-old")
+    account.credential_meta = {"refresh_token": "TEST-old-refresh", "expires_at": now + 3600}
+    serve.STORE.upsert(account)
+    serve.credential_auto_refresh.reset_cooldown()
+
+    def upstream(working):
+        seen.append(working.credential_meta["refresh_token"])
+        entered.set()
+        assert release.wait(6)
+        return {"ok": True, "kind": "refreshed", "updates": {
+            "access_token": "TEST-new", "refresh_token": "TEST-new-refresh", "expires_at": now + 14 * 86400,
+        }}
+
+    monkeypatch.setattr(serve.credential_health, "refresh_credential", upstream)
+
+    def manual():
+        return client.post("/admin/refresh-credentials", {"account_id": account.id})[1]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(serve._auto_credential_refresh_once if automatic_starts else manual)
+        try:
+            assert entered.wait(4)
+            if automatic_starts:
+                busy = manual()
+                assert (busy["refreshed"], busy["skipped"], busy["failed"]) == (0, 1, 0)
+                assert busy["results"][0]["kind"] == "refresh-in-progress"
+            else:
+                assert serve._auto_credential_refresh_once()["checked"] == 0
+        finally:
+            release.set()
+        winning_result = first.result(timeout=6)
+    assert winning_result["renewed" if automatic_starts else "refreshed"] == 1
+    assert seen == ["TEST-old-refresh"]
+    assert serve.Store(state_path).snapshot()[0].api_key == "TEST-new"
+
+
+def test_imported_trae_without_dsh_is_skipped_in_http_and_scheduled_refresh(server, monkeypatch):
+    client, _ = server
+    account = serve.pool.Account("dsh-missing", "trae", "测试托管号", "http://upstream.local", "TEST-local")
+    account.credential_meta = {
+        "xdpool_ref": "TRAE_ACCOUNT_TEST", "refresh_token": "TEST-owner-refresh", "expires_at": time.time() - 3600,
+    }
+    serve.STORE.upsert(account)
+    monkeypatch.setattr(serve.credential_store, "read_refs", dict)
+    monkeypatch.setattr(serve.credential_health, "_refresh_trae",
+                        lambda _a: pytest.fail("共享凭据不能由手机或电脑本地轮换"))
+
+    for selection in ({"account_id": account.id}, {}):
+        status, result = client.post("/admin/refresh-credentials", selection)
+        assert status == 200 and result["skipped"] == 1 and result["refreshed"] == 0
+        assert result["results"][0]["kind"] == "owner-unavailable"
+        assert "等待同步" in result["reason"]
+    assert serve._auto_credential_refresh_once()["checked"] == 0
+    assert account.api_key == "TEST-local"
+    _, panel = client.get("/admin/panel-data")
+    group = next(row for row in panel["channel_groups"] if row["channel"] == "trae")
+    assert "等待同步" in group["items"][0]["hint"]
 
 
 def _fake_adapter(monkeypatch, *, session: str, credential: dict, status: str = "done"):
@@ -106,6 +236,339 @@ def _fake_adapter(monkeypatch, *, session: str, credential: dict, status: str = 
             return None
 
     monkeypatch.setitem(serve.LOGIN_ADAPTERS, "qoder", Fake)
+
+
+def test_immediate_login_failure_preserves_real_provider_error(server, monkeypatch):
+    client, _ = server
+
+    class Failed:
+        @staticmethod
+        def start_login():
+            return {"session": "failed-initially", "status": "failed", "url": "",
+                    "error": "provider-error"}
+
+        @staticmethod
+        def drop_session(_):
+            pass
+
+    monkeypatch.setitem(serve.LOGIN_ADAPTERS, "trae", Failed)
+    assert client.post("/admin/login/start", {"channel": "trae"})[1] == {
+        "ok": False, "reason": "provider-error",
+    }
+    assert not serve.has_pending_login()
+
+
+def test_android_refresh_claim_and_readback(server, monkeypatch):
+    client, state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
+    a = serve.pool.new_account(channel="trae", name="可续期", base_url="", api_key="old-test", models=["test"])
+    a.credential_meta = {"access_token": "old-test", "refresh_token": "refresh-test",
+                         "device_id": "original-device", "machine_id": "original-machine"}
+    a.cooldown_reason = "凭据无效（HTTP 401）"
+    a.cooldown_until = 1e12
+    serve.STORE.upsert(a)
+    b = serve.pool.new_account(channel="trae", name="仅访问凭据", base_url="", api_key="test", models=["test"])
+    serve.STORE.upsert(b)
+    assert not any(x["action"] == "channel.refresh" for x in
+                   serve._account_group("trae", [b], 0)["groupActions"])
+    calls = []
+    monkeypatch.setattr(serve.credential_health, "refresh_credential", lambda account: (
+        calls.append(account.id) or {"ok": True, "kind": "refreshed", "updates": {"access_token": "new-test"}}))
+    _, refresh = client.post("/admin/refresh-credentials", {"channel": "trae"})
+    assert refresh["refreshed"] == 1 and refresh["skipped"] == 1 and calls == [a.id]
+    assert any(row["kind"] == "no-refresh-token" and row["message"] for row in refresh["results"])
+    assert "new-test" not in json.dumps(refresh)
+    stored = next(x for x in serve.Store(state).snapshot() if x.id == a.id)
+    assert stored.api_key == stored.credential_meta["access_token"] == "new-test"
+    headers = build_headers(stored)
+    assert headers["X-Device-Id"] == "original-device"
+    assert headers["X-Machine-Id"] == "original-machine"
+    assert not stored.cooldown_until
+    monkeypatch.setattr(serve.quota, "claim_quota", lambda account: {"ok": True, "kind": "already"}
+                        if account.id == b.id else {"ok": True, "kind": "claimed"})
+    monkeypatch.setattr(serve.quota, "query_quota", lambda _: {"ok": True, "label": "100 积分"})
+    _, claim = client.post("/admin/claim-quota", {"channel": "trae"})
+    assert (claim["claimed"], claim["skipped"], claim["failed"]) == (1, 1, 0)
+    assert next(x for x in serve.Store(state).snapshot() if x.id == a.id).quota_label == "100 积分"
+    monkeypatch.setattr(serve.quota, "query_quota", lambda _: {"ok": True, "label": "120 积分"})
+    _, single = client.post("/admin/account-claim", {"account_id": a.id})
+    assert single["kind"] == "claimed"
+    stored = next(x for x in serve.Store(state).snapshot() if x.id == a.id)
+    assert stored.quota_label == "120 积分" and stored.quota_at > 0
+
+
+def test_android_trae_login_requires_its_own_callback_then_can_claim(server, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    client, state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
+    foreground = threading.Event()
+    monkeypatch.setattr(serve, "_mobile_login_network_ready", foreground.is_set)
+    monkeypatch.setattr(serve.buddy_sender, "load_proxy_config", lambda: {"mode": "direct", "url": ""})
+    writes = []
+    upsert = serve.upsert_pool_account
+
+    def record_write(channel, credential):
+        writes.append(channel)
+        return upsert(channel, credential)
+
+    monkeypatch.setattr(serve, "upsert_pool_account", record_write)
+    actions = {row["id"]: row.get("action") for group in serve.panel_data([])["login_channels"] for row in group["items"]}
+    assert all(actions[channel] == "channel.login" for channel in ("workbuddy", "trae", "qoder", "qodercn", "raccoon"))
+    monkeypatch.setattr(serve.quota, "claim_quota", lambda account: {"ok": account.channel == "trae", "kind": "already"})
+    _status, started = client.post("/admin/login/start", {"channel": "trae"})
+    assert started["ok"] is True
+    login = urlsplit(started["url"])
+    assert (login.scheme, login.hostname, login.path) == ("https", "www.trae.cn", "/login")
+    login_params = parse_qs(login.query)
+    assert login_params["login_platform"] == ["solo"]
+    authorization_url = urlsplit(login_params["redirect_url"][0])
+    assert (authorization_url.scheme, authorization_url.hostname, authorization_url.path) == (
+        "https", "www.trae.cn", "/authorization",
+    )
+    authorization = parse_qs(authorization_url.query)
+    device_id = authorization["device_id"][0]
+    machine_id = authorization["machine_id"][0]
+    assert re.fullmatch(r"[1-9][0-9]{14}", device_id)
+    assert re.fullmatch(r"[0-9a-f]{64}", machine_id)
+    assert authorization["x_device_id"] == [device_id]
+    assert authorization["x_machine_id"] == [machine_id]
+    assert authorization["login_trace_id"] == [(machine_id + device_id)[-16:]]
+    callback = urlsplit(authorization["auth_callback_url"][0])
+    assert (callback.scheme, callback.hostname, callback.path, callback.query) == (
+        "http", "127.0.0.1", "/authorize", "",
+    )
+    params = {"userInfo": json.dumps({"UserID": "test-phone-id"}),
+              "userJwt": json.dumps({"Token": "test-phone-account"})}
+    callback_url = callback.geturl()
+    trace = authorization["login_trace_id"][0]
+    with requests.Session() as loopback:
+        loopback.trust_env = False
+        assert loopback.get(f"{callback_url}/extra", timeout=2).status_code == 404
+        assert loopback.get(callback_url, params=params, timeout=2).status_code == 400
+        assert loopback.get(callback_url, params={**params, "loginTraceID": "wrong"}, timeout=2).status_code == 400
+        assert loopback.get(callback_url, params={"loginTraceID": trace}, timeout=2).status_code == 400
+        _status, poll = client.get(f"/admin/login/status?session={started['session']}")
+        assert poll["status"] == "pending"
+        assert serve.Store(state).snapshot() == []
+        reply = loopback.get(callback_url, params={**params, "loginTraceID": trace}, timeout=2)
+    assert reply.status_code == 202
+    assert "返回 Demiurge" in reply.text
+    assert "test-phone-account" not in reply.text
+    assert serve.Store(state).snapshot() == []
+    assert client.get(f"/admin/login/status?session={started['session']}")[1]["status"] == "pending"
+    foreground.set()
+    for _ in range(40):
+        rows = serve.Store(state).snapshot()  # No WebView polling required for persistence.
+        if rows:
+            break
+        time.sleep(0.02)
+    assert [row.channel for row in rows] == ["trae"]
+    for _ in range(30):
+        _status, poll = client.get(f"/admin/login/status?session={started['session']}")
+        if poll["status"] != "pending":
+            break
+        time.sleep(0.02)
+    assert poll["persisted"] is True
+    assert "test-phone-account" not in json.dumps(poll)
+    assert writes == ["trae"]
+    headers = build_headers(rows[0])
+    assert headers["X-Device-Id"] == authorization["device_id"][0]
+    assert headers["X-Machine-Id"] == authorization["machine_id"][0]
+    assert authorization["device_id"][0] not in json.dumps(poll)
+    assert client.post("/admin/account-claim", {"account_id": rows[0].id})[1]["kind"] == "already"
+
+
+def test_desktop_trae_reauthorization_updates_existing_uid(server, monkeypatch):
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    client, state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", False)
+    account = serve.pool.new_account(channel="trae", name="手机尾号账号", base_url="",
+                                     api_key="TEST-OLD", models=["kept-model"], priority=7)
+    account.credential_meta = {"uid": "test-uid", "access_token": "TEST-OLD"}
+    serve.STORE.upsert(account)
+    calls = []
+    def exchange(_session, _url, *, json, **_kwargs):
+        calls.append(json)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"Result":{"Token":"TEST-NEW","RefreshToken":"TEST-RT","ScreenName":"New Name"}}'
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", exchange)
+    _, started = client.post("/admin/login/start", {"channel": "trae"})
+    authorization = parse_qs(urlsplit(started["url"]).query)
+    monkeypatch.setattr("trae_sender.fetch_trae_userinfo", lambda _token: {"ok": True, "uid": "test-uid"})
+    payload = urlencode({"isRedirect": "true", "scope": "solo", "refreshToken": "TEST-RT",
+                         "loginTraceID": authorization["login_trace_id"][0]})
+    with requests.Session() as loopback:
+        loopback.trust_env = False
+        reply = loopback.get(f"{authorization['auth_callback_url'][0]}?{payload}", timeout=2)
+    assert calls[0]["UserID"] == ""
+    assert reply.status_code == 200
+    assert "已加入账号池" in reply.text
+    assert "TEST-RT" not in reply.text and "test-uid" not in reply.text
+    for _ in range(30):
+        _, poll = client.get(f"/admin/login/status?session={started['session']}")
+        if poll["status"] != "pending":
+            break
+        time.sleep(0.02)
+
+    assert poll["persisted"] is True
+    saved, = serve.Store(state).snapshot()
+    assert (saved.id, saved.name, saved.models, saved.priority) == (account.id, account.name, ["kept-model"], 7)
+    assert saved.credential_meta["uid"] == "test-uid"
+    assert saved.api_key == "TEST-NEW"
+    headers = build_headers(saved)
+    assert headers["X-Device-Id"] == authorization["device_id"][0]
+    assert headers["X-Machine-Id"] == authorization["machine_id"][0]
+
+
+def test_trae_callback_reports_failed_token_exchange_to_browser_and_panel(server, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    client, state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", False)
+
+    def reject(*_args, **_kwargs):
+        response = requests.Response()
+        response.status_code = 401
+        response._content = b'{"detail":"TEST-RT rejected"}'
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", reject)
+    _, started = client.post("/admin/login/start", {"channel": "trae"})
+    authorization = parse_qs(urlsplit(started["url"]).query)
+    with requests.Session() as loopback:
+        loopback.trust_env = False
+        reply = loopback.get(authorization["auth_callback_url"][0], params={
+            "refreshToken": "TEST-RT", "loginTraceID": authorization["login_trace_id"][0],
+        }, timeout=2)
+    assert reply.status_code == 502
+    assert "ExchangeToken 失败（HTTP 401）" in reply.text
+    assert "TEST-RT" not in reply.text
+    _, poll = client.get(f"/admin/login/status?session={started['session']}")
+    assert poll["status"] == "failed"
+    assert "TEST-RT" not in json.dumps(poll)
+    assert serve.Store(state).snapshot() == []
+
+
+def test_trae_same_display_name_keeps_distinct_uid_credentials(server):
+    _, state = server
+    for uid in ("first-uid", "second-uid"):
+        assert serve.upsert_pool_account("trae", {
+            "access_token": f"TEST-{uid}", "uid": uid, "user_name": "同一个昵称",
+        })["persisted"]
+
+    saved = serve.Store(state).snapshot()
+    assert {row.credential_meta["uid"]: row.api_key for row in saved} == {
+        "first-uid": "TEST-first-uid", "second-uid": "TEST-second-uid",
+    }
+
+
+def test_android_claim_all_uses_the_desktop_quota_matrix(server, monkeypatch):
+    client, _state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
+    channels = ("lobsterai", "loomy", "raccoon", "codearts", "zcode")
+    for channel in channels:
+        serve.STORE.upsert(serve.pool.new_account(channel=channel, name=channel, base_url="", api_key="test", models=[]))
+    for name in ("claim_lobsterai", "claim_loomy", "claim_raccoon", "claim_codearts"):
+        monkeypatch.setattr("checkin." + name, lambda _account: {"ok": True, "kind": "already"})
+    _, report = client.post("/admin/claim-quota", {})
+    assert report["failed"] == 0 and report["skipped"] == 5
+    assert {r["channel"]: r["kind"] for r in report["results"]} == {
+        "lobsterai": "already", "loomy": "already", "raccoon": "already", "codearts": "already", "zcode": "unsupported",
+    }
+
+
+@pytest.mark.parametrize("android", [False, True])
+def test_disable_then_enable_one_updates_both_public_model_lists(server, monkeypatch, android):
+    client, _ = server
+    monkeypatch.setattr(serve, "_EMBEDDED", android)
+    serve.STORE.upsert(serve.pool.new_account(channel="trae", name="test", base_url="", api_key="fixture",
+                                             models=["keep", "hide"]))
+    key = serve.STORE.gw_key
+    assert client.post("/admin/models/disable-all", {"channel": "trae"})[1]["ok"]
+    assert client._open("/v1/models", token=key)[1]["data"] == []
+    assert client._open("/channels", token=key)[1]["channels"] == []
+    assert client.post("/admin/toggle-model", {"model": "keep", "enabled": True})[1]["ok"]
+    assert [row["id"] for row in client._open("/v1/models", token=key)[1]["data"]] == ["keep"]
+    assert client._open("/channels", token=key)[1]["channels"][0]["models"] == ["keep"]
+
+
+def test_same_model_is_listed_under_both_channels_with_distinct_ids(server, monkeypatch):
+    client, _ = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
+    for channel in ("trae", "workbuddy"):
+        serve.STORE.upsert(serve.pool.new_account(channel=channel, name=channel, base_url="",
+                                                 api_key="fixture", models=["shared"]))
+    key = serve.STORE.gw_key
+    flat = client._open("/v1/models", token=key)[1]["data"]
+    grouped = client._open("/channels", token=key)[1]["channels"]
+    expected = {"trae": "freepool/trae/shared", "workbuddy": "freepool/workbuddy/shared"}
+    assert {row["channel"]: row["id"] for row in flat} == expected
+    assert {row["id"]: row["models"][0] for row in grouped} == expected
+    assert all(row["model_labels"] == ["shared"] for row in grouped)
+
+
+@pytest.mark.parametrize("channel", ["buddy", "workbuddy", "minimax", "qoder", "qodercn"])
+def test_android_login_persists_then_claims_without_exposing_credentials(server, monkeypatch, channel):
+    client, state = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
+    _fake_adapter(monkeypatch, session="mobile-session", credential={
+        "access_token": "test-local-provider-token", "user_name": "本机测试号", "models": ["mobile-model"],
+    })
+    monkeypatch.setitem(serve.LOGIN_ADAPTERS, channel, serve.LOGIN_ADAPTERS["qoder"])
+    calls = []
+    monkeypatch.setattr(serve.quota, "claim_quota",
+                        lambda account: calls.append(account.channel) or {"ok": True, "kind": "already"})
+
+    assert client.post("/admin/login/start", {"channel": "doubao"})[1]["ok"] is False
+    assert client.post("/admin/login/start", {"channel": channel})[1]["ok"] is True
+    assert serve.has_pending_login()
+    _, login = client.get("/admin/login/status?session=mobile-session")
+    assert login["persisted"] is True
+    assert client.get("/admin/login/status?session=mobile-session")[1] == login
+    assert not serve.has_pending_login()
+    supports_chat = channel not in ("qoder", "qodercn")
+    assert login["account"]["chat_ready"] == supports_chat
+    assert "test-local-provider-token" not in json.dumps(login)
+    assert serve.Store(state).snapshot()[0].channel == channel
+    assert client.post("/admin/claim-quota", {"channel": channel})[1]["skipped"] == 1
+    assert calls == [channel]
+    _, models = client._open("/v1/models", token=serve.STORE.gw_key)
+    ids = [model["id"] for model in models["data"]]
+    assert ("mobile-model" in ids) == supports_chat
+
+    if not supports_chat:
+        # An old saved model ID must not bypass the native-wasm exclusion.
+        code, _ = client._open("/v1/chat/completions", {"model": "mobile-model"}, token=serve.STORE.gw_key)
+        assert code in (404, 503)
+    else:
+        class Response:
+            def iter_lines(self, **_kwargs):
+                if channel == "minimax":
+                    return iter([
+                        b'event: content_block_delta',
+                        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"mobile ok"}}',
+                        b'event: message_stop', b'data: {"type":"message_stop"}',
+                    ])
+                return iter([
+                    b'data: {"choices":[{"delta":{"content":"mobile ok"},"index":0}]}',
+                    b'data: [DONE]',
+                ])
+
+            def close(self):
+                pass
+
+        monkeypatch.setitem(serve.gateway.SENDERS, serve.gateway.CHANNEL_PROTOCOLS[channel],
+                            lambda **kwargs: Response())
+        code, reply = client._open("/v1/chat/completions",
+                                  {"model": "mobile-model", "messages": [{"role": "user", "content": "test"}]},
+                                  token=serve.STORE.gw_key)
+        assert code == 200, reply
+        assert reply["choices"][0]["message"]["content"] == "mobile ok"
 
 
 # ── P0-1：登录必须真的入池 ────────────────────────────────────────────────
@@ -256,6 +719,7 @@ def test_短信两步必须能提交手机号(server, monkeypatch):
 
 def test_短信提交验证码后入池(server, monkeypatch):
     client, state_path = server
+    monkeypatch.setattr(serve, "_EMBEDDED", True)
 
     class Fake:
         @staticmethod

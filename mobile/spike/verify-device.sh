@@ -82,14 +82,14 @@ verdict() {  # $1=轮次标签；COLD_MS 供最终冷启动判据使用
     grep -oE "HEALTH OK \([0-9]+ ms after python start\)" "$body" 2>/dev/null
     COLD_MS=$(grep -oE "\[\+[0-9]+ ms\] HEALTH OK" "$body" 2>/dev/null | grep -oE '[0-9]+' | head -1)
     echo "-- [$1] 点图标→API 可服务：${COLD_MS:-未取到} ms（阈值 8000）"
-    echo "-- [$1] 自检五步："
+    echo "-- [$1] 自检六步："
     local ok_n
     ok_n=$(grep -o '"ok": *true' "$body" 2>/dev/null | wc -l)
     local bad_n
     bad_n=$(grep -o '"ok": *false' "$body" 2>/dev/null | wc -l)
-    echo "   ok=true ${ok_n} 步 / ok=false ${bad_n} 步（期望 5/0）"
-    if (( ok_n != 5 || bad_n != 0 )); then FAIL=1; fi
-    grep -oE '"(chromadb_rust_bindings|chroma_roundtrip|langchain_chroma|tiktoken|grpc)": *\{[^}]*"error[^}]*' "$body" 2>/dev/null | head -5
+    echo "   ok=true ${ok_n} 步 / ok=false ${bad_n} 步（期望 6/0）"
+    if (( ok_n != 6 || bad_n != 0 )); then FAIL=1; fi
+    grep -oE '"(chromadb_rust_bindings|chroma_roundtrip|langchain_chroma|tiktoken|chat_model|grpc)": *\{[^}]*"error[^}]*' "$body" 2>/dev/null | head -6
 }
 
 FAIL=0

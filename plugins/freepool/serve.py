@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -29,13 +30,17 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gateway
+import buddy_sender
 import model_refresh
 import checkin  # noqa: F401  早导入以便 quota 内部用
+import credential_auto_refresh
 import credential_health
 import credential_store
 import credentials
 import pool
 import quota
+import routing
+import trae_owner
 import xdpool_sync
 from adapters import codearts as codearts_mod
 from adapters import buddy as buddy_mod
@@ -117,6 +122,10 @@ class Store:
         self.lock = threading.RLock()
         self.accounts: list[pool.Account] = []
         self.gw_key = ""
+        self.routing_policy = routing.RoutingPolicy()
+        self.scheduler = routing.Scheduler()
+        self._renewing_accounts: set[str] = set()
+        self._renewal_pending_save = False
         #: 上次自动/手动刷新模型目录的时间（0 = 从未）。
         #: 每日自动刷新靠它判断是否到期（见 `model_refresh.py`）。
         self.models_refreshed_at: float = 0.0
@@ -131,7 +140,7 @@ class Store:
             self.gw_key = secrets.token_hex(24)
             self.accounts = []
             self._save()
-            _LOG.warning("首次启动，已生成网关 key：%s", self.gw_key)
+            _LOG.info("首次启动，已生成网关口令")
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -139,9 +148,38 @@ class Store:
             _LOG.error("state.json 读不了（%s），按空号池启动", exc)
             self.gw_key = secrets.token_hex(24)
             self.accounts = []
+            # 🔴 **必须落盘**（2026-12-05 用户反复遇到 401「网关 key 无效」）。
+            #
+            # 早先这里只改内存、不写盘：进程一重启又生成一个新 key，
+            # 而用户模型卡上存的是上一个 —— 于是**每次重启插件就 401**。
+            # 实测本机历史里出现过 **54 个不同的 gw_key**，正是这个 bug 的证据。
+            #
+            # 写盘失败也不能吞：至少要让 key 在本次进程内是稳定的。
+            try:
+                self._save()
+            except SaveError as save_exc:
+                _LOG.error("state.json 损坏且无法写回新 key：%s", save_exc)
             return
         self.accounts = pool.from_dict(data.get("accounts") or [])
-        self.gw_key = str(data.get("gw_key") or "") or secrets.token_hex(24)
+        routing_data = data.get("routing_policy")
+        if isinstance(routing_data, dict):
+            try:
+                self.routing_policy = routing.RoutingPolicy.parse(routing_data)
+            except ValueError:
+                _LOG.warning("state.json 路由策略无效，使用默认值")
+        existing_key = str(data.get("gw_key") or "")
+        if existing_key:
+            # 有就**永远沿用** —— 网关口令换了，用户卡上那个立刻失效。
+            self.gw_key = existing_key
+        else:
+            self.gw_key = secrets.token_hex(24)
+            # 🔴 缺 key 时补一个，并**立刻写回**，否则下次启动又是新的。
+            # （同上：本轮实测 54 个不同 key 的根因。）
+            _LOG.info("已补齐缺失的网关口令")
+            try:
+                self._save()
+            except SaveError as save_exc:
+                _LOG.error("补生成的网关 key 写回失败：%s", save_exc)
         try:
             self.models_refreshed_at = float(data.get("models_refreshed_at") or 0.0)
         except (TypeError, ValueError):
@@ -161,6 +199,7 @@ class Store:
         payload = {
             "gw_key": self.gw_key,
             "accounts": pool.to_dict(self.accounts),
+            "routing_policy": asdict(self.routing_policy),
             # 每日模型刷新的到期判断依据（不写进去会每次启动都重刷）。
             "models_refreshed_at": self.models_refreshed_at,
             # 删除墓碑：只记 `xdpool_id → 删除时刻`，不含任何凭据。
@@ -191,11 +230,104 @@ class Store:
                 f"写盘失败（{type(exc).__name__}）：{exc}。"
                 f"目标：{self.path}"
             ) from exc
+        self._renewal_pending_save = False
 
     # 以下都在锁内操作，避免并发请求改到一半
     def snapshot(self) -> list[pool.Account]:
         with self.lock:
             return list(self.accounts)
+
+    def chat_snapshot(self) -> tuple[list[pool.Account], routing.RoutingPolicy, routing.Scheduler]:
+        with self.lock:
+            return list(self.accounts), self.routing_policy, self.scheduler
+
+    def sync_dsh_credentials(self) -> None:
+        with self.lock:
+            accounts = [a for a in self.accounts if a.id not in self._renewing_accounts]
+            if trae_owner.sync_accounts(accounts):
+                self._renewal_pending_save = True
+                self.save_pending_renewal()
+
+    def save_pending_renewal(self) -> None:
+        with self.lock:
+            if self._renewal_pending_save:
+                try:
+                    self._save()
+                except OSError as exc:
+                    raise SaveError("续期结果写盘失败") from exc
+
+    def renew_credential(
+        self, account: pool.Account, *, automatic: bool, now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """同账号共享手动/自动占用，网络调用期间其它账号仍可运行。"""
+        ref = account.id
+        with self.lock:
+            if ref in self._renewing_accounts:
+                return None if automatic else {
+                    "ok": False, "kind": "refresh-in-progress", "message": "此账号正在刷新凭据",
+                }
+            if not any(current is account for current in self.accounts):
+                return None if automatic else {
+                    "ok": False, "kind": "credentials-changed", "message": "账号已更新或移除，请刷新列表",
+                }
+            if automatic and (account.blocked or not credential_auto_refresh.is_due(
+                credential_health.credential_state(account, now=now)
+            )):
+                return None
+            self.save_pending_renewal()
+            working = replace(account, credential_meta=dict(account.credential_meta))
+            expected_meta = account.credential_meta
+            self._renewing_accounts.add(ref)
+
+        def commit(outcome: dict[str, Any]) -> bool | None:
+            nonlocal expected_meta
+            with self.lock:
+                if (account.credential_meta is not expected_meta
+                        or account.api_key != working.api_key
+                        or not any(current is account for current in self.accounts)):
+                    return None
+                if not credential_health.apply_refresh_outcome(account, outcome):
+                    return False
+                expected_meta = account.credential_meta
+                working.credential_meta = dict(expected_meta)
+                working.api_key = account.api_key
+                self._renewal_pending_save = True
+                self.save_pending_renewal()
+                return True
+
+        try:
+            return credential_auto_refresh.refresh_account(
+                working, apply_outcome=commit, repeat=automatic, now=now,
+            )
+        finally:
+            with self.lock:
+                self._renewing_accounts.discard(ref)
+
+    def routing_settings(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.lock:
+            account_ids = {account.id for account in self.accounts}
+            if settings is not None:
+                updated = routing.RoutingPolicy.parse(settings)
+                updated = replace(updated, weights={
+                    ref: weight for ref, weight in updated.weights.items() if ref in account_ids
+                })
+                if updated != self.routing_policy:
+                    previous = self.routing_policy
+                    self.routing_policy = updated
+                    try:
+                        self._save()
+                    except (OSError, SaveError) as exc:
+                        self.routing_policy = previous
+                        raise SaveError("保存网关策略失败") from exc
+                    self.scheduler = routing.Scheduler()
+            policy = asdict(self.routing_policy)
+            policy["weights"] = {ref: weight for ref, weight in self.routing_policy.weights.items()
+                                 if ref in account_ids}
+            return {
+                "ok": True, "policy": policy,
+                "accounts": [{"id": a.id, "name": a.name, "channel": a.channel}
+                             for a in self.accounts],
+            }
 
     def upsert(self, account: pool.Account) -> pool.Account:
         with self.lock:
@@ -236,6 +368,14 @@ class Store:
 
 STORE: Store
 
+_MOBILE_LOGIN = frozenset({"buddy", "workbuddy", "minimax", "qoder", "qodercn", "raccoon", "trae"})
+_MOBILE_CHAT = frozenset({"buddy", "workbuddy", "minimax", "trae"})
+_EMBEDDED = hasattr(sys, "getandroidapilevel")
+
+
+def _local_chat_accounts(accounts: list[pool.Account]) -> list[pool.Account]:
+    return [account for account in accounts if account.channel in _MOBILE_CHAT] if _EMBEDDED else accounts
+
 
 def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
     """给 Demiurge 面板用的**只读汇总**（v0.5 数据绑定读的就是它）。
@@ -246,6 +386,9 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
     - 全部是"当场能算出来的事实"，不做任何远程调用（面板刷新不能因为上游慢而卡住）。
     """
     now = time.time()
+    # 代理模式（2026-12-06 用户要求的下拉）：让面板显示**当前真实值**，
+    # 而不是写死的 direct —— 否则保存后刷新又变回"直连"，用户以为没生效。
+    proxy_cfg = buddy_sender.load_proxy_config()
     usable = [a for a in accounts if a.available(now)]
     blocked = [a for a in accounts if a.blocked]
     cooling = [a for a in accounts if not a.blocked and a.cooldown_until > now]
@@ -257,7 +400,7 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
     by_channel = pool.models_by_channel(accounts)
     ready_models = [
         model for model in all_models
-        if any(a.supports(model) and a.available(now) for a in accounts)
+        if any(a.supports(model) and a.available(now, model) for a in accounts)
     ]
     # ── 渠道 → 模型清单（点开查看 / 逐个勾选开关）──
     channel_model_groups = [
@@ -277,8 +420,12 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
             "tone": "ok" if cid in logged else "",
             "icons": cid,
         }
-        if cid in LOGIN_ADAPTERS:
+        if cid in LOGIN_ADAPTERS and (not _EMBEDDED or cid in _MOBILE_LOGIN):
             entry["action"] = "channel.login"
+            if _EMBEDDED and cid not in _MOBILE_CHAT:
+                entry["hint"] += " · 本机支持登录和领取，聊天请用电脑"
+        elif _EMBEDDED:
+            entry["hint"] += " · 手机本机暂不支持登录"
         elif cid in paste_mod.PASTE_CHANNELS:
             # 粘贴类没有"一键登录"，但用户确实有活可干：给个入口去粘。
             entry["action"] = "channel.paste"
@@ -325,7 +472,7 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
             "title": pool.resolve_model_label(accounts, model),
             "count": len([
                 a for a in accounts
-                if a.supports(model) and a.available(now)
+                if a.supports(model) and a.available(now, model)
                 and pool.model_is_enabled(accounts, a.channel, model)
             ]),
             "items": [
@@ -336,7 +483,7 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
                         f" · {model}"
                         if pool.resolve_model_label(accounts, model) != model else ""
                     ),
-                    "tone": "ok" if a.available(now) else ("danger" if a.blocked else "warn"),
+                    "tone": "ok" if a.available(now, model) else ("danger" if a.blocked else "warn"),
                     "icons": a.channel,
                 }
                 for a in sorted(accounts, key=lambda x: (x.priority, x.last_used))
@@ -356,6 +503,11 @@ def panel_data(accounts: list[pool.Account]) -> dict[str, Any]:
         ]}]
 
     return {
+        "proxy": {
+            "mode": proxy_cfg["mode"],
+            "url": proxy_cfg["url"],
+            "label": buddy_sender.MODE_LABELS.get(proxy_cfg["mode"], ""),
+        },
         "summary": {
             "accounts": len(accounts),
             "usable": len(usable),
@@ -534,6 +686,27 @@ def login_status(session_id: str) -> dict[str, Any]:
 
 #: 登录会话 → 渠道 id（登录成功时按它把凭据写进号池）。
 LOGIN_CHANNEL: dict[str, str] = {}
+_LOGIN_STATUS_LOCK = threading.Lock()
+_LOGIN_DEADLINES: dict[str, float] = {}
+_LOGIN_RECEIPTS: dict[str, tuple[float, dict[str, Any]]] = {}
+_LOGIN_RECEIPT_TTL = 600
+
+
+def has_pending_login() -> bool:
+    """Keep the embedded server alive while a phone user is in the provider app."""
+    now = time.monotonic()
+    with _LOGIN_STATUS_LOCK:
+        return any(deadline > now and session in LOGIN_CHANNEL
+                   for session, deadline in _LOGIN_DEADLINES.items())
+
+
+def _mobile_login_network_ready() -> bool:
+    """Android 可能限制后台 UID 的网络，只在本进程回到前台后交换令牌。"""
+    from java import jclass
+
+    process_info = jclass("android.app.ActivityManager$RunningAppProcessInfo")()
+    jclass("android.app.ActivityManager").getMyMemoryState(process_info)
+    return process_info.importance == process_info.IMPORTANCE_FOREGROUND
 
 
 def _drop_login_session(session_id: str) -> None:
@@ -594,7 +767,7 @@ def _model_card_groups(all_models: list[str], accounts: list[Any],
             rates = [
                 str((a.model_meta or {}).get(model, {}).get("credits") or "")
                 for a in accounts
-                if a.channel == channel and model in (a.models or a.discovered)
+                if a.channel == channel and model in a.model_ids()
             ]
             scoped = dict(card)
             scoped["rates"] = sorted({r for r in rates if r})
@@ -649,7 +822,7 @@ def _model_card(model: str, accounts: list[Any], ready_models: set[str],
     # 这里按"这个号有没有这个模型"来算，停用与否单独判断。
     owners = [
         a for a in accounts
-        if model in a.models or model in a.discovered
+        if model in a.model_ids()
     ]
     disabled = bool(owners) and all(model in a.disabled_models for a in owners)
 
@@ -732,7 +905,7 @@ def _model_card(model: str, accounts: list[Any], ready_models: set[str],
         "channels": channels_of,
         "rates": rates,
         "progress": (
-            len([a for a in owners if a.available(now)]) / max(1, len(owners))
+            len([a for a in owners if a.supports(model) and a.available(now, model)]) / max(1, len(owners))
         ),
     }
 
@@ -763,7 +936,7 @@ def _quota_error_hint(account: Any, health_state: str, can_query: bool) -> str:
     return stored
 
 
-def _channel_group_actions(channel: str, can_claim: bool) -> list[dict[str, Any]]:
+def _channel_group_actions(channel: str, can_claim: bool, *, refreshable: bool | None = None) -> list[dict[str, Any]]:
     """该渠道的分组按钮列表（2026-12-01）。
 
     ## 用户要求
@@ -782,12 +955,13 @@ def _channel_group_actions(channel: str, can_claim: bool) -> list[dict[str, Any]
     只靠 `groupActionHint` 说明原因。**不要给一个点了没反应的灰按钮。**
     """
     actions: list[dict[str, Any]] = []
-    if credential_health.can_refresh(channel):
+    can_refresh = credential_health.can_refresh(channel) if refreshable is None else refreshable
+    if can_refresh:
         actions.append({
             "action": "channel.refresh",
             "label": "刷新凭证",
             "tone": "muted",
-            "hint": "向该渠道每个账号续期一次凭据（凭据没过期时无副作用）",
+            "hint": "向该渠道具备续期材料的账号请求新凭据",
         })
     if can_claim:
         actions.append({
@@ -796,6 +970,22 @@ def _channel_group_actions(channel: str, can_claim: bool) -> list[dict[str, Any]
             "tone": "ok",
             "hint": f"向该渠道每个账号{quota.claim_kind_label(channel)}",
         })
+    # 🔴 代理下拉（2026-12-06 用户实锤："刷新凭证旁边就要有直连/全局/代理"）。
+    #   放在组按钮数组最后，前端渲染成 select 而不是 button。
+    #   代理配置是全局的（不是每渠道一份）——下拉放每个渠道组只是**入口就近**，
+    #   改一处对所有渠道生效。
+    proxy_cfg = buddy_sender.load_proxy_config()
+    actions.append({
+        "action": "gateway.set_proxy",
+        "kind": "select",
+        "label": "连接方式",
+        "hint": "直连 / 继承全局 / 指定代理（对所有渠道生效）",
+        "value": proxy_cfg["mode"],
+        "options": [
+            {"value": mode, "label": buddy_sender.MODE_LABELS[mode]}
+            for mode in buddy_sender.PROXY_MODES
+        ],
+    })
     return actions
 
 
@@ -818,7 +1008,7 @@ def _channel_model_group(channel: str, models: list[str],
     for model_id in models:
         holders = [
             a for a in accounts
-            if a.channel == channel and model_id in (set(a.models) | set(a.discovered))
+            if a.channel == channel and model_id in a.model_ids()
         ]
         disabled = bool(holders) and all(
             model_id in a.disabled_models for a in holders)
@@ -927,14 +1117,21 @@ def _account_group(name: str, rows: list[Any], now: float) -> dict[str, Any]:
     for account in sorted(rows, key=lambda x: (x.priority, x.name)):
         hint = ("凭据失效" if account.blocked
                 else "冷却中" if account.cooldown_until > now
-                else f"{len(set(account.models) | set(account.discovered))} 个模型")
+                else f"{len(account.model_ids())} 个模型")
         # 凭据健康状态（2026-12-01 用户要求"把失效的号标红"）。
         health = credential_health.credential_state(account, now=now)
         state = str(health.get("state") or "unknown")
+        if account.channel == "trae":
+            hint = f"{len(account.model_ids())} 个模型 · {model_refresh.describe_due(account.discovered_at, now)}"
+            detail = str(health.get("detail") or "")
+            if detail:
+                hint = f"{hint} · {detail}"
+            if health.get("refresh_reason") == trae_owner.SYNC_UNAVAILABLE and state != "rejected":
+                hint = f"{hint} · DSH 凭据等待同步"
         # 🔴 三态分开：`invalid`（上游拒绝，必须重登）与 `expired`
         # （本地时间过，可续期）的处置完全不同，混成一个"错误"会让
         # 用户对着可修复的过期去做无用的重新登录。
-        if account.blocked:
+        if account.blocked and not (account.channel == "trae" and state == "rejected" and health.get("can_refresh")):
             health_state = "invalid"
         elif state == "expired":
             health_state = "expired"
@@ -942,7 +1139,7 @@ def _account_group(name: str, rows: list[Any], now: float) -> dict[str, Any]:
             health_state = state
         # 底色：失效=红、过期=黄、其余按原状态。
         tone = "danger" if (account.blocked or health_state == "invalid") else (
-            "warn" if (account.cooldown_until > now or health_state == "expired")
+            "warn" if (account.cooldown_until > now or health_state in {"expired", "rejected"})
             else "ok")
 
         # 🔴 「孤儿」标记（2026-12-03）：这个账号的 `xdpool_ref` 已不在
@@ -1029,7 +1226,7 @@ def _account_group(name: str, rows: list[Any], now: float) -> dict[str, Any]:
             # 额度为什么没有，也分不清"没查过"与"查失败"。
             "quota_error": _quota_error_hint(account, health_state, can_query),
             # 检测按钮：探测该账号的模型可用性。
-            "probe": True,
+            "probe": not _EMBEDDED or channel in _MOBILE_CHAT,
             "probeLabel": "检测",
         }
         items.append(item)
@@ -1067,7 +1264,8 @@ def _account_group(name: str, rows: list[Any], now: float) -> dict[str, Any]:
         # - `channel.claim` 需要 `quota.supports(channel, "claim")` 为真。
         # 两个都不支持的渠道（如 ZCode）就不出现按钮组，
         # 只在 `groupActionHint` 里说明原因。
-        "groupActions": _channel_group_actions(channel, can_claim),
+        "groupActions": _channel_group_actions(
+            channel, can_claim, refreshable=any(row.get("refresh") for row in items) if _EMBEDDED else None),
         # 🔴 **账号分组不挂批量启停**（2026-12-01 用户要求）：
         # 「上面的账号不需要启动和停用的按钮」。
         # 账号区管的是"哪个号能用"，模型开关属于模型区——
@@ -1092,6 +1290,10 @@ def _save_pool_state() -> None:
 
 
 def _fetch_models_for(account: Any) -> list[str]:
+    if account.channel == "trae":
+        from trae_sender import fetch_models
+
+        return [item["id"] for item in fetch_models(account)]
     """按渠道取模型 id 列表（兼容旧调用点）。"""
     return [item["id"] for item in _fetch_model_entries(account)]
 
@@ -1116,7 +1318,7 @@ def _fetch_model_entries(account: Any) -> list[dict[str, Any]]:
     if channel in ("qoder", "qodercn"):
         return [dict(item) for item in qoder_mod.QODER_MODELS]
     if channel == "trae":
-        from trae_sender import fetch_models as trae_models
+        from trae_sender import fetch_model_catalog as trae_models
 
         return trae_models(account)
     if channel == "cline":
@@ -1178,6 +1380,10 @@ def _model_meta_of(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             meta["context_window"] = context
         if item.get("supports_image"):
             meta["image"] = True
+        if isinstance(item.get("reasoning_effort_options"), list):
+            meta["reasoning_effort_options"] = item["reasoning_effort_options"]
+        if item.get("trae_function"):
+            meta["trae_function"] = item["trae_function"]
         # 免费标记：只认上游明确给的零值。
         if item.get("is_free") is True:
             meta["free"] = True
@@ -1215,8 +1421,7 @@ def _channel_models_hint(channel: str) -> list[str]:
     for account in STORE.snapshot():
         if account.channel != channel:
             continue
-        hint |= set(account.models or [])
-        hint |= set(account.discovered or [])
+        hint.update(account.model_ids())
     return sorted(model for model in hint if model and model.strip())
 
 
@@ -1240,47 +1445,54 @@ def _persist(channel: str, credential: dict[str, Any], *,
         str(m) for m in (credential.get("models") or []) if str(m).strip()
     ]
     with STORE.lock:
-        # 🔴 去重按**归一化名字**（去空白 + 小写）：
-        # 同一个账号从不同来源写入时空白会不一样
-        # （`Angel Carmen` vs `AngelCarmen`），用等号比较必然堆出重复。
-        # 这是 2026-12-03 同步实测踩到的真问题，不是理论担忧。
-        name_key = _normalize_account_name(fields["name"])
-        existing = next(
-            (a for a in STORE.accounts
-             if a.channel == channel
-             and _normalize_account_name(a.name) == name_key),
-            None,
-        )
+        uid = str(credential.get("uid") or "").strip() if channel == "trae" else ""
+        existing = None
+        if uid:
+            existing = next(
+                (account for account in STORE.accounts if account.channel == channel
+                 and str(account.credential_meta.get("uid") or "").strip() == uid),
+                None,
+            )
+        # TRAE 重新授权按 UID 识别。只有没有 UID 的旧记录可以按名称补齐。
+        if existing is None:
+            name_key = _normalize_account_name(fields["name"])
+            existing = next(
+                (account for account in STORE.accounts if account.channel == channel
+                 and _normalize_account_name(account.name) == name_key
+                 and (channel != "trae" or not str(account.credential_meta.get("uid") or "").strip())),
+                None,
+            )
         if existing is not None:
             existing.api_key = fields["api_key"]
             existing.credential_kind = fields["credential_kind"]
             existing.credential_meta = fields["credential_meta"]
+            if channel == "trae":
+                pool.clear_auth_failure(existing)
             if base_url:
                 existing.base_url = base_url
             if resolved_models:
                 existing.models = list(resolved_models)
             STORE._save()
         else:
-            STORE.upsert(pool.new_account(
+            stored = pool.new_account(
                 channel=channel, name=fields["name"],
                 base_url=base_url, api_key=fields["api_key"],
                 models=list(resolved_models), priority=100,
-            ))
-            # new_account 不认识视图字段，补在写入之后（同一把锁内，不会漏落盘）。
-            stored = next(
-                (a for a in STORE.accounts
-                 if a.channel == channel and a.name == fields["name"]), None,
             )
-            if stored is not None:
-                stored.credential_kind = fields["credential_kind"]
-                stored.credential_meta = fields["credential_meta"]
-                STORE._save()
+            stored.credential_kind = fields["credential_kind"]
+            stored.credential_meta = fields["credential_meta"]
+            STORE.upsert(stored)
     return {**fields, "persisted": True}
 
 
 def _public_credential(channel: str, credential: dict[str, Any] | None) -> dict[str, Any]:
     """登录结果的**对外视图**：只说登到哪个账号、什么时候过期，**不回显任何凭据**。"""
-    return credentials.describe(channel, credential)
+    result = credentials.describe(channel, credential)
+    if _EMBEDDED:
+        result["chat_ready"] = channel in _MOBILE_CHAT
+        result["note"] = ("本机可查询和领取额度；聊天请使用电脑账号池。" if channel == "qodercn"
+                          else "" if result["chat_ready"] else "此渠道不在手机本机聊天范围。")
+    return result
 
 
 def _normalize_account_name(name: str) -> str:
@@ -1391,6 +1603,8 @@ def _refresh_account_credential(channel: str, display: str, ref_name: str,
         target.api_key = str(fields.get("api_key") or "")
         target.credential_kind = str(fields.get("kind") or target.credential_kind)
         target.credential_meta = dict(meta)
+        if channel == "trae":
+            pool.clear_auth_failure(target)
         STORE._save()
     return 1
 
@@ -1434,6 +1648,126 @@ def _relay_for(protocol: str) -> Any:
     except Exception:  # noqa: BLE001 [EXC-留痕] 缺依赖时退回直通，但要留痕
         _LOG.warning("%s 的 SSE 转换器不可用，退回直通（可能解析不出内容）", protocol)
         return gateway.sse_relay
+
+
+#: 这些协议的响应**不是** OpenAI JSON，非流式必须先解包再聚合。
+#:
+#: 🔴 `buddy` / `workbuddy` 也必须在这里（2026-12-05 真机踩到）：
+#: `send_buddy` 里写着 `body["stream"] = True` —— 它**总是**要流式响应
+#: （上游对 workbuddy.ai 的非流式请求直接回 `11101 non-stream not supported`）。
+#: 所以即使客户端发的是 `stream:false`，拿回来的也是 SSE 流；
+#: 走 `response.json()` 会得到 `null`，用户看到「HTTP 200 但正文是 null」。
+_NON_JSON_PROTOCOLS = frozenset(
+    {"trae", "qoder", "zcode", "buddy", "workbuddy", "minimax"}
+)
+
+
+def _needs_stream_unwrap(protocol: str) -> bool:
+    """这个协议的响应体需要先按事件流解包吗（非流式路径用）。"""
+    return protocol in _NON_JSON_PROTOCOLS
+
+
+def _aggregate_stream(chunks: Any) -> dict[str, Any]:
+    """把（已转成 OpenAI 形状的）SSE 片段聚合成一条完整 `chat.completion`。
+
+    ## 为什么要聚合
+
+    客户端发的是**非流式**请求（`stream:false`），期待一整条 JSON。
+    而上游回的是事件流，`response.json()` 直接崩。
+    所以先按渠道的转换器把它转成标准 OpenAI SSE 片段，再把 delta 拼起来。
+
+    ## 只做必要的拼接
+
+    - `content` / `reasoning_content`：逐片拼接；
+    - `tool_calls`：按 `index` 合并（同一 index 的 arguments 继续拼）；
+    - `finish_reason`：取最后一个非空值（没有就给 `stop`）。
+
+    🔴 拼不出来内容时**如实返回空串**，不编造 ——
+    调用方看到空 content 会知道"上游没给内容"，
+    比给一句假话要好。
+    """
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    finish_reason = ""
+    model = ""
+    usage: dict[str, Any] = {}
+
+    for raw in chunks:
+        if not isinstance(raw, (bytes, bytearray)):
+            continue
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            blob = line[5:].strip()
+            if not blob or blob == "[DONE]":
+                continue
+            try:
+                frame = json.loads(blob)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            if frame.get("type") == "model_error":
+                raise ValueError(str(frame.get("message") or "上游返回错误"))
+            if isinstance(frame.get("error"), dict):
+                # 流内错误：交给调用方按失败处理，别伪装成空回答。
+                raise ValueError(str(frame["error"].get("message") or "上游返回错误"))
+            model = str(frame.get("model") or model)
+            if isinstance(frame.get("usage"), dict):
+                usage = frame["usage"]
+            for choice in frame.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if isinstance(delta, dict):
+                    piece = delta.get("content")
+                    if isinstance(piece, str) and piece:
+                        content_parts.append(piece)
+                    think = delta.get("reasoning_content")
+                    if isinstance(think, str) and think:
+                        reasoning_parts.append(think)
+                    for call in delta.get("tool_calls") or []:
+                        if not isinstance(call, dict):
+                            continue
+                        index = int(call.get("index") or 0)
+                        slot = tool_calls.setdefault(index, {
+                            "id": call.get("id") or "",
+                            "type": call.get("type") or "function",
+                            "function": {"name": "", "arguments": ""},
+                        })
+                        fn = call.get("function") or {}
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                slot["function"]["name"] = fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] += fn["arguments"]
+                        if call.get("id"):
+                            slot["id"] = call["id"]
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice["finish_reason"])
+
+    message: dict[str, Any] = {"role": "assistant",
+                               "content": "".join(content_parts)}
+    if reasoning_parts:
+        message["reasoning_content"] = "".join(reasoning_parts)
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+    body: dict[str, Any] = {
+        "id": f"chatcmpl-pool-{int(time.time() * 1000)}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason or "stop",
+        }],
+    }
+    if usage:
+        body["usage"] = usage
+    return body
 
 
 #: 模型类别推断（2026-12-01 用户要求标注 conversations/drawing/video/music/ppt）。
@@ -1488,14 +1822,23 @@ def _refresh_models_core(only_channel: str = "") -> dict[str, Any]:
     if only_channel:
         accounts = [a for a in accounts if a.channel == only_channel]
     updated = 0
+    auth_changed = False
     errors: dict[str, str] = {}
     for account in accounts:
+        old_credentials = account.credential_meta
         try:
             entries = _fetch_model_entries(account)
         except Exception as exc:  # noqa: BLE001 [EXC-留痕] 单个号失败不拖垮整批
             errors[account.id] = str(exc)[:120]
+            if (account.channel == "trae" and getattr(exc, "status", None) == 401
+                    and account.credential_meta is old_credentials):
+                pool.mark_failure(account, status=401)
+                auth_changed = True
             continue
-        if not entries:
+        if account.credential_meta is not old_credentials:
+            errors[account.id] = "刷新期间凭据已更新，请重新刷新目录"
+            continue
+        if not entries and account.channel != "trae":
             errors[account.id] = "上游没返回模型（或该号不可用）"
             continue
         pool.mark_discovered(
@@ -1504,13 +1847,16 @@ def _refresh_models_core(only_channel: str = "") -> dict[str, Any]:
             # 元数据（含免费标记）一起存：面板要靠它标"免费"。
             meta=_model_meta_of(entries),
         )
+        if account.channel == "trae" and account.auth_failures:
+            pool.clear_auth_failure(account)
         updated += 1
-    if updated:
+    if updated or auth_changed:
         STORE.save()
     total = len(pool.all_models(STORE.snapshot()))
     return {
         "ok": updated > 0, "updated": updated,
         "total_accounts": len(accounts), "total_models": total, "errors": errors,
+        "reason": next(iter(errors.values()), "") if not updated else "",
     }
 
 
@@ -1558,6 +1904,42 @@ def _start_daily_model_refresh() -> threading.Thread:
     return thread
 
 
+#: 自动续期的巡检间隔（秒）。10 分钟——阈值是 12 小时，不需要更密；
+#: 但进程可能重启，所以用固定轮询而不是 sleep(12h)。
+AUTO_REFRESH_TICK_SECONDS = 600
+
+
+def _auto_credential_refresh_once() -> dict[str, Any]:
+    """跑一轮凭据自动续期（独立函数便于测试与线程调用）。"""
+    store = STORE
+    store.save_pending_renewal()
+    return credential_auto_refresh.run_once(
+        store.snapshot(),
+        renew=lambda account, now: store.renew_credential(account, automatic=True, now=now),
+        logger=_LOG,
+    )
+
+
+def _start_auto_credential_refresh() -> threading.Thread:
+    """起后台线程：凭据剩余 ≤12 小时自动续期（2026-12-17 用户要求）。
+
+    - 到期前主动续，避免过期后上游拒绝刷新；
+    - 单次续期未到渠道上限会连续续（见 `credential_auto_refresh`）；
+    - 只读/写本地号池与续期端点，不发起对话、不消耗额度。
+    """
+    def loop() -> None:
+        while not _STOP_EVENT.is_set():
+            try:
+                _auto_credential_refresh_once()
+            except Exception as exc:  # noqa: BLE001 [EXC-留痕] 定时任务不能把进程带崩
+                _LOG.warning("凭据自动续期线程异常：%s", exc)
+            _STOP_EVENT.wait(AUTO_REFRESH_TICK_SECONDS)
+
+    thread = threading.Thread(target=loop, name="credential-auto-refresh", daemon=True)
+    thread.start()
+    return thread
+
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "FreePool/0.1"
@@ -1600,12 +1982,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch_get(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path.startswith("/admin/") and not self._admin_ok():
+            return
         if path in ("/ready", "/healthz"):
             return self._json({"ok": True, "accounts": len(STORE.snapshot())})
         if path == "/v1/models":
             if self._bearer() != STORE.gw_key:
                 return self._error(401, "网关 key 无效", "unauthorized")
-            accounts = STORE.snapshot()
+            accounts = _local_chat_accounts(STORE.snapshot())
             # 用 all_models（声明 + 发现）：只给"声明过的"会让刷新过目录却看不到模型。
             # 路由侧仍走 `supports()`，它同样认可发现到的模型，两边口径一致。
             return self._json(gateway.models_payload(accounts, pool.all_models(accounts)))
@@ -1622,44 +2006,19 @@ class Handler(BaseHTTPRequestHandler):
             # 两边的可见性必须一致（否则拿到分组却看不到模型）。
             if self._bearer() != STORE.gw_key:
                 return self._error(401, "网关 key 无效", "unauthorized")
-            accounts = STORE.snapshot()
-            by_channel = pool.models_by_channel(accounts)
-            # 🔴 这是用户截图里"一堆内部代号"的**真正来源**（2026-12-03）：
-            # 这段输出会被核心直接渲染成「Qoder 国际版 → auto / ultimate /
-            # smodel / dmodel…」的模型勾选列表。
-            #
-            # 三件事必须同时满足，否则用户看到的就是截图那样：
-            # 1. **只给启用中的**：`disabled_models` 是停用真源，
-            #    用户没勾的模型不该出现在"可勾选"列表里；
-            # 2. **给显示名**：`models` 字段现在放**显示名**（`DeepSeek-Flash`），
-            #    原始 id 放在 `model_ids`（调用时必须用它，见 `label` 语义）；
-            # 3. **顺序跟随显示名**，用户按名字找模型时不会跳来跳去。
+            accounts = _local_chat_accounts(STORE.snapshot())
+            by_channel: dict[str, list[dict[str, Any]]] = {}
+            for model in gateway.models_payload(accounts, pool.all_models(accounts))["data"]:
+                by_channel.setdefault(model.get("channel", "未分类"), []).append(model)
             return self._json({
                 "channels": [
                     {
                         "id": channel,
-                        # 用显示名（"TRAE" / "WorkBuddy 国际版"），不是 channel id ——
-                        # 这串会直接进对话模型的分组标题。
                         "name": CHANNEL_CATALOG.get(channel, (channel,))[0],
-                        # 🔴 `models` **必须保持原样（原始 id）**：
-                        # 核心 `_read_simple_channels` 把它当模型 id 直接往下用
-                        # （发给上游的 `model` 字段就是这个值）。放进显示名会让
-                        # 每一次对话都用 `DeepSeek-Flash` 去打上游，全部 404。
-                        #
-                        # 显示名单独给一个**与 `models` 一一对应**的数组，
-                        # 前端按下标取；取不到就退回 id（老核心不受影响）。
-                        "models": list(enabled),
-                        "model_labels": [
-                            pool.resolve_model_label(accounts, m) for m in enabled
-                        ],
+                        "models": [model["id"] for model in models],
+                        "model_labels": [model.get("name", model["id"]) for model in models],
                     }
                     for channel, models in sorted(by_channel.items())
-                    for enabled in [[
-                        m for m in models
-                        if m and pool.model_is_enabled(accounts, channel, m)
-                    ]]
-                    # 一个都不剩的渠道不列：面板上出现空分组只会让人以为坏了。
-                    if enabled
                 ],
             })
         if path == "/admin/accounts":
@@ -1680,7 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
             #
             # ## 为什么这样安全
             #
-            # - **只接受回环**：外部进程进不来；
+            # - **只接受回环 + admin key**：同机其它进程也不能读取；
             # - 返回的是"访问本网关的口令"，不是上游凭据 ——
             #   方向是 核心→插件，而不是 插件→上游；
             # - 上游 api_key 仍然只留在插件进程内，核心拿不到。
@@ -1691,10 +2050,8 @@ class Handler(BaseHTTPRequestHandler):
             # 面板数据源（Demiurge 的面板绑定会读这里）。**只读、只给汇总**，
             # 不含任何 api_key（`public_view` 已抹掉）。
             #
-            # 🔴 这里**不要求管理 key**：Demiurge 的面板声明必须写成一个固定 URL，
-            # 若要求 key 就得把 key 写进 plugin.json —— 那等于把管理凭据公开。
-            # 折中：本端点只读、只给计数与视图（无凭据、无账号 id 之外的细节），
-            # 且管理面本身只接受回环来源，外部进程本来就进不来。
+            # 🔴 这里仍要求统一的 admin key。核心通过注册表注入请求头，
+            # 不把口令写进 plugin.json。响应只给计数与脱敏视图，不含上游凭据。
             if not _is_loopback(self):
                 return self._error(403, "只接受本机访问", "forbidden")
             return self._json(panel_data(STORE.snapshot()))
@@ -1711,6 +2068,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch_post(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path.startswith("/admin/") and not self._admin_ok():
+            return
         if path == "/v1/chat/completions":
             return self._chat()
         if path == "/admin/accounts":
@@ -1728,6 +2087,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._claim_one_account()
         if path == "/admin/toggle-model":
             return self._toggle_model()
+        if path == "/admin/proxy-mode":
+            # 上游代理模式（2026-12-06 用户要求的下拉）。默认直连。
+            return self._set_proxy_mode()
+        if path == "/admin/routing-policy":
+            return self._routing_policy()
         if path == "/admin/probe-models":
             # 🔴 真的发一次最小请求去验模型可用性（用户要求"能观察到"）。
             # 这不是读文档猜，是拿真实响应判定。
@@ -1764,7 +2128,9 @@ class Handler(BaseHTTPRequestHandler):
             # 管理面永不对非本机开放：等于把号池交出去。
             self._error(403, "管理接口只接受本机访问", "forbidden")
             return False
-        if self._bearer() != ADMIN_KEY:
+        if not ADMIN_KEY or not secrets.compare_digest(
+            self._bearer().encode("utf-8"), ADMIN_KEY.encode("utf-8")
+        ):
             self._error(401, "管理 key 无效（启动时 --admin-key 指定）", "unauthorized")
             return False
         return True
@@ -1851,7 +2217,7 @@ class Handler(BaseHTTPRequestHandler):
 
         targets = [
             a for a in STORE.snapshot()
-            if (not channel or a.channel == channel)
+            if not channel or a.channel == channel
         ]
         if not targets:
             return self._json({"ok": False, "reason": "没有可领取的账号"})
@@ -1868,18 +2234,14 @@ class Handler(BaseHTTPRequestHandler):
                 "message": str(outcome.get("message") or "")[:160],
                 "ok": bool(outcome.get("ok")),
             }
-            if kind == "unsupported":
+            if kind in ("unsupported", "already", "inactive"):
                 skipped += 1
-            elif outcome.get("ok"):
+            elif outcome.get("ok") and kind == "claimed":
                 claimed += 1
             else:
                 failed += 1
             results.append(entry)
-            if outcome.get("ok") and kind == "claimed":
-                # 领完立刻刷新该号额度，用户马上能看见变化。
-                refreshed = quota.query_quota(account)
-                if refreshed.get("ok"):
-                    account.quota_label = str(refreshed.get("label") or "")
+            self._readback_claim(account, outcome)
 
         STORE.save()
         return self._json({
@@ -1907,7 +2269,7 @@ class Handler(BaseHTTPRequestHandler):
         for account in STORE.snapshot():
             if account.channel != channel:
                 continue
-            targets = set(account.models) | set(account.discovered)
+            targets = set(account.model_ids())
             if enable:
                 account.disabled_models = []
             else:
@@ -1944,7 +2306,9 @@ class Handler(BaseHTTPRequestHandler):
             if channel and account.channel != channel:
                 continue
             health = credential_health.credential_state(account, now=now)
-            state = "invalid" if account.blocked else str(health.get("state") or "unknown")
+            state = str(health.get("state") or "unknown")
+            if account.blocked and not (account.channel == "trae" and state == "rejected" and health.get("can_refresh")):
+                state = "invalid"
             rows.append({
                 "id": account.id,
                 "channel": account.channel,
@@ -1986,6 +2350,7 @@ class Handler(BaseHTTPRequestHandler):
 
         now = time.time()
         targets = []
+        skipped_results = []
         # 🔴 用户**显式点了某个渠道/某个账号**的「刷新凭证」时必须真的去刷，
         # 不管它当前是否已过期（2026-12-04 用户报障）。
         #
@@ -2011,52 +2376,41 @@ class Handler(BaseHTTPRequestHandler):
             if account.blocked and not explicit:
                 continue
             state = credential_health.credential_state(account, now=now)
-            if explicit:
-                # 显式点名：只有**确实不具备续期材料**的才跳过，
-                # 其余一律尝试（材料不全时 refresh_credential 自己会给原因）。
-                if state.get("can_refresh"):
-                    targets.append(account)
+            if not explicit and state.get("state") not in {"expired", "rejected"}:
                 continue
-            if state.get("state") == "expired":
+            if state.get("can_refresh"):
                 targets.append(account)
+            else:
+                kind = "owner-unavailable" if trae_owner.is_dsh_owned(account) else "no-refresh-token"
+                skipped_results.append({
+                    "account": account.name or account.channel,
+                    "channel": account.channel, "kind": kind, "ok": False,
+                    "message": str(state.get("refresh_reason") or "此账号缺少续期所需材料")[:160],
+                })
 
         if not targets:
-            # 分两种情况说清楚，别让用户以为"功能没做"：
-            # ① 显式点了某渠道，但该渠道的号都缺材料 → 说缺什么；
-            # ② 自动批量且确实没有过期的 → 说"都还有效"。
-            if explicit:
-                holders = [
-                    a for a in STORE.snapshot()
-                    if (not channel or a.channel == channel)
-                    and (not account_id or a.id == account_id)
-                ]
-                if not holders:
-                    return self._json({
-                        "ok": False,
-                        "reason": f"没有 {channel or account_id} 的账号",
-                    })
-                reasons = []
-                for one in holders:
-                    st = credential_health.credential_state(one, now=now)
-                    reasons.append(
-                        f"{one.name or one.channel}："
-                        f"{st.get('refresh_reason') or st.get('detail') or '不可续期'}"
-                    )
+            if skipped_results:
+                reasons = [f"{row['account']}：{row['message']}" for row in skipped_results]
                 return self._json({
                     "ok": False,
-                    "reason": "这些账号没有续期所需的材料，需要重新登录："
-                              + "；".join(reasons),
+                    "reason": "；".join(reasons),
+                    "refreshed": 0, "skipped": len(skipped_results), "failed": 0,
+                    "results": skipped_results,
                 })
+            if explicit:
+                return self._json({"ok": False, "reason": f"没有 {channel or account_id} 的账号"})
             return self._json({
                 "ok": False,
                 "reason": "所有账号的凭据都还在有效期内，无需续期；"
                           "如需提前续期，请点具体渠道或账号的「刷新凭证」",
             })
 
-        results: list[dict[str, Any]] = []
-        refreshed = failed = skipped = 0
+        results: list[dict[str, Any]] = list(skipped_results)
+        refreshed = failed = 0
+        skipped = len(skipped_results)
         for account in targets:
-            outcome = credential_health.refresh_credential(account)
+            outcome = STORE.renew_credential(account, automatic=False)
+            assert outcome is not None
             kind = str(outcome.get("kind") or "")
             entry = {
                 "account": account.name or account.channel,
@@ -2065,23 +2419,15 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": bool(outcome.get("ok")),
                 "message": str(outcome.get("message") or "")[:160],
             }
-            if outcome.get("ok") and kind == "refreshed":
+            if outcome.get("ok") and kind in ("refreshed", "synced"):
                 refreshed += 1
-                # 把新凭据合并回去（只覆盖响应里真给了的字段）。
-                updates = outcome.get("updates") or {}
-                if isinstance(updates, dict):
-                    merged = dict(account.credential_meta)
-                    merged.update({k: v for k, v in updates.items() if v is not None})
-                    account.credential_meta = merged
-                    account.blocked = False
-                    account.auth_failures = 0
-            elif kind in ("unsupported", "no-refresh-token", "expired"):
+            elif kind in ("unsupported", "no-refresh-token", "expired", "owner-unavailable",
+                          "owner-unchanged", "refresh-in-progress", "credentials-changed"):
                 skipped += 1
             else:
                 failed += 1
             results.append(entry)
 
-        STORE.save()
         return self._json({
             "ok": refreshed > 0,
             "refreshed": refreshed, "skipped": skipped, "failed": failed,
@@ -2304,7 +2650,36 @@ class Handler(BaseHTTPRequestHandler):
                     account.channel, f"{account.channel} 不支持领取"),
             })
         outcome = quota.claim_quota(account)
+        if self._readback_claim(account, outcome):
+            STORE.save()
         return self._json(outcome)
+
+    @staticmethod
+    def _readback_claim(account: pool.Account, outcome: dict[str, Any]) -> bool:
+        """每次领取尝试后都回读额度标签（2026-12-18 用户报障）。
+
+        🔴 早先只在 `claimed` 成功时回读：领取失败的回执弹窗已如实报「失败 5」，
+        但失败账号的 `quota_label` 还留着上一次的「… · 今日已签」，刷新面板后
+        整列仍显示已签，看起来像"全部领取了"。
+
+        现在只要有查询能力就回读：
+        - 回读成功 → 用上游真实标签覆盖（失败时若上游仍说已签，那是真状态）；
+        - 回读失败 → 清掉旧 `quota_label` 并保留 `quota_error`，面板显示原因
+          而不是继续挂着过期的「今日已签」。
+        """
+        if not quota.supports(account.channel, "query"):
+            return False
+        result = quota.query_quota(account)
+        if result.get("ok"):
+            account.quota_label = str(result.get("label") or "")
+            account.quota_error = ""
+            account.quota_at = time.time()
+        else:
+            reason = str(result.get("detail") or result.get("reason") or "额度回读失败")
+            account.quota_error = reason[:120]
+            account.quota_label = ""
+            account.quota_at = 0.0
+        return True
 
     def _refresh_models(self) -> None:
         """**从每个账号的上游拉全量模型**并写回号池（v0.6）。
@@ -2312,9 +2687,8 @@ class Handler(BaseHTTPRequestHandler):
         为什么单个账号失败不影响整体：上游常常有个别号凭据过期或临时不通，
         让整批刷新失败等于"一个坏号拖垮目录"。失败的记在 `errors` 里，成功的照常写入。
 
-        🔴 这里**不要求管理 key**：Demiurge 的面板只能声明一个固定 URL，若要求 key
-        就得把 key 写进 plugin.json —— 等于公开管理凭据。折中同 `/admin/panel-data`：
-        只接受**本机**来源，且该动作只刷新"上游有哪些模型"，不读也不回显任何凭据
+        🔴 这里要求统一的 admin key。Demiurge 核心通过进程内注册表注入口令，
+        不把口令写进 plugin.json。该动作只刷新"上游有哪些模型"，不读也不回显凭据
         （响应里只有计数与错误摘要）。
         """
         if not _is_loopback(self):
@@ -2335,6 +2709,38 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(_refresh_models_core(only_channel))
 
     # ── 网关面 ────────────────────────────────────────────────────────────
+    def _routing_policy(self) -> None:
+        if not _is_loopback(self):
+            return self._error(403, "只接受本机访问", "forbidden")
+        if self.headers.get_content_type() != "application/json":
+            return self._error(415, "需要 application/json 请求体")
+        try:
+            body = self._body()
+            if not isinstance(body, dict) or ("policy" in body and not isinstance(body["policy"], dict)):
+                raise ValueError("网关策略须为 JSON 对象")
+            result = STORE.routing_settings(body.get("policy"))
+        except ValueError as exc:
+            return self._json({"ok": False, "reason": str(exc)})
+        return self._json(result)
+
+    def _set_proxy_mode(self) -> None:
+        """保存用户选的代理模式：`direct` / `system` / `proxy`。"""
+        body = self._read_json()
+        mode = str((body or {}).get("mode") or "").strip().lower()
+        url = str((body or {}).get("url") or "").strip()
+        try:
+            saved = buddy_sender.save_proxy_config(mode, url)
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 写不进去要如实说
+            return self._error(500, f"保存代理设置失败：{exc}", "save_failed")
+        current = buddy_sender._upstream_proxy()
+        return self._json({
+            "ok": True,
+            "mode": saved["mode"],
+            "url": saved["url"],
+            "effective_proxy": current,
+            "label": buddy_sender.MODE_LABELS.get(saved["mode"], saved["mode"]),
+        })
+
     def _toggle_model(self) -> None:
         """开关某个模型（v0.7）。体：`{"model": "x", "enabled": true}`。
 
@@ -2355,7 +2761,7 @@ class Handler(BaseHTTPRequestHandler):
         enabled = bool(body.get("enabled", True))
         updated = 0
         for account in STORE.snapshot():
-            if model in account.models or model in account.discovered:
+            if model in account.model_ids():
                 pool.set_model_enabled(account, model, enabled)
                 updated += 1
         if updated:
@@ -2710,6 +3116,8 @@ class Handler(BaseHTTPRequestHandler):
         provider = str(body.get("provider") or "").strip()
         if not channel:
             return self._error(400, "缺 channel")
+        if _EMBEDDED and channel not in _MOBILE_LOGIN:
+            return self._json({"ok": False, "reason": "此渠道暂不支持手机本机登录，请在电脑操作"})
         adapter = LOGIN_ADAPTERS.get(channel)
         if adapter is None:
             return self._json({
@@ -2722,17 +3130,36 @@ class Handler(BaseHTTPRequestHandler):
             # 其余渠道不认这个参数，传了也无副作用（只有 zcode 的签名有它）。
             if adapter is zcode_mod:
                 started = adapter.start_login(channel, provider)
+            elif adapter is trae_mod:
+                started = adapter.start_login(
+                    open_login_first=_EMBEDDED,
+                    persist_credential=lambda account: bool(upsert_pool_account(channel, account).get("persisted")),
+                    network_ready=_mobile_login_network_ready if _EMBEDDED else None,
+                )
             else:
                 started = _adapter_channel(adapter, channel)()
         except Exception as exc:  # noqa: BLE001 [EXC-留痕] 登录器自身出错要如实回
             return self._json({"ok": False, "reason": f"启动登录失败：{str(exc)[:200]}"})
-        if not started.get("session"):
+        if not started.get("session") or started.get("status") == "failed":
+            if started.get("session"):
+                adapter.drop_session(started["session"])
             return self._json({"ok": False, "reason": started.get("error") or "启动登录失败"})
         # 🔴 登记"这个会话属于哪个渠道"（P0-1 的根因就在这句曾经不存在）：
         # `_login_status` 靠它决定把凭据写进哪个渠道的号池。早先只定义了 LOGIN_CHANNEL
         # 却从无写入点，于是 done 时 `LOGIN_CHANNEL.get(session, "")` 恒为空 →
         # 非 CodeArts 渠道（其实 CodeArts 也一样）全部跳过入池，而界面报成功。
-        LOGIN_CHANNEL[started["session"]] = channel
+        with _LOGIN_STATUS_LOCK:
+            now = time.monotonic()
+            for key, (expires, _) in list(_LOGIN_RECEIPTS.items()):
+                if expires <= now:
+                    _LOGIN_RECEIPTS.pop(key, None)
+            for key, expires in list(_LOGIN_DEADLINES.items()):
+                if expires <= now:
+                    _LOGIN_DEADLINES.pop(key, None)
+                    LOGIN_CHANNEL.pop(key, None)
+                    _drop_login_session(key)
+            LOGIN_CHANNEL[started["session"]] = channel
+            _LOGIN_DEADLINES[started["session"]] = now + _LOGIN_RECEIPT_TTL
         return self._json({
             "ok": True, "channel": channel,
             "session": started["session"], "url": started["url"],
@@ -2759,6 +3186,14 @@ class Handler(BaseHTTPRequestHandler):
         session_id = (query.get("session") or [""])[0]
         if not session_id:
             return self._error(400, "缺 session")
+        with _LOGIN_STATUS_LOCK:
+            result = self._resolve_login_status(session_id)
+        return self._json(result)
+
+    def _resolve_login_status(self, session_id: str) -> dict[str, Any]:
+        receipt = _LOGIN_RECEIPTS.get(session_id)
+        if receipt and receipt[0] > time.monotonic():
+            return receipt[1]
         status = login_status(session_id)
         channel_id = LOGIN_CHANNEL.get(session_id, "")
         # 拿到终态就把凭据写进号池（凭据只在插件内存里存在，不经过任何 HTTP 响应体）
@@ -2767,34 +3202,41 @@ class Handler(BaseHTTPRequestHandler):
             # 🔴 入池结果决定响应里的 done 语义（P0-1）：只有真的写进 STORE 才报 done。
             # 早先这里取不到渠道就跳过入池，却照样回 "status":"done"，前端于是显示
             # "账号已加入号池"——数据已经丢了，用户还以为成功。
-            persisted = upsert_pool_account(channel_id, account) if channel_id else {}
+            persisted = channel_id == "trae" and status.get("persisted") is True
+            if channel_id and not persisted:
+                persisted = bool(upsert_pool_account(channel_id, account).get("persisted"))
             _drop_login_session(session_id)
             LOGIN_CHANNEL.pop(session_id, None)
+            _LOGIN_DEADLINES.pop(session_id, None)
             if not channel_id:
-                return self._json({
+                return {
                     "ok": False, "status": "failed",
                     "reason": "登录会话没有登记渠道（内部错误），凭据未入池；请重新发起登录",
-                })
-            if not persisted.get("persisted"):
-                return self._json({
+                }
+            if not persisted:
+                return {
                     "ok": False, "status": "failed",
                     "reason": "登录已完成，但没拿到可保存的凭据（该渠道返回值里没有可用字段），"
                               "账号未入池；请重新发起登录",
-                })
-            return self._json({
+                }
+            result = {
                 "ok": True, "status": "done", "persisted": True,
                 "account": _public_credential(channel_id, account),
-            })
+            }
+            _LOGIN_RECEIPTS[session_id] = (time.monotonic() + _LOGIN_RECEIPT_TTL, result)
+            return result
         if status["status"] == "failed":
             _drop_login_session(session_id)
             LOGIN_CHANNEL.pop(session_id, None)
-            return self._json({"ok": False, "status": "failed", "reason": status["error"]})
-        return self._json({
+            _LOGIN_DEADLINES.pop(session_id, None)
+            return {"ok": False, "status": "failed", "reason": status["error"]}
+        return {
             "ok": True, "status": status["status"],
+            "reason": status.get("error", "") if status["status"] == "unknown" else "",
             # Raccoon 这类两步渠道要靠它显示"已发送至 138****1234"；
             # 早先这一层只回 status，把打码手机号整个丢掉了（P0-2）。
             "masked_phone": status.get("masked_phone") or "",
-        })
+        }
 
     def _chat(self) -> None:
         if self._bearer() != STORE.gw_key:
@@ -2806,21 +3248,36 @@ class Handler(BaseHTTPRequestHandler):
         if not str(payload.get("model") or "").strip():
             return self._error(400, "缺 model")
         stream = bool(payload.get("stream"))
-        accounts = STORE.snapshot()
+        accounts, policy, scheduler = STORE.chat_snapshot()
+        # xdpool/DSH 托管的 TRAE 账号：发请求前先同步 DSH 最新凭据（DSH 续期会轮换
+        # refresh_token 并作废旧 access_token；本地那份可能"看着没过期、上游已 401"）。
         try:
-            response = gateway.chat(accounts, dict(payload))
+            STORE.sync_dsh_credentials()
+        except Exception:  # noqa: BLE001 [EXC-留痕] 同步失败不该挡住本次对话
+            _LOG.warning("同步 xdpool TRAE 凭据失败（继续用本地凭据）", exc_info=True)
+        session = self.headers.get("X-FreePool-Session") or ""
+        if not re.fullmatch(r"[a-f0-9]{64}", session):
+            session = ""
+        if _EMBEDDED:
+            payload.pop("_protocol", None)  # embedded routing is selected only from the account's channel
+        try:
+            response = gateway.chat(_local_chat_accounts(accounts), payload, policy=policy,
+                                    scheduler=scheduler, session=session)
         except gateway.NoAccount as exc:
-            # 503 而不是 500：这是"容量/配置问题"，Demiurge 侧能看到可读原因。
+            return self._error(exc.status, exc.reason, exc.code)
+        except gateway.UpstreamError as exc:
             _save_pool_state()
-            return self._error(503, exc.reason, "pool_unavailable")
-        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 上游全失败：如实回，不伪装成功
+            status, code = gateway.upstream_error_response(exc)
+            return self._error(status, str(exc), code)
+        except Exception as exc:  # noqa: BLE001 [EXC-留痕] 内部错误不冒充可重试的上游故障
             # 🔴 **必须落盘**：`gateway.chat` 在每个失败账号上调用了
             # `pool.mark_failure`（写冷却时间），但那只改内存对象。
             # 不 save 的话冷却状态在重启/下次请求就丢了 —— 表现为
             # "积分耗尽的号每次都被优先选中、每次都失败"（2026-12-01 实测：
             # 请求失败后 state.json 里 `fail_count` 仍是 0）。
             _save_pool_state()
-            return self._error(502, f"上游全部失败：{exc}", "upstream_failed")
+            _LOG.error("号池对话内部异常：%s", type(exc).__name__)
+            return self._error(500, "号池内部异常，请查看网关日志", "pool_internal_error")
         _save_pool_state()
 
         # 🔴 上游的 SSE 形状**不统一**，不能一律直通：
@@ -2840,7 +3297,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
             return
         try:
-            body = gateway.json_relay(response)
+            # 🔴 **非流式也要按协议解包**（2026-12-05 用户实测）。
+            #
+            # 早先这里**无条件** `gateway.json_relay(response)` —— 直接
+            # `response.json()`。而 TRAE 回的是自定义事件流：
+            #
+            #     event:metadata
+            #     data:{...}
+            #     event:message
+            #     data:{"response":"...","reasoning_content":...}
+            #
+            # 对这段做 `json()` 必然抛 `Expecting value: line 1 column 1`，
+            # 于是**上游明明能用，网关却一律报「读上游响应失败」**。
+            # 用户看到的是"号是好的、插件用不了"—— 判断完全正确。
+            #
+            # 上面的 `relay` 早就按协议选好了，只是流式分支用了、这里漏了。
+            # 现在两边共用同一个转换器：把事件流聚合成一条标准
+            # `chat.completion`，再交给调用方。
+            if _needs_stream_unwrap(gateway.response_protocol(response)):
+                body = _aggregate_stream(relay(response))
+            else:
+                body = gateway.json_relay(response)
         except Exception as exc:  # noqa: BLE001 [EXC-留痕] 读包失败也要给出可读原因
             return self._error(502, f"读上游响应失败：{exc}", "upstream_failed")
         return self._json(body)
@@ -2849,8 +3326,34 @@ class Handler(BaseHTTPRequestHandler):
 ADMIN_KEY = ""
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_server(*, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+                 admin_key: str = "", state: str | Path = "") -> ThreadingHTTPServer:
+    """构造并配好网关 server（**不 serve_forever**，由调用方决定怎么跑）。
+
+    两个调用方：
+
+    1. `main()`——独立进程形态（桌面端的正常路径）；
+    2. Demiurge 的进程内宿主（`app/plugin_gateway_host.py`）。Android 上 APK 里只有
+       `libpython3.13.so`、**没有可执行的 python CLI**，`subprocess` 起不来第二个解释器，
+       所以手机上只能在核心进程里跑；那条路只对**随包出厂**的插件开（见 plugin_runtime
+       的 `.bundled.json` 登记表）。
+
+    🔴 全局 `STORE` / `ADMIN_KEY` 是单实例语义：本函数的两个调用方都假设"一个进程一个网关"。
+    """
     global STORE, ADMIN_KEY
+    STORE = Store(Path(state) if state else _default_state_path())
+    try:
+        STORE.sync_dsh_credentials()
+    except Exception:  # noqa: BLE001 [EXC-留痕] DSH 文件读不到/坏了不能拖垮网关启动
+        _LOG.warning("启动时同步 xdpool TRAE 凭据失败（继续用本地凭据）", exc_info=True)
+    ADMIN_KEY = admin_key or secrets.token_hex(16)
+    server = ThreadingHTTPServer((host, port), Handler)
+    _start_daily_model_refresh()
+    _start_auto_credential_refresh()
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FreePool 账号池网关")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--host", default="127.0.0.1")
@@ -2859,19 +3362,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
-    STORE = Store(Path(args.state) if args.state else _default_state_path())
-    ADMIN_KEY = args.admin_key or secrets.token_hex(16)
-
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    _LOG.warning("网关监听 http://%s:%d（管理 key：%s）", args.host, args.port, ADMIN_KEY)
-    _LOG.warning("网关 key（给 Demiurge 用）：%s", STORE.gw_key)
+    admin_key = os.environ.pop("DEMIURGE_FREEPOOL_ADMIN_KEY", "") or args.admin_key
+    server = build_server(host=args.host, port=args.port, admin_key=admin_key, state=args.state)
+    _LOG.info("网关监听 http://%s:%d", args.host, args.port)
     # 每日自动刷新模型目录（2026-12-01 用户要求）。
     # 🔴 与「探测必须手动」不冲突：这里只拉清单，不消耗额度。
     _LOG.warning(
         "模型目录每日自动刷新：%s",
         model_refresh.describe_due(STORE.models_refreshed_at),
     )
-    _start_daily_model_refresh()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

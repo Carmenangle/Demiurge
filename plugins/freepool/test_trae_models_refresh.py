@@ -28,11 +28,68 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import model_refresh as mr  # noqa: E402
+import credential_health  # noqa: E402
+import gateway  # noqa: E402
+import pool  # noqa: E402
+import serve  # noqa: E402
 import trae_sender as ts  # noqa: E402
+
+
+def test_trae刷新替换旧目录且401与成功空表分开(monkeypatch):
+    account = pool.new_account(channel="trae", name="demo", base_url="local", api_key="test", models=["old"])
+    now = time.time()
+    account.credential_meta = {"expires_at": now + 600, "refresh_token": "placeholder"}
+    account.disabled_models = ["new"]
+    monkeypatch.setattr(serve, "STORE", SimpleNamespace(snapshot=lambda: [account], save=lambda: None),
+                        raising=False)
+    monkeypatch.setattr(serve, "_fetch_model_entries", lambda _a: [{"id": "new", "name": "Official"}])
+    assert serve._refresh_models_core("trae")["ok"] is True
+    assert account.model_ids() == ["new"]
+    assert pool.models_by_channel([account]) == {"trae": ["new"]}
+    assert pool.enabled_models(account) == []
+    assert pool.candidates([account], "old") == []
+
+    def rejected(_account):
+        raise gateway.UpstreamError(401, "TRAE：访问令牌被上游拒绝")
+
+    monkeypatch.setattr(serve, "_fetch_model_entries", rejected)
+    result = serve._refresh_models_core("trae")
+    assert result["ok"] is False
+    assert "访问令牌" in result["reason"]
+    assert account.model_ids() == ["new"]
+    health = credential_health.credential_state(account, now=now)
+    assert health["state"] == "rejected" and health["can_refresh"]
+
+    monkeypatch.setattr(serve, "_fetch_model_entries", lambda _a: [])
+    result = serve._refresh_models_core("trae")
+    assert result["ok"] is True
+    assert account.model_ids() == []
+    assert account.auth_failures == 0
+
+
+def test_重新登录解除TRAE鉴权失败但保留模型限流(monkeypatch):
+    account = pool.new_account(channel="trae", name="demo", base_url="local", api_key="old", models=["m"])
+    with_lock = serve.threading.RLock()
+    monkeypatch.setattr(serve, "STORE", SimpleNamespace(accounts=[account], lock=with_lock, _save=lambda: None),
+                        raising=False)
+    monkeypatch.setattr(serve.credentials, "build_account_fields", lambda *_: {
+        "name": "demo", "api_key": "new", "credential_kind": "oauth", "credential_meta": {},
+    })
+    for _ in range(pool.AUTH_FAILURES_TO_BLOCK):
+        pool.mark_failure(account, status=401)
+    account.model_cooldowns["m"] = time.time() + 60
+
+    serve._persist("trae", {}, base_url="local")
+
+    assert not account.blocked and account.auth_failures == 0
+    assert account.cooldown_until == 0
+    assert account.api_key == "new"
+    assert account.model_cooldowns["m"] > time.time()
 
 
 # ── 1) TRAE 组白名单 ──────────────────────────────────────────────────────

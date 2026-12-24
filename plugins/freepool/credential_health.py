@@ -127,6 +127,62 @@ def _has_refresh_token(account: Any) -> bool:
     return True
 
 
+def apply_refresh_outcome(account: Any, outcome: dict[str, Any]) -> bool:
+    """把一次续期结果合并进内存里的账号；返回是否真的改动了账号。
+
+    调用方负责在返回 True 时落盘。手动和自动续期共用这一份合并语义：
+
+    - 成功（`refreshed` / `synced`）：合并 `updates` 里非 None 字段，
+      清 `refresh_rejected`，同步 `api_key`（调用用的主令牌），清鉴权冷却/失败计数；
+    - TRAE 的 `expired`（401 续期被拒）：标 `refresh_rejected`，之后不再反复撞上游，
+      需要用户重新登录。
+    """
+    kind = str(outcome.get("kind") or "")
+    channel = str(getattr(account, "channel", "") or "")
+    meta_before = dict(_meta(account))
+    token_before = str(getattr(account, "api_key", "") or "")
+    auth_before = (
+        int(getattr(account, "auth_failures", 0) or 0),
+        bool(getattr(account, "blocked", False)),
+        float(getattr(account, "cooldown_until", 0.0) or 0.0),
+        str(getattr(account, "cooldown_reason", "") or ""),
+    )
+    if outcome.get("ok") and kind in ("refreshed", "synced"):
+        updates = outcome.get("updates") or {}
+        if not isinstance(updates, dict):
+            updates = {}
+        merged = dict(meta_before)
+        for key, value in updates.items():
+            if value is not None:
+                merged[key] = value
+        merged.pop("refresh_rejected", None)
+        account.credential_meta = merged
+        token = updates.get("access_token")
+        if isinstance(token, str) and token.strip():
+            account.api_key = token
+        try:
+            import pool
+
+            pool.clear_auth_failure(account)
+        except ImportError:  # 纯单测环境没有 pool 时忽略；主流程里必然可导入
+            pass
+    elif channel == "trae" and kind == "expired":
+        account.credential_meta = {**meta_before, "refresh_rejected": True}
+    else:
+        return False
+    auth_after = (
+        int(getattr(account, "auth_failures", 0) or 0),
+        bool(getattr(account, "blocked", False)),
+        float(getattr(account, "cooldown_until", 0.0) or 0.0),
+        str(getattr(account, "cooldown_reason", "") or ""),
+    )
+    return (
+        dict(_meta(account)) != meta_before
+        or str(getattr(account, "api_key", "") or "") != token_before
+        or auth_after != auth_before
+    )
+
+
 def parse_expiry(value: Any) -> float:
     """把 `expires_at` 统一解析成**秒级**时间戳（0 = 无法识别）。
 
@@ -192,6 +248,15 @@ def _refresh_capability(account: Any) -> tuple[bool, str]:
     channel = str(getattr(account, "channel", "") or "")
     if not can_refresh(channel):
         return False, refresh_reason(channel)
+    if channel == "trae":
+        import trae_owner
+
+        if trae_owner.is_dsh_owned(account):
+            if trae_owner.latest_meta(account) is not None:
+                return True, ""
+            return False, trae_owner.SYNC_UNAVAILABLE
+    if channel == "trae" and _meta(account).get("refresh_rejected"):
+        return False, "上游已拒绝续期令牌，需要重新登录"
     if not _has_refresh_token(account):
         meta = _meta(account)
         # CodeArts 的三件套里，缺的往往不是 refresh_token 本身。
@@ -217,6 +282,14 @@ def credential_state(account: Any, *, now: float | None = None) -> dict[str, Any
     meta = _meta(account)
     expiry = parse_expiry(meta.get("expires_at"))
     can, reason = _refresh_capability(account)
+    if account.channel == "trae" and getattr(account, "auth_failures", 0) > 0:
+        return {
+            "state": "rejected",
+            "detail": "访问令牌被上游拒绝，可尝试刷新凭据" if can else reason,
+            "expires_in": expiry - moment if expiry > 0 else None,
+            "can_refresh": can,
+            "refresh_reason": reason,
+        }
     expires_in: float | None = None
     if expiry > 0:
         expires_in = expiry - moment
@@ -231,7 +304,11 @@ def credential_state(account: Any, *, now: float | None = None) -> dict[str, Any
             }
         return {
             "state": "ok",
-            "detail": f"凭据有效（剩 {_human(expires_in)}）",
+            "detail": (
+                f"访问令牌本地有效期剩 {_human(expires_in)}"
+                + ("，下次续期需重新登录" if meta.get("refresh_rejected") else "")
+                if account.channel == "trae" else f"凭据有效（剩 {_human(expires_in)}）"
+            ),
             "expires_in": expires_in,
             "can_refresh": can,
             "refresh_reason": reason,
@@ -240,7 +317,7 @@ def credential_state(account: Any, *, now: float | None = None) -> dict[str, Any
         "state": "unknown",
         "detail": "凭据没有过期时间，需实测确认",
         "expires_in": None,
-        "can_refresh": can_refresh(str(account.channel)) and _has_refresh_token(account),
+        "can_refresh": can,
         "refresh_reason": reason,
     }
 
@@ -271,6 +348,11 @@ def refresh_credential(account: Any) -> dict[str, Any]:
             "ok": False, "kind": "unsupported",
             "message": refresh_reason(channel),
         }
+    if kind == "trae":
+        import trae_owner
+
+        if trae_owner.is_dsh_owned(account):
+            return _sync_trae(account)
     # 与 `credential_state` 同口径：材料不全时要说**缺的是哪一样**，
     # 而不是笼统一句"没有 refresh_token"（CodeArts 常常缺的是私钥）。
     can, reason = _refresh_capability(account)
@@ -603,18 +685,31 @@ def _refresh_codearts(account: Any) -> dict[str, Any]:
 
 
 def _refresh_trae(account: Any) -> dict[str, Any]:
-    """TRAE：`ExchangeToken` 换新 access_token。
-
-    实现在 `trae_sender.refresh_trae`（含字段口径与过期时间归一化）。
-    """
     import trae_sender
 
     return trae_sender.refresh_trae(account)
 
 
+def _sync_trae(account: Any) -> dict[str, Any]:
+    import trae_owner
+
+    updates = trae_owner.updates_from_dsh(account)
+    if updates is None:
+        return {"ok": False, "kind": "owner-unavailable", "message": trae_owner.SYNC_UNAVAILABLE}
+    if not updates:
+        return {"ok": False, "kind": "owner-unchanged", "message": "DSH 尚无更新的 TRAE 凭据"}
+    return {
+        "ok": True,
+        "kind": "synced",
+        "message": "xdpool 托管账号：已读取 DSH 的最新凭据",
+        "updates": updates,
+    }
+
+
 __all__ = [
     "NO_REFRESH_REASON",
     "REFRESH_SUPPORT",
+    "apply_refresh_outcome",
     "can_refresh",
     "credential_state",
     "refresh_credential",

@@ -62,11 +62,10 @@ DOMAIN_CHANNELS: dict[str, str] = {
 
 
 def dsh_home() -> Path:
-    """DSH 的状态根。优先环境变量，退 `~/.dsh`（与对端 store.js 同口径）。"""
-    override = os.environ.get("DSH_HOME", "").strip()
-    if override:
-        return Path(override)
-    return Path.home() / ".dsh"
+    """DSH 的状态根（与 `credential_store.dsh_home` 同一属主，含 EAC 环境发现）。"""
+    from credential_store import dsh_home as shared
+
+    return shared()
 
 
 def xdpool_path() -> Path:

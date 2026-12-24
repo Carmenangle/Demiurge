@@ -89,6 +89,22 @@ def test_5xx走中等冷却():
     assert a.cooldown_until == now + pool.COOLDOWN_SERVER
 
 
+def test_请求级4xx不冷却账号():
+    """上游 400（如 11115 prompt too long）换号也一样失败，冷却只会放大成整池 503。
+
+    2026-12-07 实测：3.3 MB 模板清单触发 400 后两个号各冷却 60 s，后续重试全撞
+    「账号都在冷却」，真正原因被埋掉。请求级错误只记失败数，账号必须保持可用。
+    """
+    a = _acct("a", ["m"])
+    now = 1000.0
+    pool.mark_failure(a, status=400, now=now)
+    assert a.blocked is False
+    assert a.cooldown_until == 0.0
+    assert a.available(now) is True
+    assert a.fail_count == 1
+    assert "拒绝请求" in a.cooldown_reason
+
+
 def test_网络错误也算可恢复失败():
     a = _acct("a", ["m"])
     pool.mark_failure(a, status=None, now=1000.0)

@@ -108,10 +108,15 @@ def claim_minimax(account: Any) -> dict[str, Any]:
         return _ok("claimed",
                    f"已领取 {points}" if points else "领取成功", credit=points)
     # 已领 / 无资格都是正常状态。
-    if any(marker in message for marker in ("已签", "已经", "已领", "重复")):
+    # 判据走 `checkin_rules`：带失败词的报文不算已签到（见该模块文档）。
+    import checkin_rules
+
+    if checkin_rules.is_already_checkin_message(message):
         return _ok("already", message or "今天已签到")
     if "资格" in message or "结束" in message:
         return _ok("inactive", message or "当前无领取资格")
+    if code is None:
+        return _fail(message or "MiniMax 没有返回可识别的签到结果，未确认领到积分")
     return _fail(f"{code} {message}".strip(), code)
 
 
@@ -382,7 +387,9 @@ def _qoder_claim_one(origin: str, headers: dict[str, str],
     message = str(payload.get("errorMessage") or payload.get("msg")
                   or payload.get("message") or "")
     if code not in (None, 0) or payload.get("errorCode"):
-        if any(marker in message for marker in ("已领", "已经", "重复", "replayed")):
+        import checkin_rules
+
+        if checkin_rules.is_already_checkin_message(message):
             return _ok("already", message or "今天已领取")
         detail = f"{payload.get('errorCode') or code} {message}".strip()
         return _fail(detail or "领取失败")

@@ -40,6 +40,23 @@ import pool  # noqa: E402
 import quota  # noqa: E402
 
 
+def test_workbuddy_ended_checkin_activity_is_inactive(monkeypatch):
+    class Session:
+        def post(self, *_args, **_kwargs):
+            return self
+
+        def json(self):
+            return {"code": 10001, "msg": "签到活动未开启或已过期"}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(quota, "_session", Session)
+    account = pool.new_account(channel="workbuddy", name="test", base_url="", api_key="test", models=[])
+    outcome = quota.claim_quota(account)
+    assert outcome["ok"] and outcome["kind"] == "inactive"
+
+
 def _account(channel: str, **meta):
     base = {
         "id": f"{channel}-x", "channel": channel, "name": "号A",

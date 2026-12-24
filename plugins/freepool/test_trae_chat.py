@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -55,10 +56,18 @@ def test_设备指纹头必备():
     assert headers["X-Uid"] == "U1"
 
 
-def test_没有指纹时不硬造():
+def test_缺device_id时按uid派生15位数字():
+    """2026-12-16：缺 `X-Device-Id` 上游会回 `event:error code 4011`（伪装限流）。
+    存储里没有 device_id 时按 uid 派生一个 15 位数字（首位非 0）。"""
     headers = ts.build_headers(_account(access_token="T", uid="U"))
-    assert "X-Machine-Id" not in headers
+    assert re.fullmatch(r"[1-9][0-9]{14}", headers["X-Device-Id"])
+    assert "X-Machine-Id" not in headers  # machine_id 缺失仍不硬造
+
+
+def test_没有uid时不硬造device():
+    headers = ts.build_headers(_account(access_token="T", uid=""))
     assert "X-Device-Id" not in headers
+    assert "X-Machine-Id" not in headers
 
 
 def test_产品头齐():
@@ -175,6 +184,15 @@ def test_思考与正文分开送():
     assert any(d.get("content") == "答案" for d in deltas)
 
 
+def test_message事件也含有正文():
+    response = _FakeResponse([
+        "event:message", 'data:{"response":"OK"}',
+        "event:done", 'data:{"finish_reason":"stop"}',
+    ])
+    frames = _parse_chunks(ts.iter_openai_sse(response))
+    assert frames[0]["choices"][0]["delta"]["content"] == "OK"
+
+
 def test_错误事件转成可读错误帧():
     response = _FakeResponse([
         "event:error", 'data:{"code":4001,"message":"额度不足"}',
@@ -285,3 +303,37 @@ def test_模型目录失败返回空表(monkeypatch):
 
     monkeypatch.setattr(ts.requests, "Session", lambda: _Session())
     assert ts.fetch_models(_account()) == []
+
+
+def test_官方目录的模型名称上下文和推理档位(monkeypatch):
+    def model(name, effort, **fields):
+        return dict(config_name=name, reasoning_effort_config={"options": effort}, **fields)
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"function_configs": [
+                {"function": "chat", "config_info_list": [model("deepseek-v4.1-flash", ["light"])]},
+                {"function": ts.FUNCTION, "config_info_list": [
+                    model("deepseek-v4.1-flash", ["light", "high"],
+                          display_config={"display_name": "DeepSeek-V4.1-Flash"},
+                          context_window_tokens=200000),
+                    model("locked", ["high"], is_locked=True),
+                    model("hidden", ["high"], is_invisible_to_user=True),
+                ]},
+            ]}
+
+    monkeypatch.setattr(ts.requests.Session, "post", lambda *_a, **_kw: Response())
+    entries = ts.fetch_model_catalog(_account())
+    assert entries == [{
+        "id": "deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash",
+        "context_window": 200000, "reasoning_effort_options": ["light", "high"], "trae_function": ts.FUNCTION,
+    }]
+    model_id = entries[0]["id"]
+    meta = {model_id: entries[0]}
+    payload = {"model": model_id, "reasoning_effort": "high"}
+    assert ts.build_body(payload, meta)["reasoning_effort"] == "high"
+    assert ts.build_body(payload, {model_id: {**entries[0], "trae_function": "chat"}})["function"] == "chat"
+    assert "reasoning_effort" not in ts.build_body({**payload, "reasoning_effort": "extra_high"}, meta)
+    assert "reasoning_effort" not in ts.build_body(payload)

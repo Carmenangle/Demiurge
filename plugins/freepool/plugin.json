@@ -148,50 +148,6 @@
           ]
         },
         {
-          "id": "aggregate",
-          "title": "聚合渠道",
-          "widgets": [
-            {
-              "type": "hint",
-              "text": "聚合 provider 指**第三方 API 直连**（Anthropic / 阿里云 / 百度 / 字节…），与账号池里的「登录得到的渠道」是两套体系。"
-            },
-            {
-              "type": "divider"
-            },
-            {
-              "type": "stats",
-              "items": [
-                {
-                  "label": "本插件聚合数",
-                  "value": "0",
-                  "hint": "不做聚合"
-                },
-                {
-                  "label": "号池渠道",
-                  "value_from": "pool.summary.catalog_size",
-                  "hint": "走登录"
-                },
-                {
-                  "label": "已接入",
-                  "value_from": "pool.summary.channels",
-                  "hint": "有账号"
-                }
-              ]
-            },
-            {
-              "type": "divider"
-            },
-            {
-              "type": "hint",
-              "text": "**为什么这里不做聚合**：聚合需要各家 API 的协议适配与密钥托管，属于 Demiurge 模型卡（设置 → 模型）的职责。本插件只做「登录 → 号池 → 网关」这一段。"
-            },
-            {
-              "type": "hint",
-              "text": "要接第三方 API：设置 → 模型 → 添加对话模型 → 填 base_url 与 key 即可，不必经过本插件。"
-            }
-          ]
-        },
-        {
           "id": "dashboard",
           "title": "数据看板",
           "widgets": [
@@ -411,6 +367,28 @@
                   "label": "刷新凭证"
                 }
               ]
+            },
+            {
+              "type": "select",
+              "id": "proxy.mode",
+              "label": "上游连接方式",
+              "hint": "海外模型通常需要走代理；不确定就保持直连。改动立即生效，不用重启。",
+              "action": "gateway.set_proxy",
+              "options": [
+                {
+                  "value": "direct",
+                  "label": "直连（默认）"
+                },
+                {
+                  "value": "system",
+                  "label": "继承全局（系统代理）"
+                },
+                {
+                  "value": "proxy",
+                  "label": "指定代理"
+                }
+              ],
+              "value_from": "pool.proxy.mode"
             },
             {
               "type": "stats",

@@ -21,10 +21,11 @@ UPSTREAM_TIMEOUT = 300
 class UpstreamError(Exception):
     """上游失败。`status` 为 None 表示网络层失败（没拿到 HTTP 响应）。"""
 
-    def __init__(self, status: int | None, message: str):
+    def __init__(self, status: int | None, message: str, *, account_wide: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.account_wide = account_wide
 
 
 def _headers(api_key: str) -> dict[str, str]:

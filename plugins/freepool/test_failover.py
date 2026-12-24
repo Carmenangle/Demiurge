@@ -31,19 +31,34 @@ import pool  # noqa: E402
 
 
 class _FakeResponse:
-    """够用的流式 Response 替身。"""
+    """够用的流式 Response 替身。
+
+    🔴 `content` 必须实现：现在的探测**对流式也整包读**（回卷不可靠，
+    见 `gateway._peek_stream_error` 的注释），探测完再把缓存交给下游。
+    """
 
     def __init__(self, lines: list[bytes]) -> None:
         self.status_code = 200
         self._lines = list(lines)
+        self._raw_bytes = b"\n".join(self._lines)
         self._content = b""
         self._content_consumed = False
         self.raw = object()
         self.closed = False
 
-    def iter_lines(self, chunk_size: int = 512):  # noqa: ARG002
-        for line in self._lines:
+    @property
+    def content(self) -> bytes:
+        """模拟 requests：`content` 总是返回完整字节。"""
+        return self._raw_bytes
+
+    def iter_lines(self, chunk_size: int = 512, **kwargs):  # noqa: ARG002
+        body = self._content if self._content_consumed else self._raw_bytes
+        for line in body.splitlines():
             yield line
+
+    def iter_content(self, chunk_size: int = 512, **kwargs):  # noqa: ARG002
+        body = self._content if self._content_consumed else self._raw_bytes
+        yield body
 
     def close(self) -> None:
         self.closed = True

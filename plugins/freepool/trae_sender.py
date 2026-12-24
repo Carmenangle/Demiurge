@@ -95,6 +95,10 @@ def _err(status: int | None, message: str) -> Exception:
     return cls(status, message)
 
 
+def is_model_rate_limit(code: object) -> bool:
+    return str(code) == "4011"
+
+
 def build_headers(account: Any) -> dict[str, str]:
     """构造请求头（`traeSOLOHeaders`）。
 
@@ -128,7 +132,7 @@ def build_headers(account: Any) -> dict[str, str]:
     machine_id = str(meta.get("machine_id") or "")
     if machine_id:
         headers["X-Machine-Id"] = machine_id
-    device_id = str(meta.get("device_id") or "")
+    device_id = chat_device_id(meta)
     if device_id:
         headers["X-Device-Id"] = device_id
     return headers
@@ -164,13 +168,12 @@ def _solo_message(message: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def build_body(payload: dict[str, Any]) -> dict[str, Any]:
+def build_body(payload: dict[str, Any], model_meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """构造 SOLO 请求体（`transformToSOLOBody`）。"""
     body = {
         key: value for key, value in payload.items() if not key.startswith("_")
     }
     body["stream"] = True
-    body["function"] = FUNCTION
     messages = body.get("messages")
     if isinstance(messages, list):
         body["messages"] = [_solo_message(m) for m in messages if isinstance(m, dict)]
@@ -180,6 +183,13 @@ def build_body(payload: dict[str, Any]) -> dict[str, Any]:
     config_name = base or DEFAULT_MODEL
     body["config_name"] = config_name
     body["model"] = config_name
+    capabilities = (model_meta or {}).get(config_name) or {}
+    function = capabilities.get("trae_function")
+    body["function"] = function if isinstance(function, str) and function in CHAT_GROUPS else FUNCTION
+    effort = body.pop("reasoning_effort", None)
+    options = capabilities.get("reasoning_effort_options")
+    if isinstance(effort, str) and isinstance(options, list) and effort in options:
+        body["reasoning_effort"] = effort
     return body
 
 
@@ -201,7 +211,7 @@ def send_trae(
         response = session.post(
             f"{AGENT_HOST}{CHAT_PATH}",
             headers=build_headers(account),
-            json=build_body(payload),
+            json=build_body(payload, getattr(account, "model_meta", None)),
             timeout=UPSTREAM_TIMEOUT,
             stream=True,
         )
@@ -210,15 +220,22 @@ def send_trae(
         raise _err(None, f"TRAE 连接失败：{exc}") from exc
 
     if response.status_code >= 400:
-        detail = ""
         try:
-            detail = response.text[:300]
+            raw = response.text
         except Exception:  # noqa: BLE001 [EXC-留痕] 读错误体失败不该掩盖状态码
-            detail = ""
+            raw = ""
         status = response.status_code
         response.close()
         session.close()
-        raise _err(status, explain_error(status, detail)) from None
+        try:
+            frame = json.loads(raw)
+        except ValueError:
+            frame = None
+        if isinstance(frame, dict):
+            item = frame.get("error", frame)
+            if isinstance(item, dict) and is_model_rate_limit(item.get("code")):
+                raise _err(429, "TRAE 上游错误（码 4011）：当前模型暂时限流") from None
+        raise _err(status, explain_error(status, raw[:300])) from None
 
     response._pool_lite_session = session  # type: ignore[attr-defined]
     return response
@@ -264,7 +281,7 @@ NON_CONVERSATIONAL_MODELS: frozenset[str] = frozenset({
 })
 
 
-def fetch_models(account: Any) -> list[dict[str, Any]]:
+def fetch_model_catalog(account: Any) -> list[dict[str, Any]]:
     """从 `POST /api/ide/v1/batch_get_detail_param` 拉**实时**模型目录。
 
     这是 TRAE 的模型目录接口（不是 OpenAI 的 GET `/models`）：
@@ -292,7 +309,7 @@ def fetch_models(account: Any) -> list[dict[str, Any]]:
 
     所以改成"**并入**能对话的组"，排除表用**实测**得出的：
 
-    失败返回空表（目录拉不到不该让管理面报错）。
+    成功的空目录与请求失败分开，调用方可明确替换或保留最近一次目录。
     """
     headers = build_headers(account)
     headers["Accept"] = "application/json"
@@ -303,28 +320,37 @@ def fetch_models(account: Any) -> list[dict[str, Any]]:
         response = session.post(
             f"{AGENT_HOST}{MODELS_PATH}", headers=headers, json=MODELS_BODY, timeout=60)
         if response.status_code >= 400:
-            return []
+            status = response.status_code
+            detail = ("访问令牌被上游拒绝，请刷新凭据"
+                      if status == 401 else f"模型目录请求失败（HTTP {status}）")
+            raise _err(status, f"TRAE：{detail}")
         payload = response.json()
-    except (requests.RequestException, ValueError):
-        return []
+    except (requests.RequestException, ValueError) as exc:
+        raise _err(None, f"TRAE 模型目录读取失败（{type(exc).__name__}）") from exc
     finally:
         session.close()
 
-    if not isinstance(payload, dict):
-        return []
-    groups = payload.get("function_configs") or payload.get("FunctionConfigs") or []
+    groups = payload.get("function_configs", payload.get("FunctionConfigs")) if isinstance(payload, dict) else None
+    if not isinstance(groups, list):
+        raise _err(None, "TRAE 未返回有效的模型目录")
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for group in groups:
+    found_chat_catalog = not groups
+    # Prefer the capabilities for the function used by our outgoing requests.
+    ordered_groups = sorted(groups, key=lambda group: not (
+        isinstance(group, dict) and group.get("function", group.get("Function")) == FUNCTION
+    ))
+    for group in ordered_groups:
         if not isinstance(group, dict):
             continue
         name = str(group.get("function") or group.get("Function") or "")
         # 🔴 并入所有实测能对话的组（不是只 `chat`）。见 CHAT_GROUPS 注释。
         if name not in CHAT_GROUPS:
             continue
-        items = group.get("config_info_list") or group.get("ConfigInfoList") or []
+        items = group.get("config_info_list", group.get("ConfigInfoList"))
         if not isinstance(items, list):
-            continue
+            raise _err(None, "TRAE 对话目录格式无效")
+        found_chat_catalog = True
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -332,6 +358,10 @@ def fetch_models(account: Any) -> list[dict[str, Any]]:
             if not model_id or model_id in seen:
                 continue
             if item.get("is_enabled") is False or item.get("isEnabled") is False:
+                continue
+            if item.get("is_locked") is True or item.get("isLocked") is True:
+                continue
+            if item.get("is_invisible_to_user") is True or item.get("config_switch") is False:
                 continue
             # 内部工具模型，不是给人选的对话模型。
             if model_id in NON_CONVERSATIONAL_MODELS:
@@ -347,19 +377,36 @@ def fetch_models(account: Any) -> list[dict[str, Any]]:
             # 不是顶层 `display_name`。早先读顶层 → 永远取不到 →
             # 退回 `config_name`（`doubao-for-auto` 这种），
             # 用户看到的就是「和厂家应用里的名字差距很大」（2026-12-01 报障）。
-            display = item.get("display_config")
+            display = item.get("display_config") or item.get("DisplayConfig")
             display_name = ""
             if isinstance(display, dict):
-                display_name = str(display.get("display_name") or "").strip()
+                display_name = str(display.get("display_name") or display.get("DisplayName") or "").strip()
             if not display_name:
                 # 兼容扁平形态（有的版本直接给顶层字段）。
-                display_name = str(item.get("display_name") or item.get("name") or "").strip()
-            out.append({
+                display_name = str(item.get("display_name") or item.get("DisplayName") or item.get("name") or "").strip()
+            context = (item.get("context_window_tokens") or item.get("max_input_tokens")
+                       or item.get("MaxInputTokens"))
+            entry: dict[str, Any] = {
                 "id": model_id,
                 "name": display_name or model_id,
-                "context_window": int(item.get("max_input_tokens") or 0),
-            })
+                "context_window": int(context) if str(context).isdigit() else 0,
+                "trae_function": name,
+            }
+            effort = item.get("reasoning_effort_config")
+            if isinstance(effort, dict) and isinstance(effort.get("options"), list):
+                entry["reasoning_effort_options"] = [level for level in effort["options"]
+                                                     if isinstance(level, str) and level.strip()]
+            out.append(entry)
+    if not found_chat_catalog:
+        raise _err(None, "TRAE 响应没有对话目录")
     return out
+
+
+def fetch_models(account: Any) -> list[dict[str, Any]]:
+    try:
+        return fetch_model_catalog(account)
+    except (_UPSTREAM_ERROR or RuntimeError):
+        return []
 
 
 def iter_openai_sse(response: Any):
@@ -395,7 +442,9 @@ def iter_openai_sse(response: Any):
             except ValueError:
                 continue
 
-            if event_name == "output":
+            if not isinstance(frame, dict):
+                continue
+            if event_name in ("output", "message"):
                 delta: dict[str, Any] = {}
                 text = frame.get("response")
                 if isinstance(text, str) and text:
@@ -422,8 +471,9 @@ def iter_openai_sse(response: Any):
                 done_sent = True
                 break
             # `token_usage` 等其它事件：忽略（下游不需要，透传反而会干扰）。
-    except Exception:  # noqa: BLE001 [EXC-留痕] 上游中断：已发内容有效
-        pass
+    except requests.RequestException as exc:
+        event = {"type": "model_error", "message": f"TRAE 响应中断（{type(exc).__name__}）"}
+        yield ("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode("utf-8")
     finally:
         try:
             response.close()
@@ -500,6 +550,25 @@ def _seeded_stream(seed: str, salt: str, nbytes: int) -> list[int]:
 def derive_device_id(uid: str) -> str:
     """15 位数字设备 id（`seededDigits(15, uid, "devid")`）。"""
     return "".join(str(byte % 10) for byte in _seeded_stream(uid, "devid", 15))
+
+
+def chat_device_id(meta: dict[str, Any]) -> str:
+    """对话请求头用的 15 位数字 `device_id`（2026-12-16）。
+
+    首选凭据里存的（xdpool 导入的 15 位数字）；缺失时按 `uid` 稳定派生一个
+    （与签到设备号同算法，首位保证非 0）。实测缺 `X-Device-Id` 时上游会回
+    `event:error code 4011`（伪装成限流），补上 15 位数字后正常出字。
+    """
+    stored = str(meta.get("device_id") or "").strip()
+    if stored:
+        return stored
+    uid = str(meta.get("uid") or "").strip()
+    if not uid:
+        return ""
+    derived = derive_device_id(uid)
+    if derived.startswith("0"):
+        derived = "1" + derived[1:]
+    return derived
 
 
 def derive_market_user_id(uid: str) -> str:
@@ -785,7 +854,12 @@ def claim_checkin(account: Any) -> dict[str, Any]:
                         else "领取成功"),
         }
     # 已经领过 —— 这是正常状态。
-    if "已签" in message or "已经" in message or "已领" in message or code == 1005:
+    # 🔴 必须整句锚定：失败报文里常带「已签到」子串（如「今日已签到记录写入失败」
+    # 「今日已签到次数异常」），子串匹配会把失败翻成已签到、当天不再重试。
+    import checkin_rules
+
+    if checkin_rules.is_already_checkin_message(message) or (
+            code == 1005 and not checkin_rules.has_checkin_failure_marker(message)):
         return {"ok": True, "kind": "already",
                 "message": message or "今天已签到"}
     if "资格" in message or "结束" in message:
@@ -901,9 +975,12 @@ def refresh_trae(account: Any) -> dict[str, Any]:
     finally:
         session.close()
 
-    if status in (401, 403):
+    if status == 401:
         return {"ok": False, "kind": "expired",
-                "message": "TRAE 的 refresh_token 已失效，请重新登录"}
+                "message": "TRAE 拒绝续期令牌（HTTP 401），请重新登录"}
+    if status == 403:
+        return {"ok": False, "kind": "failed",
+                "message": "TRAE 拒绝续期请求（HTTP 403），令牌有效性未确认"}
     if status >= 400:
         snippet = " ".join(text.split())[:160]
         return {"ok": False, "kind": "failed",

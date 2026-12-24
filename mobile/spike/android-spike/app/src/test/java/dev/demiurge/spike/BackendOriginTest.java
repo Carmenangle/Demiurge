@@ -24,6 +24,35 @@ public class BackendOriginTest {
     private static final String BASE = "http://127.0.0.1:18024";
 
     @Test
+    public void TRAE账号池只交给浏览器打开精确授权页() {
+        assertTrue(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn/authorization?auth_type=local"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn/other"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn:444/authorization"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn.evil.example/authorization"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn@evil.example/authorization"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("http://www.trae.cn/authorization"));
+    }
+
+    @Test
+    public void TRAE官网登录只允许返回同源授权页() {
+        String login = "https://www.trae.cn/login?login_platform=solo&redirect_url=";
+        String valid = "https%3A%2F%2Fwww.trae.cn%2Fauthorization%3Fauth_type%3Dlocal";
+        assertTrue(BackendOrigin.isTraePoolAuthorization(login + valid));
+        assertFalse(BackendOrigin.isTraePoolAuthorization(login + "https%3A%2F%2Fevil.example%2Fauthorization"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization(login + "https%3A%2F%2Fwww.trae.cn%2Fother"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization(login + valid + "&redirect_url=https%3A%2F%2Fevil.example"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization(login + valid + "#fragment"));
+        assertFalse(BackendOrigin.isTraePoolAuthorization("https://www.trae.cn/login"));
+    }
+
+    @Test
+    public void Qoder国际账号池只交给浏览器打开设备授权页() {
+        assertTrue(BackendOrigin.isQoderPoolAuthorization("https://qoder.com/device/selectAccounts?state=shim"));
+        assertFalse(BackendOrigin.isQoderPoolAuthorization("https://qoder.com/account"));
+        assertFalse(BackendOrigin.isQoderPoolAuthorization("https://qoder.com.evil.example/device/selectAccounts"));
+    }
+
+    @Test
     public void 同源完整地址与任意子路径放行() {
         assertTrue(BackendOrigin.matches(BASE, BASE + "/"));
         assertTrue(BackendOrigin.matches(BASE, BASE + "/api/transfer/export?repo_id=x#frag"));

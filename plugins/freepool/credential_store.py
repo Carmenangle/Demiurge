@@ -74,12 +74,40 @@ REF_CHANNELS: dict[str, str] = {
 }
 
 
+def _eac_dsh_homes() -> list[Path]:
+    """EAC 桌面端的 DSH 环境目录（`%LOCALAPPDATA%/Deepseek Harness EAC/...`）。
+
+    真实 DSH_HOME 在 `dpx/dsh-environments/<env>/dsh-home`，而不是 `~/.dsh`
+    （2026-12-16 实测：插件进程没有 DSH_HOME 环境变量，默认 `~/.dsh` 下没有
+    `.credentials.yaml`，导致从 xdpool 自动同步 TRAE 凭据一直读空）。
+    """
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local:
+        return []
+    root = Path(local) / "Deepseek Harness EAC" / "dpx" / "dsh-environments"
+    if not root.is_dir():
+        return []
+    homes: list[Path] = []
+    for home in root.glob("*/dsh-home"):
+        if home.is_dir():
+            homes.append(home)
+    homes.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+    return homes
+
+
 def dsh_home() -> Path:
-    """DSH 状态根。与 `xdpool_sync.dsh_home` 同口径。"""
+    """DSH 状态根：env `DSH_HOME` > EAC 真实环境（含凭据文件者优先）> `~/.dsh`。"""
     override = os.environ.get("DSH_HOME", "").strip()
     if override:
         return Path(override)
-    return Path.home() / ".dsh"
+    candidates = _eac_dsh_homes()
+    for home in candidates:
+        if (home / CREDENTIALS_RELATIVE).is_file():
+            return home
+    fallback = Path.home() / ".dsh"
+    if candidates and not fallback.is_dir():
+        return candidates[0]
+    return fallback
 
 
 def credentials_path() -> Path:
@@ -203,7 +231,7 @@ def to_pool_credential(ref: str, payload: Any) -> dict[str, Any] | None:
     - **codearts**：`access_key_id` / `secret_access_key` / `security_token`
       —— 华为云 AK/SK，与 `adapters/codearts.py` 期望的完全一致。
     - **qoder / qodercn**：`security_oauth_token` + `refresh_token` + `machine_id` + `uid`。
-    - **trae**：`access_token` + `uid`（签到要用 uid 派生设备头）。
+    - **trae**：`access_token`、`uid`，以及来源凭据中已有的设备信息。
     - **buddy / workbuddy**：`access_token` + `refresh_token`。
     - **cline**：`access_token` + `refresh_token` + `expire_time`。
 
@@ -274,6 +302,9 @@ def to_pool_credential(ref: str, payload: Any) -> dict[str, Any] | None:
         "refresh_expires_at": payload.get("refresh_token_expire_time") or "",
         "xdpool_ref": ref,
     }
+    device_id = payload.get("device_id")
+    if channel == "trae" and isinstance(device_id, str) and device_id:
+        meta["device_id"] = device_id
     return {"kind": "bearer", "api_key": token, "credential_meta": meta}
 
 

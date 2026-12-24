@@ -82,6 +82,7 @@ class Account:
     cooldown_until: float = 0.0
     #: 冷却原因（给用户看的）。
     cooldown_reason: str = ""
+    model_cooldowns: dict[str, float] = field(default_factory=dict)
     #: 连续凭据失败次数；达到阈值后标 blocked，需要用户换 key。
     auth_failures: int = 0
     blocked: bool = False
@@ -114,12 +115,18 @@ class Account:
         data["has_refresh"] = bool(meta.get("refresh_token"))
         return data
 
-    def available(self, now: float) -> bool:
+    def available(self, now: float, model: str = "") -> bool:
         return (
             self.enabled
             and not self.blocked
             and self.cooldown_until <= now
+            and self.model_cooldowns.get(model, 0.0) <= now
         )
+
+    def model_ids(self) -> list[str]:
+        if self.channel == "trae" and self.discovered_at > 0:
+            return self.discovered
+        return list(dict.fromkeys([*self.models, *self.discovered]))
 
     def supports(self, model: str) -> bool:
         """这个号能不能接 `model`。
@@ -132,7 +139,7 @@ class Account:
         """
         if model in self.disabled_models:
             return False
-        return model in self.models or model in self.discovered
+        return model in self.model_ids()
 
 
 def new_account(
@@ -166,7 +173,7 @@ def all_models(accounts: list[Account]) -> list[str]:
     """
     seen: list[str] = []
     for account in accounts:
-        for model in list(account.models) + list(account.discovered):
+        for model in account.model_ids():
             if model and model not in seen:
                 seen.append(model)
     return seen
@@ -177,7 +184,7 @@ def models_by_channel(accounts: list[Account]) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = {}
     for account in accounts:
         bucket = grouped.setdefault(account.channel or "未分类", [])
-        for model in list(account.models) + list(account.discovered):
+        for model in account.model_ids():
             if model and model not in bucket:
                 bucket.append(model)
     return grouped
@@ -198,7 +205,7 @@ def set_model_enabled(account: Account, model: str, enabled: bool) -> None:
 def enabled_models(account: Account) -> list[str]:
     """该号当前**启用**的模型（声明 + 发现，去掉禁用的）。"""
     return [
-        m for m in dict.fromkeys(list(account.models) + list(account.discovered))
+        m for m in account.model_ids()
         if m not in account.disabled_models
     ]
 
@@ -269,7 +276,7 @@ def model_is_enabled(accounts: list[Account], channel: str,
     """
     holders = [
         a for a in accounts
-        if a.channel == channel and model_id in (set(a.models) | set(a.discovered))
+        if a.channel == channel and model_id in a.model_ids()
     ]
     if not holders:
         return False
@@ -284,7 +291,7 @@ def model_visible_everywhere(accounts: list[Account], model_id: str) -> bool:
     """
     channels = {
         a.channel for a in accounts
-        if model_id in (set(a.models) | set(a.discovered))
+        if model_id in a.model_ids()
     }
     if not channels:
         return False
@@ -299,7 +306,11 @@ def mark_discovered(account: Account, models: list[str], now: float | None = Non
     🔴 `free` **只在上游明确说免费时才为 True**——其余情况根本不写这个键，
     不能把"没数据"当成"免费"（那会让用户以为随便用）。
     """
-    if models:
+    if account.channel == "trae":
+        account.discovered = [m for m in dict.fromkeys(models) if m]
+        account.discovered_at = time.time() if now is None else now
+        account.model_meta = meta or {}
+    elif models:
         account.discovered = [m for m in dict.fromkeys(models) if m]
         account.discovered_at = time.time() if now is None else now
         if meta:
@@ -322,22 +333,46 @@ def catalog(accounts: list[Account]) -> list[str]:
     """所有账号声明过的模型并集（`/v1/models` 返回它）。"""
     seen: list[str] = []
     for account in accounts:
-        for model in account.models:
+        for model in account.model_ids() if account.channel == "trae" else account.models:
             if model not in seen:
                 seen.append(model)
     return seen
 
 
+def credential_rank(account: Account, now: float | None = None) -> int:
+    """0 = 健康，1 = 凭据已不可用（本地过期 / 续期被拒 / 鉴权失败过）。
+
+    2026-12-18：`candidates()` 原先只看 `(priority, last_used)`，
+    死号的 15 分钟冷却一过就会重新排到有效号前面，聊天又撞出「访问令牌被拒绝」。
+    这里让健康号永远优先；全部不健康时仍保留旧顺序兜底。
+    """
+    stamp = time.time() if now is None else now
+    meta = getattr(account, "credential_meta", None) or {}
+    if meta.get("refresh_rejected") or int(getattr(account, "auth_failures", 0) or 0) > 0:
+        return 1
+    try:
+        from credential_health import parse_expiry
+
+        expiry = parse_expiry(meta.get("expires_at"))
+    except (ImportError, TypeError, ValueError):
+        expiry = 0.0
+    if expiry > 0 and expiry <= stamp:
+        return 1
+    return 0
+
+
 def candidates(accounts: list[Account], model: str, now: float | None = None) -> list[Account]:
-    """能接 `model` 的账号，按「优先级 → 最久未用」排好序。
+    """能接 `model` 的账号，按「凭据健康 → 优先级 → 最久未用」排好序。
 
     - 只算**声明了这个模型**的账号：拿 A 家 key 打 B 家模型只会得到看不懂的 404。
     - 冷却中 / 已停用 / 已 block 的跳过。
+    - 本地过期 / `refresh_rejected` / 有过鉴权失败的号排到所有健康号之后
+      （没有健康号时仍可兜底）。
     - 排序稳定：同优先级里 `last_used` 小的在前（round-robin 的公平版）。
     """
     stamp = time.time() if now is None else now
-    usable = [a for a in accounts if a.supports(model) and a.available(stamp)]
-    usable.sort(key=lambda a: (a.priority, a.last_used, a.id))
+    usable = [a for a in accounts if a.supports(model) and a.available(stamp, model)]
+    usable.sort(key=lambda a: (credential_rank(a, stamp), a.priority, a.last_used, a.id))
     return usable
 
 
@@ -352,7 +387,8 @@ def mark_used(account: Account, now: float | None = None) -> None:
     account.ok_count += 1
 
 
-def mark_failure(account: Account, *, status: int | None, now: float | None = None) -> None:
+def mark_failure(account: Account, *, status: int | None, now: float | None = None,
+                 model: str = "", transient_cooldown: int = COOLDOWN_SERVER) -> None:
     """记录一次失败并决定冷却多久。
 
     🔴 **失败不等于坏**：只把 401/403 当凭据问题逐步升格；限流与 5xx 只是临时冷却。
@@ -369,20 +405,45 @@ def mark_failure(account: Account, *, status: int | None, now: float | None = No
             account.cooldown_reason = f"凭据连续失败 {account.auth_failures} 次，请更换 key"
         return
     if status == 429:
+        if model:
+            deadline = stamp + COOLDOWN_RATE_LIMIT
+            account.model_cooldowns[model] = max(account.model_cooldowns.get(model, 0.0), deadline)
+            return
         account.cooldown_until = stamp + COOLDOWN_RATE_LIMIT
         account.cooldown_reason = "上游限流（429）"
         return
+    if status is not None and 400 <= status < 500:
+        # 请求级拒绝（如 400/11115 prompt too long、参数错）：换号也会得到同样结果，
+        # 冷却账号只会把一次可诊断的请求错误放大成整池 503。2026-12-07 实测：
+        # 3.3 MB 模板清单触发 400 后两个号各冷却 60 s，后续重试全撞
+        # 「账号都在冷却」，真正的上游原因被埋掉。只记失败数，不进冷却。
+        account.cooldown_reason = f"上游拒绝请求（{status}）"
+        return
     # 5xx / 网络错误 / 未知：中等冷却，不算凭据问题。
-    account.cooldown_until = stamp + COOLDOWN_SERVER
-    account.cooldown_reason = f"上游异常（{status if status is not None else 'network'}）"
+    if transient_cooldown >= 0:
+        deadline = stamp + (transient_cooldown or COOLDOWN_SERVER)
+        if deadline > account.cooldown_until:
+            account.cooldown_until = deadline
+            account.cooldown_reason = f"上游异常（{status if status is not None else 'network'}）"
 
 
-def mark_success(account: Account, now: float | None = None) -> None:
+def clear_auth_failure(account: Account) -> None:
+    auth_cooldown = account.auth_failures > 0 or account.cooldown_reason.startswith("凭据无效")
+    account.blocked = False
+    account.auth_failures = 0
+    if auth_cooldown:
+        account.cooldown_until = 0.0
+        account.cooldown_reason = ""
+
+
+def mark_success(account: Account, now: float | None = None, *, model: str = "") -> None:
     """成功后清掉冷却与凭据失败计数（恢复正常容量）。"""
     mark_used(account, now)
     account.cooldown_until = 0.0
     account.cooldown_reason = ""
     account.auth_failures = 0
+    if model:
+        account.model_cooldowns.pop(model, None)
 
 
 def to_dict(accounts: list[Account]) -> list[dict[str, Any]]:
@@ -425,6 +486,10 @@ def from_dict(rows: list[dict[str, Any]]) -> list[Account]:
                 enabled=bool(row.get("enabled", True)),
                 cooldown_until=float(row.get("cooldown_until") or 0.0),
                 cooldown_reason=str(row.get("cooldown_reason") or ""),
+                model_cooldowns={
+                    m: float(until) for m, until in row["model_cooldowns"].items()
+                    if isinstance(until, (int, float)) and 0 < until < float("inf")
+                } if isinstance(row.get("model_cooldowns"), dict) else {},
                 auth_failures=int(row.get("auth_failures") or 0),
                 blocked=bool(row.get("blocked", False)),
                 last_used=float(row.get("last_used") or 0.0),

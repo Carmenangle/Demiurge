@@ -1,7 +1,9 @@
 package dev.demiurge.spike;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLDecoder;
 import java.util.Locale;
 
 /**
@@ -12,6 +14,9 @@ import java.util.Locale;
  * android.net.Uri）以便在 JVM 侧直接回归；任何解析失败一律拒绝（fail-closed）。
  */
 public final class BackendOrigin {
+
+    private static final String TRAE_ORIGIN = "https://www.trae.cn";
+    private static final String TRAE_LOGIN_QUERY = "login_platform=solo&redirect_url=";
 
     private BackendOrigin() {
     }
@@ -35,6 +40,35 @@ public final class BackendOrigin {
         }
         int basePort = effectivePort(base);
         return basePort > 0 && basePort == effectivePort(target);
+    }
+
+    public static boolean isTraePoolAuthorization(String candidate) {
+        URI uri = parseAbsolute(candidate);
+        if (uri == null || !matches(TRAE_ORIGIN, candidate) || uri.getRawFragment() != null) {
+            return false;
+        }
+        if ("/authorization".equals(uri.getRawPath())) {
+            return true;
+        }
+        String query = uri.getRawQuery();
+        if (!"/login".equals(uri.getRawPath()) || query == null || !query.startsWith(TRAE_LOGIN_QUERY)
+                || query.indexOf('&', TRAE_LOGIN_QUERY.length()) >= 0) {
+            return false;
+        }
+        try {
+            String redirect = URLDecoder.decode(query.substring(TRAE_LOGIN_QUERY.length()), "UTF-8");
+            URI target = parseAbsolute(redirect);
+            return target != null && matches(TRAE_ORIGIN, redirect)
+                    && "/authorization".equals(target.getRawPath()) && target.getRawFragment() == null;
+        } catch (IllegalArgumentException | UnsupportedEncodingException exc) {
+            return false;
+        }
+    }
+
+    public static boolean isQoderPoolAuthorization(String candidate) {
+        URI uri = parseAbsolute(candidate);
+        return uri != null && matches("https://qoder.com", candidate)
+                && "/device/selectAccounts".equals(uri.getRawPath()) && uri.getRawFragment() == null;
     }
 
     private static URI parseAbsolute(String raw) {

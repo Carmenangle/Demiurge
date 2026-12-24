@@ -120,6 +120,19 @@ def test_trae用脱敏手机号当显示名():
     assert conv["credential_meta"]["uid"] == "1079091963108554"
 
 
+def test_trae_credential_import_preserves_authorized_device_fields(monkeypatch):
+    ref = "TRAE_ACCOUNT_TEST"
+    payload = {"access_token": "TEST-AT", "uid": "test-uid",
+               "machine_id": "original-machine", "device_id": "original-device"}
+    monkeypatch.setattr(cs, "read_refs", lambda: {ref: payload})
+    for converted in (cs.to_pool_credential(ref, payload), cs.load_credential(ref)):
+        meta = converted["credential_meta"]
+        assert meta["machine_id"] == payload["machine_id"]
+        assert meta["device_id"] == payload["device_id"]
+    without_device = {key: value for key, value in payload.items() if key != "device_id"}
+    assert "device_id" not in cs.to_pool_credential(ref, without_device)["credential_meta"]
+
+
 def test_codearts映射成aksk():
     conv = cs.to_pool_credential(
         "CODEARTS_ACCOUNT_X",
@@ -271,3 +284,23 @@ def test_凭据库为空时不做孤儿判断(tmp_path, monkeypatch):
     monkeypatch.setattr(serve, "_remote_refs", lambda: frozenset())
     data = serve.panel_data(serve.STORE.snapshot())
     assert data["channel_groups"][0]["items"][0]["orphaned"] is False
+
+
+# ── DSH_HOME 发现（2026-12-16） ──────────────────────────────────────────────
+
+def test_dsh_home自动发现EAC真实环境(tmp_path, monkeypatch):
+    """插件进程没有 DSH_HOME 时，要能找到 EAC 的 `dpx/dsh-environments/*/dsh-home`；
+    此前默认 `~/.dsh` 没有 `.credentials.yaml`，同步永远读空。"""
+    monkeypatch.delenv("DSH_HOME", raising=False)
+    local = tmp_path / "LocalAppData"
+    home = local / "Deepseek Harness EAC" / "dpx" / "dsh-environments" / "eac-beta" / "dsh-home"
+    home.mkdir(parents=True)
+    (home / ".credentials.yaml").write_text("version: 1\nrefs: {}\n", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(cs.Path, "home", classmethod(lambda cls: tmp_path / "nohome"))
+    assert cs.dsh_home() == home
+
+
+def test_dsh_home环境变量优先(tmp_path, monkeypatch):
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "custom-home"))
+    assert cs.dsh_home() == tmp_path / "custom-home"

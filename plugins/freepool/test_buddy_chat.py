@@ -90,6 +90,16 @@ def test_账号级错误码集合():
     assert "11128" in bs._BUDDY_ACCOUNT_LEVEL_CODES  # 渠道校验失败
 
 
+def test_上下文超限是请求级错误不触发冷却换号():
+    """11115（prompt is too long）换号也没用：只能由调用方缩小请求。"""
+    raw = '{"code":11115,"msg":"prompt is too long: 100001 tokens > 100000 maximum"}'
+    assert bs._error_code(raw) == "11115"
+    assert "11115" not in bs._BUDDY_ACCOUNT_LEVEL_CODES
+    text = bs._explain(400, raw, "WorkBuddy")
+    assert "11115" in text
+    assert "上下文" in text
+
+
 def test_错误解释是可读中文():
     text = bs._explain(429, '{"code":14018,"msg":"Credits exhausted"}', "WorkBuddy")
     assert "积分" in text
@@ -206,7 +216,14 @@ def test_请求头带齐必填项():
     assert headers["X-Domain"] == "www.codebuddy.cn"
     assert headers["X-Product-Code"] == "codebuddy"
     assert headers["X-IDE-Version"] == "5.5.2"
-    assert headers["User-Agent"] == bs.UA_CN
+    # 🔴 2026-12-05 修正：UA 必须是**官方 CLI** 的拼法。
+    #
+    # 早先这里断言 `UA_CN`（`WorkBuddy/5.5.2 ...`），而实测该拼法会被上游
+    # 判成"非官方客户端" ⇒ `11128 request illegal`。
+    # 真实可用的是 `CLI/2.63.2 CodeBuddy/2.63.2`（xdpool 在同一上游验证过）。
+    # 换句话说：**这条测试原先锁住的是错误行为**，改成锁正确行为。
+    assert headers["User-Agent"] == bs.CLI_UA
+    assert "CodeBuddy" in headers["User-Agent"]
 
 
 def test_凭据里的domain优先于产品默认():

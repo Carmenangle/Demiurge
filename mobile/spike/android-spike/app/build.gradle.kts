@@ -40,8 +40,8 @@ android {
         applicationId = "dev.demiurge.spike"
         minSdk = 24
         targetSdk = 34
-        versionCode = 33
-        versionName = "0.30.18-beta"
+        versionCode = 39
+        versionName = "0.30.24-beta"
 
         // 壳层据此判「离线前端要不要重解压」；由上面的 zip 实算，禁止手写
         buildConfigField("String", "FRONTEND_SHA", "\"$frontendSha\"")
@@ -88,6 +88,11 @@ chaquopy {
     defaultConfig {
         version = "3.13"
         buildPython("D:/tool/develop/Python/pythoncore-3.13-64/python.exe")
+        // 随包出厂的插件包必须**解压成真实目录**（2026-12-06）：
+        // Chaquopy 默认把 `src/main/python` 编成 `app.imy`（zip + pyc），运行期 `Path.rglob`
+        // 看不到 `.py`、也没法把代码播种进 `DATA_DIR/plugins`。解压后
+        // `import _bundled_plugins` 的 `__file__` 就是一个真路径，播种逻辑才成立。
+        extractPackages("_bundled_plugins")
         pip {
             // 全部依赖已冻结进 android-lock.txt 并离线落盘到 wheelhouse，禁止再走网络解析
             options("--no-index")
@@ -108,9 +113,30 @@ val syncBackendPython by tasks.registering(Sync::class) {
     into(layout.projectDirectory.dir("src/main/python/app"))
 }
 
-tasks.named("preBuild") { dependsOn(syncBackendPython) }
+// 随包出厂的插件（2026-12-06）：Android 上没有可执行的 python CLI，账号池这类
+// "自带网关进程"的插件在手机上只能跑在核心进程里（见 backend/app/plugin_gateway_host.py）。
+// 代码同样从唯一真源 `plugins/<id>` 同步；🔴 `data/` 一律不带——那是用户号池凭据。
+val syncBundledPlugins by tasks.registering(Sync::class) {
+    from(rootProject.file("../../../plugins/freepool")) {
+        into("freepool")
+        exclude("data/**", "test_*.py", "**/__pycache__/**", "**/*.pyc",
+                ".pytest_cache/**", ".ruff_cache/**", "**/.pytest_cache/**")
+    }
+    into(layout.projectDirectory.dir("src/main/python/_bundled_plugins"))
+    doLast {
+        val root = layout.projectDirectory.dir("src/main/python/_bundled_plugins").asFile
+        val init = File(root, "__init__.py")
+        if (!init.exists()) {
+            root.mkdirs()
+            init.writeText("")
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(syncBackendPython, syncBundledPlugins) }
 // Chaquopy 直接把 src/main/python 当输入，必须显式声明生产者，否则 Gradle 视为隐式依赖
-tasks.matching { it.name.endsWith("PythonSources") }.configureEach { dependsOn(syncBackendPython) }
+tasks.matching { it.name.endsWith("PythonSources") }
+    .configureEach { dependsOn(syncBackendPython, syncBundledPlugins) }
 
 // ---------------------------------------------------------------------------
 // APK 隐私白名单闸（M4）：安装包绝不带用户数据。

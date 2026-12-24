@@ -40,9 +40,9 @@ def _actions(channel: str, can_claim: bool) -> list[str]:
 
 
 def test_刷新凭证在一键领取左侧():
-    """🔴 用户要求的位置：刷新凭证在左。"""
+    """🔴 用户要求的位置：刷新凭证在左；代理下拉紧随其后（2026-12-06）。"""
     actions = _actions("qoder", True)
-    assert actions == ["channel.refresh", "channel.claim"]
+    assert actions == ["channel.refresh", "channel.claim", "gateway.set_proxy"]
 
 
 def test_trae现在两个按钮都有():
@@ -53,23 +53,24 @@ def test_trae现在两个按钮都有():
     而不是对话域 `mchost.guru`。
     """
     actions = _actions("trae", True)
-    assert actions == ["channel.refresh", "channel.claim"]
+    assert actions == ["channel.refresh", "channel.claim", "gateway.set_proxy"]
 
 
 def test_codearts两个按钮都有():
     """用户报障点：CodeArts 的「一键领取」现在真的有了。"""
     actions = _actions("codearts", True)
-    assert actions == ["channel.refresh", "channel.claim"]
+    assert actions == ["channel.refresh", "channel.claim", "gateway.set_proxy"]
 
 
-def test_不能领取时只给刷新():
+def test_不能领取时只给刷新加代理():
+    """不能领取时仍要有代理下拉——用户要它在「刷新凭证」旁边。"""
     actions = _actions("qoder", False)
-    assert actions == ["channel.refresh"]
+    assert actions == ["channel.refresh", "gateway.set_proxy"]
 
 
-def test_两个都不支持给空():
-    """ZCode：不渲染按钮组，靠 hint 说明原因。"""
-    assert _actions("zcode", False) == []
+def test_两个都不支持仍给代理下拉():
+    """ZCode 没有领取/续期，但代理下拉照样要有（就近入口）。"""
+    assert _actions("zcode", False) == ["gateway.set_proxy"]
 
 
 def test_按钮带文案和提示():

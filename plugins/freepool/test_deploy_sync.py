@@ -62,7 +62,8 @@ def _code_files(root: Path) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("name", ["serve.py", "quota.py", "checkin.py",
-                                  "credential_health.py", "pool.py"])
+                                  "credential_health.py", "pool.py",
+                                  "gateway.py", "buddy_sender.py", "adapters/__init__.py", "plugin.json"])
 def test_关键模块源码与部署副本一致(name: str) -> None:
     """🔴 用户界面加载的是部署副本，不是源码目录。
 

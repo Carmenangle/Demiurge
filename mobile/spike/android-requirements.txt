@@ -19,7 +19,7 @@ langgraph==1.2.10
 langgraph-checkpoint-sqlite==3.1.0+android1
 langchain-mcp-adapters==0.3.1
 aiosqlite==0.22.1
-tiktoken==0.13.0
+tiktoken==0.13.0+android1
 rank-bm25==0.2.2
 pixivpy3==3.7.5
 orjson==3.11.9

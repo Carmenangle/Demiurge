@@ -646,11 +646,14 @@ def _claim_buddy(account: Any) -> dict[str, Any]:
                 "credit": credit,
                 "message": f"已领取 {credit}" if credit is not None else "领取成功"}
     # 已领过 / 无资格都是"正常状态"，不该显示成错误。
+    # 判据走 `checkin_rules`：带失败词的报文不算已签到（见该模块文档）。
+    import checkin_rules
+
     text = f"{code} {message}"
-    if any(marker in message for marker in ("已签", "已经", "已领", "重复")):
+    if checkin_rules.is_already_checkin_message(message):
         return {"ok": True, "supported": True, "kind": "already",
                 "message": message or "今天已领过"}
-    if "资格" in message or "结束" in message:
+    if any(marker in message for marker in ("资格", "结束", "活动未开启", "活动已过期")):
         return {"ok": True, "supported": True, "kind": "inactive",
                 "message": message or "当前无领取资格"}
     return {"ok": False, "supported": True, "kind": "failed", "message": text}

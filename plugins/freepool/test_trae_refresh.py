@@ -14,7 +14,7 @@
 2. **字段口径**：`TokenExpireAt` 是毫秒；`RefreshToken` 没回传时沿用旧的；
 3. **验证头**：GetUserInfo 用 `X-Cloudide-Token`，**不是** `Authorization`
    （带错会回 401，看起来像"令牌无效"，实际只是协议用错字段）；
-4. **失败分类**：401/403 是终态（要重登），空 Token 是失败，不能谎报成功。
+4. **失败分类**：401 表示续期令牌被拒，403 保留访问受拒，空 Token 是失败。
 
 不发真实网络：HTTP 用替身。
 """
@@ -168,9 +168,9 @@ def test_401是终态要重登(monkeypatch):
     assert "重新登录" in outcome["message"]
 
 
-def test_403也是终态(monkeypatch):
+def test_403不判定续期令牌已经失效(monkeypatch):
     _patch_session(monkeypatch, [_Resp(403, {"x": 1})])
-    assert trae_sender.refresh_trae(_account(refresh_token="RT"))["kind"] == "expired"
+    assert trae_sender.refresh_trae(_account(refresh_token="RT"))["kind"] == "failed"
 
 
 def test_500是失败但可重试(monkeypatch):

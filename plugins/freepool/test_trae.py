@@ -122,7 +122,7 @@ def test_换token用对的端点和请求体(monkeypatch):
 
     monkeypatch.setattr("requests.Session.post", fake_post)
 
-    got = trae.exchange_token("RT1", "u1")
+    got = trae.exchange_token("RT1")
 
     assert got["access_token"] == "AT"
     assert got["refresh_token"] == "RT2"
@@ -130,19 +130,20 @@ def test_换token用对的端点和请求体(monkeypatch):
     body = calls[0]["body"]
     assert body["ClientID"] == trae.CLIENT_ID
     assert body["RefreshToken"] == "RT1"
+    assert body["UserID"] == ""
     # `-` 是那个接口的约定，不是笔误
     assert body["ClientSecret"] == "-"
     assert calls[0]["headers"]["User-Agent"] == trae.USER_AGENT
 
 
-def test_换token失败带上游原话(monkeypatch):
+def test_换token失败保留状态且隐藏响应内容(monkeypatch):
     monkeypatch.setattr("requests.Session.post",
                         lambda self, url, headers=None, json=None, timeout=None:
                         _Resp(None, status=401, text="invalid refresh token"))
     with pytest.raises(trae.LoginError) as info:
         trae.exchange_token("bad")
     assert "401" in str(info.value)
-    assert "invalid refresh token" in str(info.value)
+    assert "invalid refresh token" not in str(info.value)
 
 
 def test_响应缺Token时判失败(monkeypatch):

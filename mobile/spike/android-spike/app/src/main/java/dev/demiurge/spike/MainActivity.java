@@ -5,6 +5,7 @@ import android.app.DownloadManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -17,6 +18,7 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.URLUtil;
@@ -91,7 +93,27 @@ public class MainActivity extends Activity {
     private final Runnable pauseRunnable = this::maybePauseBackend;
     // M5 文件桥：<input type=file> 走系统选件器；导出下载走 DownloadManager
     private static final int FILE_CHOOSER_REQUEST = 7001;
+    private static final int CAMERA_REQUEST = 7002;
     private ValueCallback<Uri[]> filePathCallback;
+    private PermissionRequest cameraRequest;
+
+    private boolean isPairingCameraRequest(PermissionRequest request) {
+        String[] resources = request.getResources();
+        return !isFinishing() && BackendOrigin.matches(baseUrl, request.getOrigin().toString())
+                && resources.length == 1 && PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resources[0]);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != CAMERA_REQUEST || cameraRequest == null) return;
+        PermissionRequest request = cameraRequest;
+        cameraRequest = null;
+        if (isPairingCameraRequest(request) && results.length == 1
+                && results[0] == PackageManager.PERMISSION_GRANTED) {
+            request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+        } else request.deny();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -186,6 +208,25 @@ public class MainActivity extends Activity {
         // M5：<input type=file> 的系统选件桥（导入作品包上传）
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                runOnUiThread(() -> {
+                    if (!appVisible || !isPairingCameraRequest(request) || cameraRequest != null) {
+                        request.deny();
+                    } else if (checkSelfPermission(android.Manifest.permission.CAMERA)
+                            == PackageManager.PERMISSION_GRANTED) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                    } else {
+                        cameraRequest = request;
+                        requestPermissions(new String[]{android.Manifest.permission.CAMERA}, CAMERA_REQUEST);
+                    }
+                });
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                runOnUiThread(() -> { if (cameraRequest == request) cameraRequest = null; });
+            }
+            @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
                 if (filePathCallback != null) {
@@ -211,6 +252,10 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
                 boolean allowed = BackendOrigin.matches(baseUrl, request.getUrl().toString());
+                if (allowed && request.isForMainFrame() && "/open-pool-login".equals(url.getPath())) {
+                    if (request.hasGesture()) openPoolLogin(url.getQueryParameter("url"));
+                    return true;
+                }
                 if (!allowed) {
                     Log.w(TAG, "blocked navigation: " + url.getScheme() + "://"
                             + url.getHost() + ":" + url.getPort());
@@ -264,6 +309,26 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void openPoolLogin(String raw) {
+        if (raw == null || raw.length() > 4096) return;
+        Uri candidate = Uri.parse(raw);
+        String host = candidate.getHost();
+        if (!"https".equals(candidate.getScheme()) || candidate.getUserInfo() != null
+                || (candidate.getPort() != -1 && candidate.getPort() != 443)
+                || !("copilot.tencent.com".equals(host) || "www.workbuddy.ai".equals(host)
+                     || "account.minimax.cn".equals(host) || "qoder.cn".equals(host)
+                     || BackendOrigin.isTraePoolAuthorization(raw)
+                     || BackendOrigin.isQoderPoolAuthorization(raw))) {
+            Toast.makeText(this, "此登录地址暂不支持直接打开，可复制到浏览器", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, candidate).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (android.content.ActivityNotFoundException ex) {
+            Toast.makeText(this, "没有可用的浏览器，请复制授权地址", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private String bootstrapUrl() {

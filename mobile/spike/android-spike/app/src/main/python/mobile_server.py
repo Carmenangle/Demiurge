@@ -134,6 +134,10 @@ def pause_if_idle() -> dict:
     running = running_generation_count()
     if running > 0:
         return {"paused": False, "running": running}
+    from app.plugin_gateway_host import has_pending_inproc_login
+
+    if has_pending_inproc_login():
+        return {"paused": False, "reason": "plugin-login"}
     _server.should_exit = True
     _info["phase"] = "paused"
     return {"paused": True, "running": 0}
@@ -376,10 +380,31 @@ def _selftest() -> dict:
 
         return {"version": grpc.__version__}
 
+    def chat_model_roundtrip() -> dict:
+        import httpx
+
+        from app.services.llm import build_model
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/v1/chat/completions":
+                return httpx.Response(404)
+            return httpx.Response(200, json={
+                "id": "selftest", "object": "chat.completion", "created": 1, "model": "selftest",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "mobile chat ok"}}],
+            })
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            model = build_model("http://127.0.0.1", "selftest", "selftest", http_client=client)
+            if model.invoke("selftest").content != "mobile chat ok":
+                raise RuntimeError("ChatOpenAI self-test did not return the expected model response")
+        return {"provider": type(model).__name__}
+
     step("chromadb_rust_bindings", rust_bindings)
     step("chroma_roundtrip", chroma_roundtrip)
     step("langchain_chroma", langchain_chroma_import)
     step("tiktoken", tiktoken_import)
+    step("chat_model", chat_model_roundtrip)
     step("grpc", grpc_import)
     result["total_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return result
