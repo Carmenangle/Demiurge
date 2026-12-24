@@ -41,8 +41,11 @@ async function mount(opts: { active?: boolean; lanIp?: string } = {}) {
       id: "c1", displayName: "手机上的服务", apiKey: "", modelName: "m",
       baseUrl: "http://127.0.0.1:11434/v1", source: "api", proxyMode: "off",
     }, {
-      id: "c2", apiKey: "", modelName: "other",
-      baseUrl: "http://127.0.0.1:11434/v1", source: "api", proxyMode: "off",
+      id: "c2", apiKey: "", modelName: "second",
+      baseUrl: "http://127.0.0.1:11434/v1", source: "api",
+    }, {
+      id: "c3", apiKey: "", modelName: "remote",
+      baseUrl: "https://example.test/v1?note=127.0.0.1", source: "api",
     }],
   }));
   function Harness() {
@@ -81,25 +84,46 @@ describe("ModelsPanel · 联机手机", () => {
     await mount();
 
     expect(text()).toContain("联机中：这里的模型设置只存手机");
-    const fix = button("换成 192.168.1.7");
+    const providerUrl = Array.from(container!.querySelectorAll<HTMLInputElement>('[aria-label="服务商 API URL"]'))
+      .find((input) => input.value.startsWith("http://127.0.0.1"));
+    const fix = Array.from(providerUrl?.closest("label")?.parentElement?.parentElement?.querySelectorAll("button") ?? [])
+      .find((candidate) => /用这个地址|换成 192/.test(candidate.textContent ?? ""));
     expect(fix).toBeTruthy();
     expect(text()).toContain("http://192.168.1.7:11434/v1");
 
     act(() => { fix!.click(); });
-    expect(current!.chatModels.map((model) => model.baseUrl)).toEqual([
-      "http://192.168.1.7:11434/v1", "http://192.168.1.7:11434/v1",
+    expect(current!.chatModels.map((m) => m.baseUrl)).toEqual([
+      "http://192.168.1.7:11434/v1",
+      "http://192.168.1.7:11434/v1",
+      "https://example.test/v1?note=127.0.0.1",
     ]);
+    expect(button("换成 192.168.1.7")).toBeUndefined();
   });
 
   it("没联机时不显示提示与替换按钮", async () => {
     await mount({ active: false });
     expect(text()).not.toContain("联机中：这里的模型设置只存手机");
-    expect(button("换成 192.168.1.7")).toBeUndefined();
+    expect(button("用这个地址")).toBeUndefined();
+  });
+
+  it("编辑一家地址时保留输入焦点，并同步该家所有模型", async () => {
+    await mount();
+    const input = Array.from(container!.querySelectorAll<HTMLInputElement>('[aria-label="服务商 API URL"]'))
+      .find((element) => element.value.startsWith("http://127.0.0.1"))!;
+    input.focus();
+    const next = "http://localhost:11434/v2";
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, next);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(current!.chatModels.slice(0, 2).map((m) => m.baseUrl)).toEqual([next, next]);
+    expect(document.activeElement).toBe(input);
+    expect(text()).toContain("http://192.168.1.7:11434/v2");
   });
 
   it("取不到手机局域网地址时只警示、不提供替换", async () => {
     await mount({ lanIp: "" });
     expect(text()).toContain("联机中：这里的模型设置只存手机");
-    expect(container?.textContent).not.toContain("换成 ");
+    expect(button("用这个地址")).toBeUndefined();
   });
 });

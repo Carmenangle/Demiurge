@@ -24,8 +24,7 @@ import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 
 import { KIND_LABELS, type ModelKind } from "../../lib/modelKind";
 import { kindTag, type ProviderGroup, type ProviderGroupModel } from "../../lib/providerGroups";
-import { replaceLoopbackHost } from "../../lib/loopbackUrl";
-import { ChatModelCatalog } from "./ChatModelCatalog";
+import { LoopbackFix } from "./ModelLoopbackFix";
 
 /** 模型存放位置的中文名（不是类别 —— 类别看 `KindBadge`）。
  *
@@ -101,7 +100,6 @@ export function ProviderCard({
   const [open, setOpen] = useState(true);
   //: 当前展开编辑的模型 id（同时只展开一个，避免卡片变得很长）。
   const [editingId, setEditingId] = useState<string | null>(null);
-  const lanUrl = lanIp ? replaceLoopbackHost(group.baseUrl, lanIp) : group.baseUrl;
 
   return (
     <div style={{
@@ -155,7 +153,7 @@ export function ProviderCard({
         <div style={{ padding: "12px 14px" }}>
           {/* 🔴 URL / Key 在**卡级**只出现一次 —— 这是"一家一家"的核心。
               改这里会同步到名下所有模型（`providerPatch`）。 */}
-          <div style={{ display: "grid", gap: 8, gridTemplateColumns: "1fr 1fr" }}>
+          <div className="provider-credentials">
             <label style={{ display: "grid", gap: 3, fontSize: 12 }}>
               <span style={{ color: "var(--text-muted)" }}>API URL</span>
               <input
@@ -177,17 +175,7 @@ export function ProviderCard({
             </label>
           </div>
 
-          {lanIp && lanUrl !== group.baseUrl && (
-            <p className="field-hint" style={{ marginTop: 6 }}>
-              用手机本机服务时可换成 {lanUrl}。
-              <button
-                type="button"
-                className="btn"
-                style={{ marginLeft: 6 }}
-                onClick={() => onPatchProvider({ baseUrl: lanUrl })}
-              >换成 {lanIp}</button>
-            </p>
-          )}
+          <LoopbackFix baseUrl={group.baseUrl} lanIp={lanIp ?? ""} onPick={(baseUrl) => onPatchProvider({ baseUrl })} />
 
           {/* 合并提示（2026-12-01）：用户把这个地址改成与另一家等价时出现。
               🔴 只在「地址等价**且 Key 相同**」时提示 —— Key 不同绝不提，
@@ -251,19 +239,30 @@ export function ProviderCard({
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   {/* 类别徽章放最左：用户要求"在对应模型的旁边标好"。 */}
                   <KindBadge kind={model.kind} />
-                  <span style={{ flex: 1, fontSize: 13 }}>
+                  <button
+                    type="button"
+                    className={`model-source-chip ${model.source || "api"}`}
+                    onClick={() => {
+                      onPatchModel(model, { modelName: model.modelName });
+                      setEditingId(model.id);
+                      onEditModel(model);
+                    }}
+                    title="切换到这个模型"
+                    style={{ flex: 1, textAlign: "left", fontSize: 13, color: "inherit", background: "transparent", border: "none", padding: 0, cursor: "pointer" }}
+                  >
                     {model.displayName || model.modelName || "未命名模型"}
                     {model.displayName && model.modelName && (
                       <span style={{ color: "var(--text-muted)", fontSize: 11, marginLeft: 6 }}>
                         {model.modelName}
                       </span>
                     )}
-                  </span>
+                  </button>
                   {SLOT_LABELS[model.slot] ? (
                     <span style={{ fontSize: 10, color: "var(--text-muted)" }}>
                       {SLOT_LABELS[model.slot]}
                     </span>
                   ) : null}
+                  {model.source === "api" && <span className="field-hint">Provider Profile</span>}
                   <button
                     type="button"
                     // 展开/收起这个模型的编辑区（就地编辑，不跳到别处 ——
@@ -284,6 +283,7 @@ export function ProviderCard({
                     type="button"
                     onClick={() => onRemoveModel(model)}
                     title="删除这个模型"
+                    aria-label={`从目录移除 ${model.modelName}`}
                     style={{
                       background: "transparent", border: "none", color: "#c98080",
                       cursor: "pointer", padding: 2, display: "flex", alignItems: "center",
@@ -296,6 +296,7 @@ export function ProviderCard({
                     就再也没有入口了（那是真实的能力丢失，不是版面问题）。 */}
                 {editingId === model.id && (
                   <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                    {model.source === "api" && <span className="field-hint">Provider Profile</span>}
                     <label style={{ display: "grid", gap: 3, fontSize: 12 }}>
                       <span style={{ color: "var(--text-muted)" }}>模型名（发给上游的那个 id）</span>
                       <input
@@ -303,24 +304,10 @@ export function ProviderCard({
                         onChange={(event) => onPatchModel(model, {
                           modelName: event.target.value,
                         })}
-                        placeholder="例如 gpt-image-2"
+                        placeholder="gpt-4o"
                         aria-label="模型名"
                       />
                     </label>
-                    {model.slot === "chat" && (
-                      <label>
-                        Provider Profile
-                        <select value={model.providerProfile || "openai_compatible"}
-                          onChange={(event) => onPatchModel(model, { providerProfile: event.target.value })}>
-                          <option value="openai_compatible">OpenAI 兼容</option>
-                          <option value="claude_compatible">Claude 兼容</option>
-                        </select>
-                      </label>
-                    )}
-                    {model.slot === "chat" && (
-                      <ChatModelCatalog models={model.models} modelName={model.modelName}
-                        onChange={(patch) => onPatchModel(model, patch)} />
-                    )}
                     <label style={{ display: "grid", gap: 3, fontSize: 12 }}>
                       <span style={{ color: "var(--text-muted)" }}>显示名（留空则用模型名）</span>
                       <input

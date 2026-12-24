@@ -11,7 +11,7 @@ import {
   selectEmbedPreset, selectVlmPreset, vlmPresetName, withEmbedPatch, withVlmPatch,
   type AudioModel, type ChatModel, type ChatModelSource, type ImageModel, type VideoModel, type EmbedModel, type VlmModel,
 } from "../../stores/settings";
-import { ChatModelCatalog } from "./ChatModelCatalog";
+import { groupCatalogEntries } from "../../lib/pluginChannelGroups";
 import { discoverProviderModels } from "../../api/aiProviders";
 import { filterModelNames } from "../../lib/modelSearch";
 import { probeModel, type ModelProbeKind, type ModelProbeResult } from "../../api/modelProbe";
@@ -20,18 +20,19 @@ import { ProbeResultView } from "../../components/ModelProbeResultView";
 import { OllamaModelPicker } from "../../components/OllamaModelPicker";
 import { LocalGgufImport } from "../../components/LocalGgufImport";
 import {
-  applyChatLocalImport, applyVlmLocalImport, newChatModel, switchEmbedSource, switchVlmSource,
+  applyChatLocalImport, applyVlmLocalImport, newChatModel, switchEmbedSource, switchVlmSource, videoDirectorCards,
 } from "../../lib/modelSources";
-import { MOBILE_PROFILE, remoteActiveOnce } from "../../lib/mobileProfile";
+import { useT } from "../../lib/i18n";
+import { MOBILE_PROFILE, remoteActiveOnce, showLocalDesktopSettings } from "../../lib/mobileProfile";
 // 服务商视图（2026-12-01「一家一家」）：派生分组 + 卡组件。
 import {
-  findMergeCandidates, groupByProvider, mergeProviders, providerPatch,
+  applyProviderPatch, findMergeCandidates, groupByProvider, mergeProviders,
   type ProviderGroup, type ProviderGroupModel, type ProviderModelRef,
 } from "../../lib/providerGroups";
 import type { ModelKind } from "../../lib/modelKind";
 import { ProviderCard } from "./ProviderCard";
 import { loadMobileLocalModels } from "../../api/mobileRemote";
-import { isLoopbackUrl, replaceLoopbackHost } from "../../lib/loopbackUrl";
+import { LoopbackFix } from "./ModelLoopbackFix";
 
 // 三档来源（2026-10-30）：云端 API / 本机 Ollama / 本地模型文件。三者的字段与默认值互不混用。
 type RemoteSource = "api" | "ollama";
@@ -65,24 +66,6 @@ type CardModel = {
   ollamaName?: string;
   supportsCustomSize?: boolean;
 };
-
-// 联机手机的回环地址警示：执行请求的是电脑，127.0.0.1 在电脑上指电脑自己。
-// 模型服务若跑在手机上，一键换成手机局域网地址（lanIp 取不到就只提示、不提供按钮）。
-function LoopbackFix({ baseUrl, lanIp, onPick }: {
-  baseUrl: string; lanIp: string; onPick: (url: string) => void;
-}) {
-  if (!lanIp || !isLoopbackUrl(baseUrl)) return null;
-  const fixed = replaceLoopbackHost(baseUrl, lanIp);
-  return (
-    <p className="field-hint" style={{ color: "#b26a00" }}>
-      回环地址由执行端（电脑）解释；模型服务跑在手机上时请改用
-      <code style={{ margin: "0 4px" }}>{fixed}</code>
-      <button className="btn" type="button" style={{ padding: "0 6px" }} onClick={() => onPick(fixed)}>
-        用这个地址
-      </button>
-    </p>
-  );
-}
 
 // 一张「模型卡」：来源不同，展示的必填项不同；API 卡保持原有全部字段（折叠在高级配置里）。
 function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupported, onCustomSizeSupport, globalProxyUrl, globalProxyEnabled, lanIp = "" }: {
@@ -185,6 +168,13 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
     const entries = [...(model.models || []), entry];
     onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: modelId }));
   };
+  const removeCatalogEntry = (modelId: string) => {
+    const entries = (model.models || []).filter((entry) => entry.id !== modelId);
+    // 删掉的是当前模型 ⇒ 落到目录里剩下的第一个（可能为空，此时 modelName 也清空）。
+    const nextName = modelId === model.modelName ? (entries[0]?.id || "") : model.modelName;
+    onChange(normalizeChatModelCatalog({ ...model, models: entries, modelName: nextName }));
+  };
+
   const test = async () => {
     setProbe({ testing: true });
     try {
@@ -296,8 +286,50 @@ function ModelCard({ model, kind, source, onChange, onRemove, customSizeSupporte
               {/* 渠道卡（2026-11-29 用户定案 A）：一个 key+url 下可挂多个模型。选中即「加入目录并切为当前」，
                   不覆盖上一个——XD Pool 这类池子同渠道十几个模型，覆盖会逼用户一遍遍重拉。
                   带 channel 的条目按渠道分组显示（M3 第二段）：同模型不同渠道时分组才明确。 */}
-              <ChatModelCatalog models={model.models} modelName={model.modelName}
-                onChange={(patch) => onChange(normalizeChatModelCatalog({ ...model, ...patch }))} />
+              {(model.models?.length ?? 0) > 0 && (
+                <div className="model-catalog" style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                  {groupCatalogEntries(model.models || []).map((segment) => (
+                    <div key={segment.key} style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      {segment.key && (
+                        <span className="field-hint" style={{ opacity: 0.75, minWidth: 96 }}>{segment.key}：</span>
+                      )}
+                      {segment.entries.map((entry) => {
+                        const active = entry.id === model.modelName;
+                        return (
+                          <span
+                            key={entry.id}
+                            style={{
+                              display: "inline-flex", alignItems: "center", gap: 2,
+                              border: "1px solid var(--line, #3a3a44)", borderRadius: 6,
+                              padding: "1px 4px", opacity: active ? 1 : 0.72,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "0 4px", border: "none", background: "transparent", fontWeight: active ? 700 : 400 }}
+                              onClick={() => onChange({ modelName: entry.id })}
+                              title={active ? "当前使用" : `切换到这个模型${entry.channel ? `（${entry.channel}）` : ""}`}
+                            >
+                              {entry.label || entry.id}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "0 2px", border: "none", background: "transparent" }}
+                              onClick={() => removeCatalogEntry(entry.id)}
+                              title="从目录移除"
+                              aria-label={`从目录移除 ${entry.id}`}
+                            >
+                              <X size={12} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
               {err && <p className="field-hint" style={{ color: "#d23b3b" }}>{err}</p>}
               {models.length > 0 && (
                 <div className="model-list-picker">
@@ -574,6 +606,46 @@ function PresetBar({ label, options, activeId, onSelect, onAdd, onRemove }: {
   );
 }
 
+function VideoDirectorSettings({ draft, setDraft }: PanelProps) {
+  const { t } = useT();
+  const cards = videoDirectorCards(draft.chatModels);
+  const modelId = draft.videoDirectorModel ?? "";
+  return (
+    <div className="settings-section">
+      <h3>{t("视频导演")}</h3>
+      <label className="field">
+        {t("视频导演模型")}
+        <select value={modelId} aria-label={t("视频导演模型")} aria-describedby="video-director-model-hint"
+          onChange={(event) => {
+            const id = event.target.value;
+            setDraft((current) => ({ ...current, videoDirectorModel: id }));
+          }}>
+          <option value="">{t("关闭（默认）")}</option>
+          {modelId && !cards.some((card) => card.id === modelId) && (
+            <option value={modelId} disabled>{t("所选对话模型卡不可用")}</option>
+          )}
+          {cards.map((card) => <option key={card.id} value={card.id}>{modelDisplayName(card) || card.id}</option>)}
+        </select>
+      </label>
+      <p className="field-hint" id="video-director-model-hint">
+        {t("全局分镜默认关闭。启用后，导演模型每段正文调用一次，沿用所选对话模型卡的配置。")}
+      </p>
+      <label className="field">
+        {t("视频导演执行格式")}
+        <select value={draft.videoDirectorProfile ?? ""} aria-label={t("视频导演执行格式")}
+          aria-describedby="video-director-profile-hint" onChange={(event) => {
+            const profile = event.target.value === "kling_4_5" ? "kling_4_5" : "";
+            setDraft((current) => ({ ...current, videoDirectorProfile: profile }));
+          }}>
+          <option value="">{t("默认格式")}</option>
+          <option value="kling_4_5">{t("可灵 4.5")}</option>
+        </select>
+      </label>
+      <p className="field-hint" id="video-director-profile-hint">{t("可灵 4.5 格式适用于单首帧视频。")}</p>
+    </div>
+  );
+}
+
 export function ModelsPanel({ draft, setDraft }: PanelProps) {
   const [embedProbe, setEmbedProbe] = useState<{ testing?: boolean; result?: ModelProbeResult }>({});
   const [rerankerProbe, setRerankerProbe] = useState<{ testing?: boolean; result?: ModelProbeResult }>({});
@@ -638,25 +710,12 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
   const patchProvider = (group: ProviderGroup, patch: {
     baseUrl?: string; apiKey?: string; customName?: string;
   }) => {
-    const patches = providerPatch(group, patch);
-    if (!patches.length) return;
-    setDraft((d) => {
-      const next = { ...d };
-      for (const item of patches) {
-        const apply = (list: { id?: string }[] | undefined) =>
-          (list || []).map((m) => (m.id === item.id ? { ...m, ...item.patch } : m));
-        if (item.slot === "chat") next.chatModels = apply(next.chatModels) as ChatModel[];
-        else if (item.slot === "image") next.imageModels = apply(next.imageModels) as ImageModel[];
-        else if (item.slot === "video") next.videoModels = apply(next.videoModels) as VideoModel[];
-        else next.audioModels = apply(next.audioModels) as AudioModel[];
-      }
-      return next;
-    });
+    setDraft((d) => applyProviderPatch(d, group, patch));
   };
 
   /** 删掉一家 → 连同名下所有模型。 */
   const removeProvider = (group: ProviderGroup) => {
-    const ids = new Set(group.models.map((m) => `${m.slot}:${m.id}`));
+    const ids = new Set(group.models.map((m) => `${m.slot}:${m.sourceId || m.id}`));
     setDraft((d) => {
       const keep = (slot: string, list: { id?: string }[] | undefined) =>
         (list || []).filter((m) => !ids.has(`${slot}:${m.id}`));
@@ -672,10 +731,22 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
 
   /** 删一家里的某个模型。 */
   const removeProviderModel = (model: ProviderGroupModel) => {
-    if (model.slot === "chat") removeChatModel(model.id);
-    else if (model.slot === "image") removeImageModel(model.id);
-    else if (model.slot === "video") removeVideoModel(model.id);
-    else removeAudioModel(model.id);
+    const sourceId = model.sourceId || model.id;
+    if (model.catalogId && model.slot === "chat") {
+      setDraft((d) => ({
+        ...d,
+        chatModels: d.chatModels.map((card) => card.id !== sourceId ? card
+          : normalizeChatModelCatalog({
+            ...card,
+            models: (card.models || []).filter((entry) => entry.id !== model.catalogId),
+          })),
+      }));
+      return;
+    }
+    if (model.slot === "chat") removeChatModel(sourceId);
+    else if (model.slot === "image") removeImageModel(sourceId);
+    else if (model.slot === "video") removeVideoModel(sourceId);
+    else removeAudioModel(sourceId);
   };
 
   /** 给一家加一个某类别的模型（继承这家的 URL 与 Key）。 */
@@ -727,12 +798,24 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
    */
   const patchModel = (model: ProviderGroupModel, patch: Record<string, unknown>) => {
     setDraft((d) => {
-      const apply = (list: { id?: string }[] | undefined) =>
-        (list || []).map((one) => (one.id === model.id ? { ...one, ...patch } : one));
-      if (model.slot === "chat") {
-        return { ...d, chatModels: d.chatModels.map((one) =>
-          one.id === model.id ? normalizeChatModelCatalog({ ...one, ...patch }) : one) };
+      const sourceId = model.sourceId || model.id;
+      if (model.catalogId && model.slot === "chat") {
+        return {
+          ...d,
+          chatModels: d.chatModels.map((card) => {
+            if (card.id !== sourceId) return card;
+            const nextCatalog = (card.models || []).map((entry) => entry.id === model.catalogId
+              ? { ...entry, ...(patch.modelName ? { id: String(patch.modelName) } : {}),
+                  ...(patch.displayName !== undefined ? { label: String(patch.displayName) } : {}) }
+              : entry);
+            const nextCurrent = patch.modelName ? String(patch.modelName) : card.modelName;
+            return normalizeChatModelCatalog({ ...card, modelName: nextCurrent, models: nextCatalog });
+          }),
+        };
       }
+      const apply = (list: { id?: string }[] | undefined) =>
+        (list || []).map((one) => (one.id === sourceId ? { ...one, ...patch } : one));
+      if (model.slot === "chat") return { ...d, chatModels: apply(d.chatModels) as ChatModel[] };
       if (model.slot === "image") return { ...d, imageModels: apply(d.imageModels) as ImageModel[] };
       if (model.slot === "video") return { ...d, videoModels: apply(d.videoModels) as VideoModel[] };
       return { ...d, audioModels: apply(d.audioModels) as AudioModel[] };
@@ -884,6 +967,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
       <p className="field-hint model-probe-notice">
         模型测试只做无计费连接/模型目录探测；不会调用聊天、Embedding、图片或视频生成。填写本地目录时会执行一次本地最小推理。
       </p>
+      {showLocalDesktopSettings(window.location) && <VideoDirectorSettings draft={draft} setDraft={setDraft} />}
 
       {/* ══ 服务商视图（2026-12-01 用户要求「一家一家的格式」）══════════════
           以前同一个服务商要在对话/生图/视频三处各填一遍 URL+Key，
@@ -918,7 +1002,7 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
             const mergeSource = mergeCandidatesOf(group);
             return (
             <ProviderCard
-              key={group.key}
+              key={group.models[0]?.sourceId || group.models[0]?.id || group.key}
               group={group}
               lanIp={lanIp}
               mergeHint={mergeSource
@@ -961,11 +1045,14 @@ export function ModelsPanel({ draft, setDraft }: PanelProps) {
             configured={localChatModels.some((model) => Boolean(model.modelName))}
           />
           <div className="model-add-group">
+            <button className="btn" onClick={() => addChatModel("api")}>
+              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />API
+            </button>
             <button className="btn" onClick={() => addChatModel("ollama")}>
               <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />Ollama
             </button>
             <button className="btn" onClick={() => addChatModel("local")}>
-              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />本地 GGUF
+              <Plus size={15} style={{ verticalAlign: "-2px", marginRight: 4 }} />本地模型
             </button>
           </div>
         </div>

@@ -48,7 +48,7 @@ const EXPECTED: Record<string, string[]> = {
     "CharacterRosterMember", "CharacterRosterCandidate", "CharacterRosterResult",
     "CharacterRosterRequest", "fetchCharacterRoster",
   ],
-  "agentInvocation.ts": ["AgentInvocation", "agentInvocationBody"],
+  "agentInvocation.ts": ["AgentInvocation", "ReadOnlyAgentInvocation", "agentInvocationBody", "resolveOutputLangWire"],
   "chatQueue.ts": [
     "ChatQueueStatus", "ChatQueueTask", "enqueueChatQueueTask", "listChatQueueTasks",
     "cancelChatQueueTask",
@@ -81,8 +81,8 @@ const EXPECTED: Record<string, string[]> = {
     "setGenerationDescription", "describeFromTags", "indexVisualGenerations", "describeMissingAssets",
     // 2026-11-19 维护「补语义索引」：只唤醒文本向量补齐（与 indexVisualGenerations 是两条链）
     "reindexAssets",
-    "pruneGenerations", "pruneOrphanRepos", "RepoSyncRepo", "RepoSyncReport", "repoSyncReport",
-    "repoSyncFix", "repairMediaPaths", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
+    "pruneGenerations", "pruneOrphanRepos", "repairMediaPaths", "RepoSyncRepo", "RepoSyncReport", "repoSyncReport",
+    "repoSyncFix", "searchAssets", "listTrash", "restoreAsset", "purgeAsset", "tagFromText",
     "clearTrash", "TagStat", "tagStats", "setTags", "deleteDoc", "updateDoc",
     "GbcMossItem", "GbcMoss", "GbcOutline", "GbcTagResult", "SavedGbc",
     "gbcTagAsset", "getGbcGraph",
@@ -152,7 +152,7 @@ describe("api/ai 拆分形态锁", () => {
       "Embed", "Chat", "ChatCfg", "VlmWire", "GbcWire", "FileAttachmentMeta", "GenPromptResult",
       "DescribeResult", "FramePromptItem", "PortraitPromptResult", "PortOp", "PortsPlan",
       "Inspiration", "ChatTurn",
-      "MemorySealResult", "AgentInvocation", "ChatQueueStatus", "ChatQueueTask", "SyncProgress",
+      "MemorySealResult", "AgentInvocation", "ReadOnlyAgentInvocation", "ChatQueueStatus", "ChatQueueTask", "SyncProgress",
       "NodePackItem", "NodePackDetail", "BuildResult", "BuildTurn", "Skeleton",
       "BuildSessionMeta", "BuildSessionFull", "WorkflowBuildTaskStatus", "WorkflowBuildTask",
       "RagDoc", "Generation", "ImportAssetResult", "ImportConflict", "ImportConflictPolicy", "TaggerInfo", "TagSnapshot", "TagStat", "VisualPreferenceReason",

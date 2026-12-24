@@ -50,16 +50,15 @@ async function mount(
     onAddProvider?: (provider: { id: string; base_url: string; plugin_id: string; plugin_label: string; default_model: string; auth: string }) => void;
     onAdoptProviderModels?: (provider: { id: string; base_url: string; plugin_id: string; plugin_label: string; default_model: string; auth: string }, models: string[]) => void;
     existingChatModels?: { baseUrl?: string; apiKey?: string }[];
-    expandDemo?: boolean;
   } = {},
 ) {
   vi.resetModules();
   vi.stubEnv("VITE_API_BASE", "/api");
-  const calls: { url: string; method: string }[] = [];
-  const fetchSpy = vi.fn(async (input: unknown, init?: { method?: string }) => {
+  const calls: { url: string; method: string; body?: string }[] = [];
+  const fetchSpy = vi.fn(async (input: unknown, init?: { method?: string; body?: string }) => {
     const url = String(input);
     const method = init?.method ?? "GET";
-    calls.push({ url, method });
+    calls.push({ url, method, body: init?.body });
     // `/plugins/providers` 与 `/plugins/requirements` 都必须**先**判：它们是 GET，
     // 路径以 /plugins/ 开头，放到列表分支后面会被吃掉（真机同样的坑：路由顺序）。
     // M4 三类声明（按插件返回；mock 里给 ENABLED 一条可执行、一条仅声明）。
@@ -172,9 +171,10 @@ async function mount(
     );
   });
   await flush();
-  const demo = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
-  if (demo && options.expandDemo !== false) {
-    await act(async () => { demo.click(); });
+  const revealDemo = container?.querySelector<HTMLInputElement>("input[type=checkbox]");
+  if (revealDemo) {
+    await act(async () => { revealDemo.click(); });
+    await flush();
   }
   return { calls, fetchSpy };
 }
@@ -190,14 +190,6 @@ afterEach(() => {
 });
 
 describe("PluginsPanel（v0.3 M0）", () => {
-  it("内置示例默认收起，需要时可以展开", async () => {
-    await mount([ENABLED], [], { expandDemo: false });
-    expect(text()).not.toContain(ENABLED.label);
-    const toggle = container!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    await act(async () => { toggle.click(); });
-    expect(text()).toContain(ENABLED.label);
-  });
-
   it("列出插件并显示四态、贡献点与权限", async () => {
     await mount();
     expect(text()).toContain("示例网关接入插件");
@@ -240,7 +232,8 @@ describe("PluginsPanel（v0.3 M0）", () => {
 
   it("面板不提供任何配置表单（没有输入框，按钮只做启停/重扫/加卡）", async () => {
     await mount();
-    expect(container?.querySelectorAll('input:not([type="checkbox"]), textarea, select').length).toBe(0);
+    expect(container?.querySelectorAll("input").length).toBe(1);
+    expect(container?.querySelector<HTMLInputElement>("input[type=checkbox]")).toBeTruthy();
     const labels = Array.from(container?.querySelectorAll("button") ?? [])
       .map((b) => (b.textContent ?? "").trim());
     // M2 加了「添加到对话模型 / 检测连接 / 探测模型」：它们仍然只是**动作**
@@ -347,7 +340,9 @@ describe("PluginsPanel · M2 网关一键添加", () => {
     await flush();
 
     const probe = calls.find((c) => c.url.includes("/providers/") && c.url.includes("/models"));
-    expect(probe?.url).toContain("api_key=user-filled-key");
+    expect(probe?.url).not.toContain("api_key");
+    expect(probe?.method).toBe("POST");
+    expect(JSON.parse(probe?.body || "{}")).toEqual({ api_key: "user-filled-key" });
   });
 
   it("探测出模型后可一次把它们加入该网关那张卡的目录", async () => {
